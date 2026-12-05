@@ -1,27 +1,29 @@
 # -*- coding: utf-8 -*-
-"""Persona Velvet Room custom animated & QPainter widgets (inspired by Morgana Companion).
+"""Authentic Persona 3 Reload (P3R) custom animated & QPainter widgets with SFX hooks.
 
 Includes:
-  * `VelvetButterflyEmblem`  — spring-fluttering Persona Velvet Room Blue Butterfly crest
-  * `VelvetHeaderBanner`     — slanted Royal Cobalt Persona header + white/gold trailing slashes
-  * `VelvetDivider`          — gilded gold filigree hairline with centered arcana diamond
-  * `VelvetFluidButton`      — spring hover/press button with diagonal Persona light-slash flash
-  * `VelvetNavButton`        — animated sidebar sanctuary view row with count pill & gold bar
+  * `P3RDateMoonHud`         — iconic top-right Persona 3 Reload Date, Weekday, Time-of-Day & Moon Phase HUD
+  * `VelvetButterflyEmblem`  — P3R crescent-moon & crystalline glass-shard crest (flutter/ripple on hover/click)
+  * `VelvetHeaderBanner`     — P3R underwater caustics header + skewed pure-white left anchor + cyan/red shards
+  * `VelvetDivider`          — electric-cyan glass hairline with slanted white shard diamond
+  * `VelvetFluidButton`      — spring-animated P3R glass button with diagonal click-slash flash & automatic SFX
+  * `VelvetNavButton`        — P3R pause-menu slanted cyan item with pure-white + crimson-red dual cursor & SFX
   * `VelvetCheckBox` / `VelvetComboBox` / `VelvetSpinBox` / `VelvetDateTimeEdit`
-  * `VelvetKpiCard`          — interactive clickable KPI card with hover lift & flash sweep
-  * `VelvetToastOverlay`     — floating slanted Persona Velvet Room toast notification
-  * `VelvetSparkleOverlay`   — 0%-CPU-when-idle blue butterfly & Velvet sparkle burst overlay
-  * `VelvetFileCardDelegate` — custom QPainter file/note card delegate (Morgana NoteCard style)
-  * `VelvetWelcomeCanvas`    — Persona Velvet Room Arcana Clock (`I`..`XII`) sanctuary backdrop
-  * `VelvetFluidDialog`      — frameless Persona Velvet Room dialog with slanted banner & spring reveal
+  * `VelvetKpiCard`          — interactive P3R angled glass-shard KPI block with caustic sheen & SFX
+  * `VelvetToastOverlay`     — floating skewed white/cyan/crimson P3R notification toast
+  * `VelvetSparkleOverlay`   — 0%-CPU-when-idle P3R glass shards, rising water bubbles & double-circle ripple burst
+  * `VelvetFileCardDelegate` — P3R file card (deep ocean glass -> high-contrast pure white + red slash on select!)
+  * `VelvetWelcomeCanvas`    — P3R underwater Sea-of-Souls caustics, bubbles, glass shards & moon orbit backdrop
+  * `VelvetFluidDialog`      — frameless P3R camp-menu dialog with white skewed banner, cyan shadow & open/close SFX
 """
 from __future__ import annotations
 
 import math
 import random
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
-from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QFontMetrics,
@@ -51,9 +53,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+import audio_manager
 from motion import FrameTicker, Spring, clamp
 from theme import (
     C_ABYSS,
+    C_AQUA,
     C_BLACK,
     C_BORDER,
     C_BORDER_HI,
@@ -65,22 +69,26 @@ from theme import (
     C_CRIMSON_BG,
     C_CRIMSON_HI,
     C_CYAN,
-    C_GOLD,
-    C_GOLD_BG,
-    C_GOLD_HI,
+    C_ICE,
     C_MINT,
     C_MINT_BG,
     C_MUTED,
+    C_NAVY,
+    C_P3R_RED,
+    C_P3R_RED_SOFT,
     C_PANEL,
     C_RAIL,
     C_SELECTED,
+    C_SKY,
     C_SUB,
     C_SURFACE,
     C_TEXT,
     C_WHITE,
     lerp_color,
     load_fonts,
+    p3r_italic_font,
     pen,
+    shard_polygon,
     sp,
     star_polygon,
     velvet_anton_font,
@@ -91,6 +99,105 @@ from theme import (
 # Custom item data roles for VelvetFileCardDelegate
 ROLE_REL_PATH = Qt.ItemDataRole.UserRole.value
 ROLE_ITEM_DICT = ROLE_REL_PATH + 1
+
+# Signature 3 Persona 3 Reload Pause-Menu Cyan Tones
+P3R_MENU_CYANS: tuple[QColor, ...] = (C_CYAN, C_SKY, C_ICE)
+
+
+# ---------------------------------------------------------------------------
+# Moon Phase & Persona 3 Reload Time-of-Day Helpers
+# ---------------------------------------------------------------------------
+def compute_moon_phase(now: datetime | None = None) -> tuple[float, str, int]:
+    """Return `(cycle_0_to_1, phase_label, days_to_full)` using standard synodic month (29.53059d).
+
+    Reference New Moon: 2000-01-06 18:14 UTC.
+    cycle == 0.0 -> New Moon, 0.5 -> Full Moon.
+    """
+    dt = now if now is not None else datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    ref = datetime(2000, 1, 6, 18, 14, tzinfo=timezone.utc)
+    synodic = 29.53058867
+    days = (dt - ref).total_seconds() / 86400.0
+    cycle = (days % synodic) / synodic
+    days_to_full = int(round(((0.5 - cycle) % 1.0) * synodic))
+
+    if cycle < 0.04 or cycle >= 0.96:
+        label = "NEW"
+    elif cycle < 0.22:
+        label = "CRESCENT"
+    elif cycle < 0.29:
+        label = "HALF"
+    elif cycle < 0.46:
+        label = "GIBBOUS"
+    elif cycle < 0.54:
+        label = "FULL"
+    elif cycle < 0.72:
+        label = "WANING"
+    elif cycle < 0.79:
+        label = "HALF"
+    else:
+        label = "CRESCENT"
+    return cycle, label, days_to_full
+
+
+def p3r_time_period(now: datetime | None = None) -> str:
+    """Return authentic Persona 3 Reload time-of-day slot name."""
+    dt = now if now is not None else datetime.now()
+    h = dt.hour
+    if h == 0:
+        return "DARK HOUR"
+    if 1 <= h < 6:
+        return "LATE NIGHT"
+    if 6 <= h < 11:
+        return "MORNING"
+    if 11 <= h < 15:
+        return "DAYTIME"
+    if 15 <= h < 18:
+        return "AFTER SCHOOL"
+    if 18 <= h < 22:
+        return "EVENING"
+    return "LATE NIGHT"
+
+
+def _draw_moon_disc(p: QPainter, cx: float, cy: float, r: float, cycle: float, dark_hour: bool = False) -> None:
+    """Paint a crisp luminous Persona 3 Reload Moon Phase disc."""
+    p.save()
+    glow_col = QColor(76, 240, 196, 115) if dark_hour else QColor(22, 207, 251, 115)
+    g = QRadialGradient(cx, cy, r * 1.65)
+    g.setColorAt(0.0, glow_col)
+    g.setColorAt(1.0, QColor(22, 207, 251, 0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(g)
+    p.drawEllipse(QPointF(cx, cy), r * 1.65, r * 1.65)
+
+    # Dark base sphere
+    p.setBrush(QColor("#061945"))
+    p.setPen(QPen(C_CYAN if not dark_hour else C_MINT, 1.1))
+    p.drawEllipse(QPointF(cx, cy), r, r)
+
+    # Illuminated lit portion clipped to circle
+    circle = QPainterPath()
+    circle.addEllipse(QPointF(cx, cy), r - 0.6, r - 0.6)
+    p.setClipPath(circle)
+    p.setPen(Qt.PenStyle.NoPen)
+    lit_col = QColor("#D6FFF0") if dark_hour else C_WHITE
+    p.setBrush(lit_col)
+
+    # Simple visually faithful waxing/waning moon rendering
+    if 0.46 <= cycle <= 0.54:
+        p.drawEllipse(QPointF(cx, cy), r, r)
+    elif 0.04 <= cycle < 0.96:
+        # Waxing (0..0.5): right side lit; Waning (0.5..1): left side lit
+        waxing = cycle < 0.5
+        illum = (cycle * 2.0) if waxing else ((1.0 - cycle) * 2.0)  # 0..1
+        p.drawEllipse(QPointF(cx, cy), r, r)
+        # Overlay shadow circle shifted away from lit crescent
+        shift = (illum - 0.12) * r * 1.85
+        sx = (cx - shift) if waxing else (cx + shift)
+        p.setBrush(QColor("#061945"))
+        p.drawEllipse(QPointF(sx, cy), r * 1.02, r * 1.02)
+    p.restore()
 
 
 # ---------------------------------------------------------------------------
@@ -110,7 +217,7 @@ def draw_velvet_icon(p: QPainter, kind: str, rect: QRectF, color: QColor) -> Non
         p.drawLine(QPointF(cx - k, cy - k), QPointF(cx + k, cy + k))
         p.drawLine(QPointF(cx + k, cy - k), QPointF(cx - k, cy + k))
     elif kind == "folder":
-        p.drawRoundedRect(QRectF(cx - r, cy - r * 0.55, r * 2.0, r * 1.45), 1.8, 1.8)
+        p.drawRoundedRect(QRectF(cx - r, cy - r * 0.55, r * 2.0, r * 1.45), 1.5, 1.5)
         p.drawLine(QPointF(cx - r, cy - r * 0.55), QPointF(cx - r * 0.25, cy - r * 0.55))
         p.drawLine(QPointF(cx - r * 0.9, cy - r * 0.88), QPointF(cx - r * 0.15, cy - r * 0.88))
     elif kind == "cloud":
@@ -130,7 +237,6 @@ def draw_velvet_icon(p: QPainter, kind: str, rect: QRectF, color: QColor) -> Non
             QPointF(cx - r * 0.22, cy + r * 0.95),
         ]))
     elif kind == "morgana":
-        # Stylized Morgana cat-ear silhouette / diamond crest
         p.drawPolygon(QPolygonF([
             QPointF(cx - r * 0.78, cy - r * 0.88),
             QPointF(cx - r * 0.28, cy - r * 0.35),
@@ -175,7 +281,7 @@ def draw_velvet_icon(p: QPainter, kind: str, rect: QRectF, color: QColor) -> Non
         p.drawLine(QPointF(cx - r * 0.65, cy + r * 0.05), QPointF(cx - r * 0.14, cy + r * 0.56))
         p.drawLine(QPointF(cx - r * 0.14, cy + r * 0.56), QPointF(cx + r * 0.72, cy - r * 0.50))
     elif kind == "quiz":
-        p.drawRoundedRect(QRectF(cx - r * 0.8, cy - r * 0.85, r * 1.6, r * 1.7), 2.0, 2.0)
+        p.drawRoundedRect(QRectF(cx - r * 0.8, cy - r * 0.85, r * 1.6, r * 1.7), 1.5, 1.5)
         p.drawLine(QPointF(cx - r * 0.4, cy - r * 0.3), QPointF(cx + r * 0.4, cy - r * 0.3))
         p.drawLine(QPointF(cx - r * 0.4, cy + r * 0.15), QPointF(cx + r * 0.25, cy + r * 0.15))
     elif kind == "reset":
@@ -188,79 +294,170 @@ def draw_velvet_icon(p: QPainter, kind: str, rect: QRectF, color: QColor) -> Non
             QPointF(cx, cy - r * 0.75),
             QPointF(cx + r * 0.55, cy - r * 0.18),
         ]))
-    p.restore()
-
-
-def _draw_velvet_butterfly(p: QPainter, cx: float, cy: float, size: float, wing_flap: float = 1.0, glow: float = 0.0) -> None:
-    """Draw the iconic luminous Persona Velvet Room Blue Butterfly."""
-    s = size
-    u = s * 0.01
-    wf = clamp(wing_flap, 0.35, 1.15)
-
-    p.save()
-    if glow > 0.02:
-        g = QRadialGradient(cx, cy, s * (0.48 + 0.18 * glow))
-        g.setColorAt(0.0, QColor(92, 225, 255, int(130 * glow)))
-        g.setColorAt(0.6, QColor(30, 102, 255, int(65 * glow)))
-        g.setColorAt(1.0, QColor(30, 102, 255, 0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(g)
-        p.drawEllipse(QPointF(cx, cy), s * 0.55, s * 0.55)
-
-    upper_l = QPolygonF([
-        QPointF(cx - 2 * u, cy - 3 * u),
-        QPointF(cx - 32 * u * wf, cy - 28 * u),
-        QPointF(cx - 38 * u * wf, cy - 2 * u),
-        QPointF(cx - 21 * u * wf, cy + 6 * u),
-        QPointF(cx - 3 * u, cy + 1 * u),
-    ])
-    upper_r = QPolygonF([QPointF(2 * cx - pt.x(), pt.y()) for pt in upper_l])
-    lower_l = QPolygonF([
-        QPointF(cx - 2 * u, cy + 3 * u),
-        QPointF(cx - 24 * u * wf, cy + 9 * u),
-        QPointF(cx - 26 * u * wf, cy + 28 * u),
-        QPointF(cx - 8 * u * wf, cy + 29 * u),
-        QPointF(cx - 2 * u, cy + 9 * u),
-    ])
-    lower_r = QPolygonF([QPointF(2 * cx - pt.x(), pt.y()) for pt in lower_l])
-
-    p.setPen(QPen(C_CYAN, max(0.9, s * 0.028)))
-    wing_grad = QLinearGradient(cx, cy - s * 0.3, cx, cy + s * 0.3)
-    wing_grad.setColorAt(0.0, QColor("#67D8FF"))
-    wing_grad.setColorAt(0.55, QColor("#297BFF"))
-    wing_grad.setColorAt(1.0, QColor("#154AE0"))
-    p.setBrush(wing_grad)
-    p.drawPolygon(upper_l)
-    p.drawPolygon(upper_r)
-    p.setBrush(QColor("#1A59EE"))
-    p.drawPolygon(lower_l)
-    p.drawPolygon(lower_r)
-
-    # Gold inner wing filigree highlights
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(255, 226, 138, 215))
-    p.drawPolygon(QPolygonF([
-        QPointF(cx - 10 * u * wf, cy - 8 * u),
-        QPointF(cx - 24 * u * wf, cy - 17 * u),
-        QPointF(cx - 22 * u * wf, cy - 4 * u),
-    ]))
-    p.drawPolygon(QPolygonF([
-        QPointF(cx + 10 * u * wf, cy - 8 * u),
-        QPointF(cx + 24 * u * wf, cy - 17 * u),
-        QPointF(cx + 22 * u * wf, cy - 4 * u),
-    ]))
-
-    # Gilded butterfly body
-    p.setBrush(C_GOLD_HI)
-    p.drawRoundedRect(QRectF(cx - 2.2 * u, cy - 11 * u, 4.4 * u, 26 * u), 2.0 * u, 2.0 * u)
+    elif kind == "sound":
+        p.drawPolygon(QPolygonF([
+            QPointF(cx - r * 0.85, cy - r * 0.32),
+            QPointF(cx - r * 0.35, cy - r * 0.32),
+            QPointF(cx + r * 0.15, cy - r * 0.78),
+            QPointF(cx + r * 0.15, cy + r * 0.78),
+            QPointF(cx - r * 0.35, cy + r * 0.32),
+            QPointF(cx - r * 0.85, cy + r * 0.32),
+        ]))
+        p.drawArc(QRectF(cx + r * 0.05, cy - r * 0.45, r * 0.65, r * 0.9), -45 * 16, 90 * 16)
     p.restore()
 
 
 # ---------------------------------------------------------------------------
-# 1. Animated Velvet Butterfly Emblem (flutter on hover/click, 0% idle CPU)
+# 1. Iconic Persona 3 Reload Top-Right Date / Time-of-Day / Moon Phase HUD
+# ---------------------------------------------------------------------------
+class P3RDateMoonHud(QWidget):
+    """Live Persona 3 Reload Date, Weekday, Time-of-Day & Moon Phase HUD widget."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, scale: float = 1.0, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._scale = max(0.75, min(1.5, float(scale)))
+        self._hover = Spring(0.0, 320.0)
+        self._ticker = FrameTicker(self._frame, self)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Persona 3 Reload Calendar & Moon Phase HUD (click for water ripple)")
+        self._clock = QTimer(self)
+        self._clock.setInterval(60_000)
+        self._clock.timeout.connect(self.update)
+        self._clock.start()
+        self.set_scale(self._scale)
+
+    def set_scale(self, scale: float) -> None:
+        self._scale = max(0.75, min(1.5, float(scale)))
+        self.setFixedSize(sp(176, self._scale, 136), sp(42, self._scale, 34))
+        self.update()
+
+    def stop_timers(self) -> None:
+        self._clock.stop()
+        self._ticker.stop()
+
+    def enterEvent(self, e) -> None:
+        self._hover.target = 1.0
+        self._ticker.start()
+        audio_manager.play_sfx("hover")
+        super().enterEvent(e)
+
+    def leaveEvent(self, e) -> None:
+        self._hover.target = 0.0
+        self._ticker.start()
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton:
+            audio_manager.play_sfx("notify")
+            self.clicked.emit()
+        super().mousePressEvent(e)
+
+    def _frame(self, dt: float) -> bool:
+        moving = self._hover.step(dt)
+        self.update()
+        return moving
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        sc = self._scale
+        hov = clamp(self._hover.value)
+
+        now_local = datetime.now()
+        cycle, phase_lbl, _ = compute_moon_phase()
+        period = p3r_time_period(now_local)
+        dark_hour = period == "DARK HOUR"
+        day_str = now_local.strftime("%m/%d")
+        wk_str = now_local.strftime("%a").upper()
+        is_sun = now_local.weekday() == 6
+
+        skew = 10.0 * sc
+        outer = QPolygonF([
+            QPointF(skew, 1.0),
+            QPointF(w - 1.0, 1.0),
+            QPointF(w - 1.0 - skew * 0.55, h - 1.0),
+            QPointF(1.0, h - 1.0),
+        ])
+
+        # Deep cerulean translucent HUD backdrop
+        bg = QLinearGradient(0, 0, w, h)
+        bg.setColorAt(0.0, QColor(5, 22, 66, 232))
+        bg.setColorAt(1.0, QColor(11, 46, 118, 228))
+        p.setPen(QPen(C_MINT if dark_hour else lerp_color(C_CYAN, C_WHITE, hov * 0.8), 1.4))
+        p.setBrush(bg)
+        p.drawPolygon(outer)
+
+        # Pure WHITE slanted date badge on left (signature P3R calendar contrast!)
+        date_w = w * 0.44
+        date_poly = QPolygonF([
+            QPointF(skew, 1.0),
+            QPointF(skew + date_w, 1.0),
+            QPointF(date_w + 1.0, h - 1.0),
+            QPointF(1.0, h - 1.0),
+        ])
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(C_WHITE)
+        p.drawPolygon(date_poly)
+
+        # Tiny P3R crimson accent wedge on top-left corner of date block
+        p.setBrush(C_P3R_RED if not dark_hour else C_MINT)
+        p.drawPolygon(QPolygonF([
+            QPointF(skew, 1.0),
+            QPointF(skew + 10.0 * sc, 1.0),
+            QPointF(skew - 2.0 * sc, 11.0 * sc),
+        ]))
+
+        # Date + Weekday inside white skewed block
+        p.setFont(p3r_italic_font(16, sc, heavy=True))
+        p.setPen(C_NAVY)
+        p.drawText(
+            QRectF(skew * 0.55, 1.0, date_w * 0.68, h - 2.0),
+            Qt.AlignmentFlag.AlignCenter.value,
+            day_str,
+        )
+
+        # Weekday micro-badge
+        wk_r = QRectF(skew * 0.45 + date_w * 0.63, h * 0.22, date_w * 0.34, h * 0.56)
+        p.setBrush(C_P3R_RED if is_sun else C_NAVY)
+        p.drawRoundedRect(wk_r, 2.0, 2.0)
+        p.setFont(velvet_display_font(9.5, sc, bold=True, italic=True))
+        p.setPen(C_WHITE)
+        p.drawText(wk_r, Qt.AlignmentFlag.AlignCenter.value, wk_str)
+
+        # Right side: Time-of-Day + Moon Phase disc
+        rx = skew + date_w + 4.0 * sc
+        moon_r = min(h * 0.29, 11.0 * sc)
+        moon_cx = w - moon_r - 9.0 * sc
+        moon_cy = h * 0.50
+        _draw_moon_disc(p, moon_cx, moon_cy, moon_r, cycle, dark_hour=dark_hour)
+
+        tw = max(24.0, moon_cx - moon_r - rx - 3.0 * sc)
+        p.setFont(velvet_display_font(10, sc, bold=True, italic=True))
+        p.setPen(C_MINT if dark_hour else C_ICE)
+        p.drawText(
+            QRectF(rx, 3.0 * sc, tw, h * 0.50),
+            Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignLeft.value,
+            period,
+        )
+        p.setFont(velvet_display_font(8.5, sc, bold=False, italic=True))
+        p.setPen(C_SKY)
+        p.drawText(
+            QRectF(rx, h * 0.48, tw, h * 0.46),
+            Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignLeft.value,
+            phase_lbl,
+        )
+        p.end()
+
+
+# ---------------------------------------------------------------------------
+# 2. Animated Persona 3 Reload Moon & Glass-Shard Emblem (0% idle CPU)
 # ---------------------------------------------------------------------------
 class VelvetButterflyEmblem(QWidget):
-    """Persona Velvet Room butterfly crest with spring wing-flutter animation on hover/click."""
+    """Persona 3 Reload crescent-moon & electric-cyan glass-shard emblem with spring water-ripple."""
 
     clicked = pyqtSignal()
 
@@ -269,8 +466,7 @@ class VelvetButterflyEmblem(QWidget):
         self._size = max(22, int(size))
         self.setFixedSize(self._size, self._size)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._flutter = 0.0
-        self._phase = 0.0
+        self._ripple = 0.0
         self._glow = Spring(0.25, 240.0)
         self._ticker = FrameTicker(self._frame, self)
 
@@ -280,12 +476,13 @@ class VelvetButterflyEmblem(QWidget):
         self.update()
 
     def trigger_flutter(self) -> None:
-        self._flutter = 1.0
+        self._ripple = 1.0
         self._glow.target = 1.0
         self._ticker.start()
 
     def enterEvent(self, e) -> None:
         self.trigger_flutter()
+        audio_manager.play_sfx("hover")
         super().enterEvent(e)
 
     def leaveEvent(self, e) -> None:
@@ -296,17 +493,17 @@ class VelvetButterflyEmblem(QWidget):
     def mousePressEvent(self, e) -> None:
         if e.button() == Qt.MouseButton.LeftButton:
             self.trigger_flutter()
+            audio_manager.play_sfx("select")
             self.clicked.emit()
         super().mousePressEvent(e)
 
     def _frame(self, dt: float) -> bool:
         moving = self._glow.step(dt)
-        if self._flutter > 0.01:
-            self._phase += dt * 16.0
-            self._flutter = max(0.0, self._flutter - dt * 1.4)
+        if self._ripple > 0.01:
+            self._ripple = max(0.0, self._ripple - dt * 1.9)
             moving = True
         else:
-            self._flutter = 0.0
+            self._ripple = 0.0
         self.update()
         return moving
 
@@ -318,28 +515,66 @@ class VelvetButterflyEmblem(QWidget):
         s = min(w, h)
         g = clamp(self._glow.value)
 
-        # Arcana diamond frame with crisp white/gold Velvet border
+        # Expanding water ripple ring on hover/click
+        if self._ripple > 0.02:
+            prog = 1.0 - self._ripple
+            rr = s * (0.28 + 0.21 * prog)
+            p.setPen(QPen(QColor(22, 207, 251, int(170 * self._ripple)), 1.6))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(cx, cy), rr, rr)
+
+        # Sharp P3R slanted cerulean glass diamond badge
         r = s * 0.44
         diamond = QPolygonF([
-            QPointF(cx, cy - r),
-            QPointF(cx + r, cy),
-            QPointF(cx, cy + r),
-            QPointF(cx - r, cy),
+            QPointF(cx + r * 0.14, cy - r),
+            QPointF(cx + r, cy - r * 0.10),
+            QPointF(cx - r * 0.14, cy + r),
+            QPointF(cx - r, cy + r * 0.10),
         ])
-        p.setPen(QPen(lerp_color(C_GOLD, C_WHITE, g * 0.55), max(1.4, s * 0.045)))
-        p.setBrush(QColor(8, 22, 68, 230))
+        bg = QLinearGradient(cx - r, cy - r, cx + r, cy + r)
+        bg.setColorAt(0.0, QColor("#0E4AE6"))
+        bg.setColorAt(1.0, QColor("#041236"))
+        p.setPen(QPen(lerp_color(C_NAVY, C_CYAN, 0.45 + 0.55 * g), max(1.4, s * 0.045)))
+        p.setBrush(bg)
         p.drawPolygon(diamond)
 
-        wing_flap = 1.0 - 0.30 * self._flutter * abs(math.sin(self._phase))
-        _draw_velvet_butterfly(p, cx, cy, s * 0.92, wing_flap=wing_flap, glow=0.35 + 0.65 * g)
+        # Tiny signature P3R crimson accent triangle on bottom-right
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(C_P3R_RED)
+        p.drawPolygon(QPolygonF([
+            QPointF(cx + r * 0.24, cy + r * 0.20),
+            QPointF(cx + r * 0.72, cy + r * 0.34),
+            QPointF(cx + r * 0.34, cy + r * 0.72),
+        ]))
+
+        # Luminous electric-cyan & white slanted 'V' + crescent moon inside emblem
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(C_CYAN)
+        p.drawPolygon(QPolygonF([
+            QPointF(cx - r * 0.46, cy - r * 0.36),
+            QPointF(cx - r * 0.20, cy - r * 0.36),
+            QPointF(cx - r * 0.02, cy + r * 0.26),
+            QPointF(cx + r * 0.28, cy - r * 0.36),
+            QPointF(cx + r * 0.52, cy - r * 0.36),
+            QPointF(cx + r * 0.04, cy + r * 0.52),
+            QPointF(cx - r * 0.16, cy + r * 0.52),
+        ]))
+        # Crisp white glass shard highlight
+        p.setBrush(C_WHITE)
+        p.drawPolygon(QPolygonF([
+            QPointF(cx - r * 0.40, cy - r * 0.32),
+            QPointF(cx - r * 0.26, cy - r * 0.32),
+            QPointF(cx - r * 0.14, cy + r * 0.12),
+            QPointF(cx - r * 0.26, cy + r * 0.12),
+        ]))
         p.end()
 
 
 # ---------------------------------------------------------------------------
-# 2. Slanted Persona Velvet Room Header Banner (Morgana P5FluidPanel inspired)
+# 3. Persona 3 Reload Underwater Caustics + Skewed Pure-White Header Banner
 # ---------------------------------------------------------------------------
 class VelvetHeaderBanner(QWidget):
-    """Top Velvet Room header with slanted Royal Cobalt banner, trailing white/gold slashes & subtle lattice."""
+    """Persona 3 Reload header: oceanic caustics, rising bubbles, pure-white skewed left block & cyan/red shards."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -365,7 +600,7 @@ class VelvetHeaderBanner(QWidget):
     def _frame(self, dt: float) -> bool:
         moving = self._reveal.step(dt)
         if self._pulse > 0.01:
-            self._pulse = max(0.0, self._pulse - dt * 2.2)
+            self._pulse = max(0.0, self._pulse - dt * 2.1)
             moving = True
         else:
             self._pulse = 0.0
@@ -378,89 +613,110 @@ class VelvetHeaderBanner(QWidget):
         w, h = float(self.width()), float(self.height())
         rev = clamp(self._reveal.value)
 
-        # Deep Velvet Room midnight-to-royal backdrop
+        # Deep Persona 3 Reload underwater cerulean-to-abyss gradient
         bg = QLinearGradient(0, 0, w, h)
-        bg.setColorAt(0.0, QColor("#050D2B"))
-        bg.setColorAt(0.45, QColor("#09194D"))
-        bg.setColorAt(1.0, QColor("#050D29"))
+        bg.setColorAt(0.0, QColor("#041642"))
+        bg.setColorAt(0.45, QColor("#0A2D78"))
+        bg.setColorAt(0.82, QColor("#061E56"))
+        bg.setColorAt(1.0, QColor("#031030"))
         p.fillRect(self.rect(), bg)
 
-        # Slanted Royal Electric Cobalt Persona Banner behind brand logo (left side)
-        slant = max(18.0, h * 0.36)
-        cut = min(w * 0.34, self._banner_w + slant) * rev
-        if cut > 30:
-            slash_grad = QLinearGradient(0, 0, cut, h)
-            slash_grad.setColorAt(0.0, QColor("#2572FF"))
-            slash_grad.setColorAt(0.75, QColor("#154CE0"))
-            slash_grad.setColorAt(1.0, QColor("#0E38B8"))
+        # Translucent underwater caustic diagonal glass shards across right side
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(22, 207, 251, 20))
+        p.drawPolygon(QPolygonF([
+            QPointF(w * 0.28, 0),
+            QPointF(w * 0.44, 0),
+            QPointF(w * 0.36, h),
+            QPointF(w * 0.22, h),
+        ]))
+        p.setBrush(QColor(125, 230, 253, 15))
+        p.drawPolygon(QPolygonF([
+            QPointF(w * 0.62, 0),
+            QPointF(w * 0.72, 0),
+            QPointF(w * 0.65, h),
+            QPointF(w * 0.56, h),
+        ]))
+        # Subtle water ripple arcs + delicate underwater bubbles
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(125, 230, 253, 34), 1.1))
+        for bx, by, br in (
+            (w * 0.38, h * 0.32, 5.5),
+            (w * 0.41, h * 0.68, 3.0),
+            (w * 0.58, h * 0.26, 4.2),
+            (w * 0.76, h * 0.72, 6.0),
+            (w * 0.80, h * 0.30, 3.2),
+        ):
+            p.drawEllipse(QPointF(bx, by), br, br)
+
+        # Iconic Persona 3 Reload PURE WHITE skewed left anchor polygon (for brand title!)
+        slant = max(20.0, h * 0.42)
+        cut = min(w * 0.32, self._banner_w + slant) * rev
+        if cut > 36:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(slash_grad)
+            # Soft electric cyan backdrop shadow under white shard
+            p.setBrush(C_CYAN)
+            p.drawPolygon(QPolygonF([
+                QPointF(0, 0),
+                QPointF(cut + 8.0, 0),
+                QPointF(cut + 8.0 - slant, h),
+                QPointF(0, h),
+            ]))
+            # Crisp PURE WHITE main polygon
+            p.setBrush(C_WHITE)
             p.drawPolygon(QPolygonF([
                 QPointF(0, 0),
                 QPointF(cut, 0),
                 QPointF(cut - slant, h),
                 QPointF(0, h),
             ]))
-            # Crisp parallel WHITE trailing slash (Persona Royal signature!)
-            gap = 4.0
-            wb = 5.5
-            p.setBrush(C_WHITE)
+            # Razor-sharp P3R CRIMSON-RED accent shard next to cyan edge!
+            r_off = 12.0
+            rb = 4.2
+            p.setBrush(C_P3R_RED)
             p.drawPolygon(QPolygonF([
-                QPointF(cut + gap, 0),
-                QPointF(cut + gap + wb, 0),
-                QPointF(cut + gap + wb - slant, h),
-                QPointF(cut + gap - slant, h),
+                QPointF(cut + r_off, 0),
+                QPointF(cut + r_off + rb, 0),
+                QPointF(cut + r_off + rb - slant, h),
+                QPointF(cut + r_off - slant, h),
             ]))
-            # Secondary delicate GOLD parallel slash
-            gb = 2.6
-            g_off = gap + wb + 3.5
-            p.setBrush(C_GOLD_HI)
+            # Thin ice-cyan trailing glass line
+            c_off = r_off + rb + 4.5
+            p.setBrush(QColor(119, 254, 252, 165))
             p.drawPolygon(QPolygonF([
-                QPointF(cut + g_off, 0),
-                QPointF(cut + g_off + gb, 0),
-                QPointF(cut + g_off + gb - slant, h),
-                QPointF(cut + g_off - slant, h),
+                QPointF(cut + c_off, 0),
+                QPointF(cut + c_off + 2.2, 0),
+                QPointF(cut + c_off + 2.2 - slant, h),
+                QPointF(cut + c_off - slant, h),
             ]))
 
-        # Subtle Persona racing stripes + Arcana diamonds on right side
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(92, 225, 255, 13))
-        sx = w - 26.0
-        for _ in range(5):
-            p.drawPolygon(QPolygonF([
-                QPointF(sx, 0),
-                QPointF(sx + 10.0, 0),
-                QPointF(sx + 10.0 - 18.0, h),
-                QPointF(sx - 18.0, h),
-            ]))
-            sx -= 24.0
-
-        # Sweeping velvet light shimmer pulse on vault switch / sync / reveal
+        # Sweeping cyan water-caustic shimmer pulse on vault switch / sync / reveal
         if self._pulse > 0.01:
             prog = 1.0 - self._pulse
-            fx = -60.0 + prog * (w + 140.0)
-            p.setBrush(QColor(92, 225, 255, int(68 * self._pulse)))
+            fx = -60.0 + prog * (w + 150.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(119, 254, 252, int(78 * self._pulse)))
             p.drawPolygon(QPolygonF([
                 QPointF(fx, 0),
-                QPointF(fx + 56.0, 0),
-                QPointF(fx + 32.0, h),
-                QPointF(fx - 24.0, h),
+                QPointF(fx + 62.0, 0),
+                QPointF(fx + 34.0, h),
+                QPointF(fx - 28.0, h),
             ]))
 
-        # Razor-sharp Velvet Cobalt bottom border + gold highlight dash under slanted banner
-        p.setPen(pen(C_COBALT_HI, 1.8))
+        # Signature P3R electric-cyan bottom hairline + crimson dash under white anchor
+        p.setPen(pen(C_CYAN, 1.8))
         p.drawLine(QPointF(0, h - 1.0), QPointF(w, h - 1.0))
-        if cut > 30:
-            p.setPen(pen(C_GOLD_HI, 2.4))
+        if cut > 36:
+            p.setPen(pen(C_P3R_RED, 2.4))
             p.drawLine(QPointF(cut - slant, h - 1.0), QPointF(cut - slant + 36.0, h - 1.0))
         p.end()
 
 
 # ---------------------------------------------------------------------------
-# 3. Gilded Arcana Divider
+# 4. Persona 3 Reload Electric-Cyan Glass Shard Divider
 # ---------------------------------------------------------------------------
 class VelvetDivider(QWidget):
-    """Thin gilded horizontal divider with centered Persona Velvet Room diamond."""
+    """Thin Persona 3 Reload electric-cyan horizontal rule with slanted white glass shard."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -471,38 +727,40 @@ class VelvetDivider(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         w, cy = float(self.width()), self.height() * 0.5
         grad = QLinearGradient(0, cy, w, cy)
-        grad.setColorAt(0.0, QColor(30, 56, 126, 0))
-        grad.setColorAt(0.32, QColor(228, 192, 90, 125))
-        grad.setColorAt(0.5, QColor(255, 226, 138, 220))
-        grad.setColorAt(0.68, QColor(228, 192, 90, 125))
-        grad.setColorAt(1.0, QColor(30, 56, 126, 0))
-        p.setPen(QPen(grad, 1.1))
+        grad.setColorAt(0.0, QColor(22, 207, 251, 0))
+        grad.setColorAt(0.28, QColor(22, 207, 251, 140))
+        grad.setColorAt(0.5, QColor(255, 255, 255, 230))
+        grad.setColorAt(0.72, QColor(22, 207, 251, 140))
+        grad.setColorAt(1.0, QColor(22, 207, 251, 0))
+        p.setPen(QPen(grad, 1.2))
         p.drawLine(QPointF(4, cy), QPointF(w - 4, cy))
-        d = 3.4
         cx = w * 0.5
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(C_GOLD_HI)
+        p.setBrush(C_CYAN)
         p.drawPolygon(QPolygonF([
-            QPointF(cx, cy - d), QPointF(cx + d, cy), QPointF(cx, cy + d), QPointF(cx - d, cy),
+            QPointF(cx - 5.5, cy + 2.4),
+            QPointF(cx + 2.5, cy - 2.6),
+            QPointF(cx + 6.0, cy - 2.6),
+            QPointF(cx - 2.0, cy + 2.4),
         ]))
         p.end()
 
 
 # ---------------------------------------------------------------------------
-# 4. VelvetFluidButton (Morgana P5FluidButton adapted to Persona Velvet Room)
+# 5. VelvetFluidButton (Persona 3 Reload Skewed Glass Action Button + SFX)
 # ---------------------------------------------------------------------------
 class VelvetFluidButton(QPushButton):
-    """Spring-animated Persona Velvet Room button with diagonal click-slash flash & vector icons."""
+    """Spring-animated Persona 3 Reload glass button with diagonal flash sweep & automatic UI SFX."""
 
     # variant -> (bg_idle, bg_hover, border_idle, border_hover, fg_fixed)
     VARIANTS = {
-        "primary": (C_COBALT, C_COBALT_HI, C_WHITE, C_WHITE, C_WHITE),
+        "primary": (C_CYAN, C_AQUA, C_WHITE, C_WHITE, C_NAVY),
+        "gold":    (C_WHITE, QColor("#DCF7FF"), C_CYAN, C_P3R_RED, C_NAVY),  # P3R pure-white accent!
         "soft":    (C_CARD, C_SURFACE, C_BORDER, C_CYAN, C_TEXT),
-        "ghost":   (QColor(20, 43, 114, 0), C_SURFACE, QColor(0, 0, 0, 0), C_BORDER_HI, C_TEXT),
-        "gold":    (C_GOLD_BG, QColor("#3D3113"), QColor("#8A7130"), C_GOLD_HI, C_GOLD_HI),
+        "ghost":   (QColor(16, 55, 140, 0), C_SURFACE, QColor(0, 0, 0, 0), C_CYAN, C_TEXT),
         "morgana": (C_CRIMSON, C_CRIMSON_HI, C_WHITE, C_WHITE, C_WHITE),
-        "danger":  (C_CRIMSON_BG, QColor("#541325"), QColor("#8C223B"), QColor("#FF6B81"), QColor("#FF99AA")),
-        "mint":    (C_MINT_BG, QColor("#12453B"), QColor("#227A62"), C_MINT, C_MINT),
+        "danger":  (C_CRIMSON_BG, QColor("#5E1233"), C_P3R_RED, QColor("#FF6B88"), QColor("#FFA6B8")),
+        "mint":    (C_MINT_BG, QColor("#0F4F5E"), C_MINT, C_ICE, C_ICE),
     }
 
     def __init__(
@@ -512,8 +770,9 @@ class VelvetFluidButton(QPushButton):
         icon: str = "",
         display: bool = False,
         px: int = 12,
-        radius: float = 6.5,
+        radius: float = 3.5,
         scale: float = 1.0,
+        sfx: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(text, parent)
@@ -525,6 +784,12 @@ class VelvetFluidButton(QPushButton):
         self._radius = radius
         self._scale = max(0.75, min(1.5, float(scale)))
         self._active = False
+        if sfx:
+            self._sfx = sfx
+        elif icon in ("close", "reset") or text.strip().lower() in ("cancel", "close", "stop", "disconnect"):
+            self._sfx = "cancel"
+        else:
+            self._sfx = "select"
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._apply_font()
@@ -536,9 +801,9 @@ class VelvetFluidButton(QPushButton):
     def _apply_font(self) -> None:
         fpx = self._base_px + (2 if self._display else 1)
         self.setFont(
-            velvet_display_font(fpx, self._scale, bold=True)
+            p3r_italic_font(fpx, self._scale, heavy=True)
             if self._display
-            else velvet_body_font(fpx, self._scale, bold=True)
+            else velvet_display_font(fpx, self._scale, bold=True, italic=False)
         )
 
     def set_scale(self, scale: float) -> None:
@@ -556,7 +821,7 @@ class VelvetFluidButton(QPushButton):
         self._active = bool(on)
         self._variant = active_variant if on else self._base_variant
         if on and not was and self.isVisible():
-            self._flash = 0.80
+            self._flash = 0.85
             self._ticker.start()
         self.update()
 
@@ -579,6 +844,7 @@ class VelvetFluidButton(QPushButton):
         if self.isEnabled():
             self._hover.target = 1.0
             self._ticker.start()
+            audio_manager.play_sfx("hover")
         super().enterEvent(e)
 
     def leaveEvent(self, e) -> None:
@@ -591,6 +857,8 @@ class VelvetFluidButton(QPushButton):
             self._press.target = 1.0
             self._flash = 1.0
             self._ticker.start()
+            if self._sfx and self._sfx != "none":
+                audio_manager.play_sfx(self._sfx)
         super().mousePressEvent(e)
 
     def mouseReleaseEvent(self, e) -> None:
@@ -625,21 +893,39 @@ class VelvetFluidButton(QPushButton):
 
         r = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
         if prs > 0.01:
-            s = 1.0 - 0.048 * prs
+            s = 1.0 - 0.045 * prs
             c = r.center()
-            p.translate(c.x(), c.y() + 1.3 * prs)
+            p.translate(c.x(), c.y() + 1.2 * prs)
             p.scale(s, s)
             p.translate(-c.x(), -c.y())
         if not self.isEnabled():
             p.setOpacity(0.38)
 
+        # Crisp Persona 3 Reload angled corner polygon (subtle chamfered glass!)
+        ch = min(6.0, r.height() * 0.22)
+        poly = QPolygonF([
+            QPointF(r.left() + ch, r.top()),
+            QPointF(r.right(), r.top()),
+            QPointF(r.right(), r.bottom() - ch),
+            QPointF(r.right() - ch, r.bottom()),
+            QPointF(r.left(), r.bottom()),
+            QPointF(r.left(), r.top() + ch),
+        ])
         clip = QPainterPath()
-        clip.addRoundedRect(r, self._radius, self._radius)
+        clip.addPolygon(poly)
+        clip.closeSubpath()
 
         if bg.alpha() > 20:
-            grad = QLinearGradient(r.topLeft(), r.bottomLeft())
-            grad.setColorAt(0.0, bg.lighter(118 if self._variant in ("primary", "morgana") else 114))
-            grad.setColorAt(1.0, bg.darker(110))
+            grad = QLinearGradient(r.topLeft(), r.bottomRight())
+            if self._variant == "primary":
+                grad.setColorAt(0.0, lerp_color(QColor("#2CE1FF"), C_ICE, hov * 0.6))
+                grad.setColorAt(1.0, lerp_color(QColor("#0EB8EC"), C_CYAN, hov * 0.6))
+            elif self._variant == "gold":
+                grad.setColorAt(0.0, C_WHITE)
+                grad.setColorAt(1.0, lerp_color(QColor("#E3F9FF"), QColor("#C6F4FF"), hov))
+            else:
+                grad.setColorAt(0.0, bg.lighter(115))
+                grad.setColorAt(1.0, bg.darker(110))
             p.fillPath(clip, grad)
         else:
             p.fillPath(clip, bg)
@@ -649,44 +935,51 @@ class VelvetFluidButton(QPushButton):
             p.setClipPath(clip)
             p.setPen(Qt.PenStyle.NoPen)
             if bg.alpha() > 20:
-                p.setBrush(QColor(255, 255, 255, 45 if self._variant in ("primary", "morgana") else 22))
-                p.drawRect(QRectF(r.left(), r.top(), r.width(), 1.3))
-                # Sweeping diagonal Persona gloss slash on accent buttons
+                p.setBrush(QColor(255, 255, 255, 55 if self._variant in ("primary", "morgana") else 24))
+                p.drawRect(QRectF(r.left(), r.top(), r.width(), 1.2))
+                # Sweeping diagonal P3R glass shard gloss
                 if self._variant in ("primary", "gold", "mint", "morgana", "danger"):
                     sx = r.left() + r.width() * (0.12 + 0.58 * hov)
-                    sw = max(14.0, r.width() * 0.16)
-                    p.setBrush(QColor(255, 255, 255, int(22 + 28 * hov)))
+                    sw = max(14.0, r.width() * 0.17)
+                    gloss_c = QColor(22, 207, 251, int(34 + 34 * hov)) if self._variant == "gold" else QColor(255, 255, 255, int(28 + 30 * hov))
+                    p.setBrush(gloss_c)
                     p.drawPolygon(QPolygonF([
                         QPointF(sx, r.top()),
                         QPointF(sx + sw, r.top()),
                         QPointF(sx + sw - 12.0, r.bottom()),
                         QPointF(sx - 12.0, r.bottom()),
                     ]))
+                if self._variant == "gold":
+                    # Iconic tiny P3R crimson cursor wedge on white accent buttons
+                    p.setBrush(C_P3R_RED)
+                    p.drawPolygon(QPolygonF([
+                        QPointF(r.right(), r.bottom() - 10.0),
+                        QPointF(r.right(), r.bottom()),
+                        QPointF(r.right() - 11.0, r.bottom()),
+                    ]))
                 elif self._variant == "soft" and hov > 0.02:
                     bar_h = r.height() * (0.35 + 0.65 * hov)
                     p.setBrush(C_CYAN)
-                    p.drawRect(QRectF(r.left(), r.center().y() - bar_h * 0.5, 3.5, bar_h))
+                    p.drawRect(QRectF(r.left(), r.center().y() - bar_h * 0.5, 3.6, bar_h))
 
-            # Crisp Persona diagonal click-flash burst!
+            # Crisp P3R diagonal click-flash burst
             if fl > 0.01:
                 prog = 1.0 - fl
                 fx = r.left() - 18.0 + prog * (r.width() + 48.0)
                 fw = max(18.0, r.width() * 0.25)
-                p.setBrush(QColor(255, 255, 255, int(145 * fl)))
+                p.setBrush(QColor(255, 255, 255, int(155 * fl)))
                 p.drawPolygon(QPolygonF([
                     QPointF(fx, r.top()),
                     QPointF(fx + fw, r.top()),
                     QPointF(fx + fw - 14.0, r.bottom()),
                     QPointF(fx - 14.0, r.bottom()),
                 ]))
-                p.setBrush(QColor(255, 255, 255, int(40 * fl)))
-                p.drawRect(r)
             p.restore()
 
         if bd.alpha() > 4:
-            p.setPen(QPen(bd, 1.5 if (hov > 0.3 or fl > 0.1 or self._variant in ("primary", "morgana")) else 1.2))
+            p.setPen(QPen(bd, 1.5 if (hov > 0.3 or fl > 0.1 or self._variant in ("primary", "gold", "morgana")) else 1.2))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(r, self._radius, self._radius)
+            p.drawPolygon(poly)
 
         txt = self.text().replace("&&", "&")
         p.setFont(self.font())
@@ -713,30 +1006,38 @@ class VelvetFluidButton(QPushButton):
 
 
 # ---------------------------------------------------------------------------
-# 5. VelvetNavButton (Animated Sidebar Sanctuary View Row with Count Badge)
+# 6. VelvetNavButton (Authentic Persona 3 Reload Pause-Menu Row + White/Red Cursor!)
 # ---------------------------------------------------------------------------
 class VelvetNavButton(QPushButton):
-    """Spring-animated sanctuary sidebar row with sliding gold accent bar and right count pill."""
+    """Authentic P3R Pause-Menu item: italicized cyan text -> skewed PURE WHITE + CRIMSON cursor on hover/active."""
 
-    def __init__(self, label: str, icon: str = "", scale: float = 1.0, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        label: str,
+        icon: str = "",
+        scale: float = 1.0,
+        color_index: int = 0,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(label, parent)
         self._label = label
         self._icon = icon
+        self._color_index = int(color_index) % len(P3R_MENU_CYANS)
         self._count_text = ""
         self._scale = max(0.75, min(1.5, float(scale)))
         self._active = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._hover = Spring(0.0, 360.0)
-        self._active_sp = Spring(0.0, 320.0)
+        self._hover = Spring(0.0, 380.0)
+        self._active_sp = Spring(0.0, 340.0)
         self._flash = 0.0
         self._ticker = FrameTicker(self._frame, self)
         self.set_scale(self._scale)
 
     def set_scale(self, scale: float) -> None:
         self._scale = max(0.75, min(1.5, float(scale)))
-        self.setFixedHeight(sp(33, self._scale, 26))
-        self.setFont(velvet_body_font(13, self._scale, bold=True))
+        self.setFixedHeight(sp(34, self._scale, 27))
+        self.setFont(p3r_italic_font(15, self._scale, heavy=True))
         self.update()
 
     def set_count(self, count: int | None) -> None:
@@ -748,12 +1049,13 @@ class VelvetNavButton(QPushButton):
         self._active = bool(on)
         self._active_sp.target = 1.0 if on else 0.0
         if on and not was and self.isVisible():
-            self._flash = 0.85
+            self._flash = 0.90
         self._ticker.start()
 
     def enterEvent(self, e) -> None:
         self._hover.target = 1.0
         self._ticker.start()
+        audio_manager.play_sfx("hover")
         super().enterEvent(e)
 
     def leaveEvent(self, e) -> None:
@@ -763,8 +1065,9 @@ class VelvetNavButton(QPushButton):
 
     def mousePressEvent(self, e) -> None:
         if e.button() == Qt.MouseButton.LeftButton:
-            self._flash = 0.9
+            self._flash = 1.0
             self._ticker.start()
+            audio_manager.play_sfx("select")
         super().mousePressEvent(e)
 
     def _frame(self, dt: float) -> bool:
@@ -784,92 +1087,119 @@ class VelvetNavButton(QPushButton):
         hov = clamp(self._hover.value)
         act = clamp(self._active_sp.value)
         fl = clamp(self._flash)
-        r = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        r = QRectF(self.rect()).adjusted(2.0, 1.5, -2.0, -1.5)
         sc = self._scale
 
-        clip = QPainterPath()
-        clip.addRoundedRect(r, 6.0, 6.0)
+        sel = max(act, hov * 0.85)
+        skew = 10.0 * sc
 
-        bg_mix = max(act, hov * 0.65)
-        if bg_mix > 0.02:
-            grad = QLinearGradient(r.topLeft(), r.topRight())
-            left_c = lerp_color(QColor(18, 40, 108, int(200 * bg_mix)), QColor("#1D47BA"), act)
-            right_c = lerp_color(QColor(12, 27, 74, int(170 * bg_mix)), QColor("#112872"), act)
-            grad.setColorAt(0.0, left_c)
-            grad.setColorAt(1.0, right_c)
-            p.fillPath(clip, grad)
-
-        p.save()
-        p.setClipPath(clip)
-        # Animated left gold/cyan Velvet accent bar
-        bar_v = max(act, hov * 0.7)
-        if bar_v > 0.02:
-            bh = r.height() * (0.28 + 0.72 * bar_v)
+        # Iconic Persona 3 Reload Cursor: crimson-red jagged triangle + pure WHITE skewed selector!
+        red_poly = QPolygonF()
+        if sel > 0.04:
+            # 1. Secondary P3R CRIMSON-RED jagged triangle behind white bar (pulses slightly on click!)
+            expand = 1.0 + 0.06 * fl
+            red_poly = QPolygonF([
+                QPointF(r.left() + 1.0, r.top() + 1.0),
+                QPointF(r.left() + (26.0 + 10.0 * act) * sc * expand, r.top()),
+                QPointF(r.left() + (16.0 + 6.0 * act) * sc * expand, r.bottom()),
+                QPointF(r.left(), r.bottom() - 1.0),
+            ])
+            # 2. Pure WHITE skewed selector polygon (shifts & opens smoothly via spring!)
+            w_end = r.left() + r.width() * (0.25 + 0.75 * sel)
+            white_poly = QPolygonF([
+                QPointF(r.left() + skew * 0.8, r.top() + 1.0),
+                QPointF(w_end, r.top() + 1.0),
+                QPointF(w_end - skew, r.bottom() - 1.0),
+                QPointF(r.left(), r.bottom() - 1.0),
+            ])
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(lerp_color(C_CYAN, C_GOLD_HI, act))
-            p.drawRect(QRectF(r.left(), r.center().y() - bh * 0.5, 3.6, bh))
+            # Subtle red accent shadow protruding on right tail when active
+            if act > 0.25:
+                p.setBrush(QColor(255, 30, 66, int(230 * act)))
+                p.drawPolygon(QPolygonF([
+                    QPointF(w_end - 4.0 * sc, r.top() + 2.0),
+                    QPointF(w_end + 5.0 * sc, r.top() + 4.0),
+                    QPointF(w_end - skew + 3.0 * sc, r.bottom() - 1.0),
+                    QPointF(w_end - skew - 4.0 * sc, r.bottom() - 1.0),
+                ]))
+            p.setBrush(QColor(255, 255, 255, int(250 * sel)))
+            p.drawPolygon(white_poly)
+            # Red left cursor arrow/triangle sitting cleanly at leading edge
+            p.setBrush(QColor(255, 30, 66, int(245 * sel)))
+            p.drawPolygon(red_poly)
 
-        if fl > 0.01:
-            prog = 1.0 - fl
-            fx = r.left() - 16.0 + prog * (r.width() + 44.0)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(92, 225, 255, int(110 * fl)))
-            p.drawPolygon(QPolygonF([
-                QPointF(fx, r.top()),
-                QPointF(fx + 22.0, r.top()),
-                QPointF(fx + 10.0, r.bottom()),
-                QPointF(fx - 12.0, r.bottom()),
-            ]))
-        p.restore()
+            # Click diagonal cyan/white flash sweep
+            if fl > 0.02:
+                clip = QPainterPath()
+                clip.addPolygon(white_poly)
+                clip.closeSubpath()
+                p.save()
+                p.setClipPath(clip)
+                prog = 1.0 - fl
+                fx = r.left() - 14.0 + prog * (r.width() + 40.0)
+                p.setBrush(QColor(22, 207, 251, int(150 * fl)))
+                p.drawPolygon(QPolygonF([
+                    QPointF(fx, r.top()),
+                    QPointF(fx + 22.0, r.top()),
+                    QPointF(fx + 10.0, r.bottom()),
+                    QPointF(fx - 12.0, r.bottom()),
+                ]))
+                p.restore()
 
-        if act > 0.05 or hov > 0.1:
-            bd = lerp_color(C_BORDER, C_COBALT_HI, max(act, hov * 0.6))
-            p.setPen(QPen(bd, 1.2))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(r, 6.0, 6.0)
-
-        # Slide text slightly right on active/hover (tactile Persona polish!)
-        x = r.left() + 11.0 * sc + 3.0 * max(act, hov * 0.6)
+        # Icon + Slanted Italic P3R Text (shifts right slightly on active/hover!)
+        on_white = sel > 0.48
+        idle_cyan = P3R_MENU_CYANS[self._color_index]
+        x = r.left() + (12.0 + 5.0 * sel) * sc
         if self._icon:
             ic = 13.5 * sc
-            draw_velvet_icon(
-                p, self._icon, QRectF(x, r.center().y() - ic * 0.5, ic, ic),
-                C_GOLD_HI if act > 0.5 else C_CYAN if hov > 0.4 else C_SUB,
-            )
-            x += ic + 7.0 * sc
+            icon_col = C_WHITE if on_white and x < r.left() + 24.0 * sc else (C_NAVY if on_white else idle_cyan)
+            draw_velvet_icon(p, self._icon, QRectF(x, r.center().y() - ic * 0.5, ic, ic), icon_col)
+            x += ic + 7.5 * sc
 
+        # Right count pill (high-contrast dark navy pill on white selector!)
         pill_w = 0.0
         if self._count_text:
-            cf = velvet_display_font(11, sc, bold=True)
+            cf = p3r_italic_font(11, sc, heavy=True)
             cfm = QFontMetrics(cf)
             pw = max(22.0 * sc, cfm.horizontalAdvance(self._count_text) + 12.0 * sc)
             ph = 18.0 * sc
-            pr = QRectF(r.right() - pw - 6.0 * sc, r.center().y() - ph * 0.5, pw, ph)
-            p.setPen(QPen(C_GOLD if act > 0.5 else C_BORDER, 1.0))
-            p.setBrush(C_GOLD_BG if act > 0.5 else QColor("#091642"))
-            p.drawRoundedRect(pr, ph * 0.45, ph * 0.45)
+            pr = QRectF(r.right() - pw - 9.0 * sc, r.center().y() - ph * 0.5, pw, ph)
+            p.setPen(QPen(C_CYAN if on_white else C_BORDER_HI, 1.0))
+            p.setBrush(C_NAVY if on_white else QColor("#071F56"))
+            p.drawRoundedRect(pr, 2.5, 2.5)
             p.setFont(cf)
-            p.setPen(C_GOLD_HI if act > 0.5 else C_SUB)
+            p.setPen(C_ICE if on_white else C_SKY)
             p.drawText(pr, Qt.AlignmentFlag.AlignCenter.value, self._count_text)
-            pill_w = pw + 12.0 * sc
+            pill_w = pw + 14.0 * sc
 
         p.setFont(self.font())
-        p.setPen(C_WHITE if act > 0.35 else C_TEXT)
         tw = max(20.0, r.right() - x - pill_w - 4.0)
-        elided = QFontMetrics(self.font()).elidedText(self._label, Qt.TextElideMode.ElideRight, int(tw))
-        p.drawText(
-            QRectF(x, r.top(), tw, r.height()),
-            Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignLeft.value,
-            elided,
-        )
+        elided = QFontMetrics(self.font()).elidedText(self._label.upper(), Qt.TextElideMode.ElideRight, int(tw))
+        text_rect = QRectF(x, r.top(), tw, r.height())
+
+        # Crisp dark ink on pure-white cursor, or luminous P3R cyan triad when idle
+        p.setPen(C_NAVY if on_white else idle_cyan)
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignLeft.value, elided)
+
+        # Signature P3R overlap trick: clip text to crimson triangle -> overlapping pixels turn vivid P3R red!
+        if on_white and not red_poly.isEmpty():
+            p.save()
+            red_clip = QPainterPath()
+            red_clip.addPolygon(red_poly)
+            red_clip.closeSubpath()
+            p.setClipPath(red_clip)
+            p.setPen(C_WHITE)
+            p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignLeft.value, elided)
+            p.restore()
+
         p.end()
 
 
 # ---------------------------------------------------------------------------
-# 6. Velvet CheckBox, ComboBox, SpinBox, DateTimeEdit (Morgana crisp vector style)
+# 7. P3R CheckBox, ComboBox, SpinBox, DateTimeEdit (crisp vector cyan accents)
 # ---------------------------------------------------------------------------
 class VelvetCheckBox(QCheckBox):
-    """Crisp Persona Velvet Room checkbox with royal-cobalt fill, white checkmark & word-wrap."""
+    """Crisp Persona 3 Reload checkbox with electric-cyan fill, dark navy checkmark & word-wrap."""
 
     def __init__(self, text: str, scale: float = 1.0, parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
@@ -884,12 +1214,18 @@ class VelvetCheckBox(QCheckBox):
     def enterEvent(self, e) -> None:
         self._hovered = True
         self.update()
+        audio_manager.play_sfx("hover")
         super().enterEvent(e)
 
     def leaveEvent(self, e) -> None:
         self._hovered = False
         self.update()
         super().leaveEvent(e)
+
+    def mousePressEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            audio_manager.play_sfx("select")
+        super().mousePressEvent(e)
 
     def hitButton(self, pos: QPoint) -> bool:
         return self.rect().contains(pos)
@@ -927,20 +1263,20 @@ class VelvetCheckBox(QCheckBox):
         tx = self._text_left()
         box = QRectF(1.0, (self.height() - bs) * 0.5, bs, bs)
         if self.isChecked():
-            grad = QLinearGradient(box.topLeft(), box.bottomLeft())
-            grad.setColorAt(0.0, C_COBALT_HI)
-            grad.setColorAt(1.0, C_COBALT)
-            p.setPen(QPen(C_GOLD_HI, 1.6))
+            grad = QLinearGradient(box.topLeft(), box.bottomRight())
+            grad.setColorAt(0.0, C_AQUA)
+            grad.setColorAt(1.0, C_CYAN)
+            p.setPen(QPen(C_WHITE, 1.5))
             p.setBrush(grad)
-            p.drawRoundedRect(box, 4.0, 4.0)
+            p.drawRoundedRect(box, 2.5, 2.5)
             c = box.center()
-            p.setPen(QPen(C_WHITE, 2.2 * sc, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setPen(QPen(C_NAVY, 2.4 * sc, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             p.drawLine(QPointF(c.x() - 4.2 * sc, c.y() + 0.4 * sc), QPointF(c.x() - 1.1 * sc, c.y() + 3.5 * sc))
             p.drawLine(QPointF(c.x() - 1.1 * sc, c.y() + 3.5 * sc), QPointF(c.x() + 4.6 * sc, c.y() - 3.6 * sc))
         else:
-            p.setPen(QPen(C_CYAN if self._hovered else C_BORDER_HI, 1.5))
+            p.setPen(QPen(C_AQUA if self._hovered else C_BORDER_HI, 1.5))
             p.setBrush(C_SURFACE if self._hovered else C_RAIL)
-            p.drawRoundedRect(box, 4.0, 4.0)
+            p.drawRoundedRect(box, 2.5, 2.5)
         p.setFont(self.font())
         p.setPen(C_TEXT if self.isEnabled() else C_MUTED)
         p.drawText(
@@ -951,12 +1287,12 @@ class VelvetCheckBox(QCheckBox):
         p.end()
 
 
-def _paint_gold_chevrons(widget, dropdown: bool = False) -> None:
+def _paint_p3r_chevrons(widget, dropdown: bool = False) -> None:
     p = QPainter(widget)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     enabled = widget.isEnabled()
+    col = C_AQUA if enabled else C_MUTED
     if dropdown:
-        col = C_GOLD_HI if enabled else C_MUTED
         p.setPen(QPen(col, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         cx, cy = widget.width() - 13.0, widget.height() * 0.5
         p.drawLine(QPointF(cx - 3.8, cy - 1.8), QPointF(cx, cy + 2.3))
@@ -969,7 +1305,6 @@ def _paint_gold_chevrons(widget, dropdown: bool = False) -> None:
     st = widget.style()
     r_up = st.subControlRect(QStyle.ComplexControl.CC_SpinBox, opt, QStyle.SubControl.SC_SpinBoxUp, widget)
     r_dn = st.subControlRect(QStyle.ComplexControl.CC_SpinBox, opt, QStyle.SubControl.SC_SpinBoxDown, widget)
-    col = C_GOLD_HI if enabled else C_MUTED
     p.setPen(QPen(col, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     if r_up.isValid() and r_up.width() > 4:
         cx, cy = r_up.center().x() + 0.5, r_up.center().y() + 1.0
@@ -985,26 +1320,26 @@ def _paint_gold_chevrons(widget, dropdown: bool = False) -> None:
 class VelvetComboBox(QComboBox):
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
-        _paint_gold_chevrons(self, dropdown=True)
+        _paint_p3r_chevrons(self, dropdown=True)
 
 
 class VelvetSpinBox(QSpinBox):
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
-        _paint_gold_chevrons(self, dropdown=False)
+        _paint_p3r_chevrons(self, dropdown=False)
 
 
 class VelvetDateTimeEdit(QDateTimeEdit):
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
-        _paint_gold_chevrons(self, dropdown=self.calendarPopup())
+        _paint_p3r_chevrons(self, dropdown=self.calendarPopup())
 
 
 # ---------------------------------------------------------------------------
-# 7. VelvetKpiCard (Interactive Velvet Room KPI stat card with flash sweep)
+# 8. VelvetKpiCard (Interactive Persona 3 Reload Angled Glass-Shard KPI Block)
 # ---------------------------------------------------------------------------
 class VelvetKpiCard(QFrame):
-    """Interactive Persona Velvet Room KPI summary card (inspired by Morgana _P5KpiCard)."""
+    """Interactive Persona 3 Reload angled glass-shard KPI card with caustic sheen & SFX."""
 
     clicked = pyqtSignal()
 
@@ -1053,19 +1388,19 @@ class VelvetKpiCard(QFrame):
     def _apply_fonts(self) -> None:
         sc = self._scale
         self._title_lbl.setStyleSheet(
-            f'color: #A6BEE8; font-family: "Barlow Condensed", sans-serif; '
-            f'font-size: {sp(10, sc, 8)}px; font-weight: 800; letter-spacing: 0.9px; background: transparent;'
+            f'color: #9AD3F5; font-family: "Barlow Condensed", sans-serif; font-style: italic; '
+            f'font-size: {sp(10.5, sc, 8)}px; font-weight: 800; letter-spacing: 0.9px; background: transparent;'
         )
         self._hint_lbl.setStyleSheet(
-            f'color: {self._accent_hex}; font-family: "Barlow Condensed", sans-serif; '
-            f'font-size: {sp(9.5, sc, 8)}px; font-weight: 800; background: transparent;'
+            f'color: {self._accent_hex}; font-family: "Barlow Condensed", sans-serif; font-style: italic; '
+            f'font-size: {sp(9.5, sc, 8)}px; font-weight: 900; background: transparent;'
         )
         self.val_lbl.setStyleSheet(
             f'color: {self._accent_hex}; font-family: "Anton", "Barlow Condensed", sans-serif; '
-            f'font-size: {sp(19, sc, 14)}px; background: transparent;'
+            f'font-size: {sp(20, sc, 14)}px; background: transparent;'
         )
         self.sub_lbl.setStyleSheet(
-            f'color: #829CCE; font-size: {sp(10, sc, 8)}px; background: transparent;'
+            f'color: #7DB8E8; font-size: {sp(10, sc, 8)}px; background: transparent;'
         )
 
     def set_scale(self, scale: float) -> None:
@@ -1093,6 +1428,7 @@ class VelvetKpiCard(QFrame):
         if self._hint:
             self._hint_lbl.setVisible(True)
         self._ticker.start()
+        audio_manager.play_sfx("hover")
         super().enterEvent(e)
 
     def leaveEvent(self, e) -> None:
@@ -1106,6 +1442,7 @@ class VelvetKpiCard(QFrame):
             self._press.target = 1.0
             self._flash = 1.0
             self._ticker.start()
+            audio_manager.play_sfx("select")
             self.clicked.emit()
         super().mousePressEvent(e)
 
@@ -1134,30 +1471,49 @@ class VelvetKpiCard(QFrame):
         if prs > 0.01:
             p.translate(0.0, 1.2 * prs)
 
+        ch = 7.0
+        poly = QPolygonF([
+            QPointF(r.left() + ch, r.top()),
+            QPointF(r.right(), r.top()),
+            QPointF(r.right(), r.bottom() - ch),
+            QPointF(r.right() - ch, r.bottom()),
+            QPointF(r.left(), r.bottom()),
+            QPointF(r.left(), r.top() + ch),
+        ])
         clip = QPainterPath()
-        clip.addRoundedRect(r, 8.0, 8.0)
+        clip.addPolygon(poly)
+        clip.closeSubpath()
 
         bg = QLinearGradient(r.topLeft(), r.bottomRight())
         t0 = self._tint.lighter(int(100 + 24 * hov + (16 if self._active else 0)))
         bg.setColorAt(0.0, t0)
-        bg.setColorAt(0.65, QColor("#102464") if (hov > 0.2 or self._active) else QColor("#0C1C50"))
-        bg.setColorAt(1.0, QColor("#08143B"))
+        bg.setColorAt(0.65, QColor("#0E327E") if (hov > 0.2 or self._active) else QColor("#092460"))
+        bg.setColorAt(1.0, QColor("#05163F"))
         p.fillPath(clip, bg)
 
         p.save()
         p.setClipPath(clip)
         p.setPen(Qt.PenStyle.NoPen)
-        bar_w = 3.5 + 2.0 * max(hov, 1.0 if self._active else 0.0)
-        p.setBrush(self._accent)
+        # Translucent diagonal P3R glass caustic shard inside card
+        p.setBrush(QColor(22, 207, 251, int(14 + 18 * hov)))
+        p.drawPolygon(QPolygonF([
+            QPointF(r.right() - 48.0, r.top()),
+            QPointF(r.right() - 12.0, r.top()),
+            QPointF(r.right() - 34.0, r.bottom()),
+            QPointF(r.right() - 70.0, r.bottom()),
+        ]))
+        # Left slanted accent stripe
+        bar_w = 3.8 + 2.0 * max(hov, 1.0 if self._active else 0.0)
+        p.setBrush(C_P3R_RED if self._active else self._accent)
         p.drawRect(QRectF(r.left(), r.top(), bar_w, r.height()))
-        p.setBrush(QColor(255, 255, 255, int(18 + 24 * hov)))
+        p.setBrush(QColor(255, 255, 255, int(22 + 28 * hov)))
         p.drawRect(QRectF(r.left(), r.top(), r.width(), 1.2))
         if fl > 0.01:
             prog = 1.0 - fl
             fx = r.left() - 20.0 + prog * (r.width() + 56.0)
             fw = max(22.0, r.width() * 0.28)
             fc = QColor(self._accent)
-            fc.setAlpha(int(105 * fl))
+            fc.setAlpha(int(115 * fl))
             p.setBrush(fc)
             p.drawPolygon(QPolygonF([
                 QPointF(fx, r.top()),
@@ -1165,30 +1521,28 @@ class VelvetKpiCard(QFrame):
                 QPointF(fx + fw - 16.0, r.bottom()),
                 QPointF(fx - 16.0, r.bottom()),
             ]))
-            p.setBrush(QColor(255, 255, 255, int(45 * fl)))
-            p.drawRect(r)
         p.restore()
 
-        bd = lerp_color(C_BORDER, self._accent, max(hov * 0.85, 0.92 if self._active else fl))
+        bd = lerp_color(C_BORDER, C_WHITE if self._active else self._accent, max(hov * 0.85, 0.92 if self._active else fl))
         p.setPen(QPen(bd, 1.5 if (self._active or hov > 0.2 or fl > 0.1) else 1.1))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(r, 8.0, 8.0)
+        p.drawPolygon(poly)
         p.end()
 
 
 # ---------------------------------------------------------------------------
-# 8. VelvetToastOverlay (Floating Slanted Persona Velvet Room Toast)
+# 9. VelvetToastOverlay (Floating Skewed Pure-White & Cyan P3R Toast!)
 # ---------------------------------------------------------------------------
 class VelvetToastOverlay(QWidget):
-    """Floating slanted Persona Velvet Room toast notification (inspired by Morgana P5ToastOverlay)."""
+    """Floating Persona 3 Reload skewed white + electric-cyan + crimson-notch toast notification."""
 
     TONES = {
-        "ok":      (C_MINT,    C_BLACK, "✓"),
-        "velvet":  (C_COBALT,  C_WHITE, "✦"),
-        "gold":    (C_GOLD_HI, C_BLACK, "★"),
-        "warn":    (C_GOLD,    C_BLACK, "!"),
+        "ok":      (C_MINT,    C_NAVY,  "✓"),
+        "velvet":  (C_CYAN,    C_NAVY,  "✦"),
+        "gold":    (C_AQUA,    C_NAVY,  "★"),
+        "warn":    (C_P3R_RED, C_WHITE, "!"),
         "morgana": (C_CRIMSON, C_WHITE, "★"),
-        "err":     (C_CRIMSON, C_WHITE, "×"),
+        "err":     (C_P3R_RED, C_WHITE, "×"),
     }
 
     def __init__(self, parent: QWidget, scale: float = 1.0) -> None:
@@ -1207,21 +1561,34 @@ class VelvetToastOverlay(QWidget):
 
     def set_scale(self, scale: float) -> None:
         self._scale = max(0.75, min(1.5, float(scale)))
-        if self.isVisible():
+        if self.isVisible() and self._text:
+            sc = self._scale
+            par = self.parentWidget()
+            max_w = max(240, (par.width() - 60) if par else 460)
+            f = velvet_body_font(13, sc, bold=True)
+            tw = QFontMetrics(f).horizontalAdvance(self._text)
+            w = min(max_w, max(sp(175, sc, 134), tw + sp(72, sc, 54)))
+            h = sp(38, sc, 28)
+            self.setFixedSize(w + 10, h + 10)
             self._reposition()
 
-    def show_toast(self, message: str, tone: str = "velvet", ms: int = 2400) -> None:
+    def show_toast(self, message: str, tone: str = "velvet", ms: int = 2400, quiet: bool = False) -> None:
         msg = (message or "").strip()
         if not msg:
             return
         self._text = msg
         self._tone = tone if tone in self.TONES else "velvet"
+        if not quiet:
+            if self._tone == "err":
+                audio_manager.play_sfx("error")
+            elif self._tone in ("ok", "gold", "morgana"):
+                audio_manager.play_sfx("notify")
         sc = self._scale
         par = self.parentWidget()
         max_w = max(240, (par.width() - 60) if par else 460)
         f = velvet_body_font(13, sc, bold=True)
         tw = QFontMetrics(f).horizontalAdvance(msg)
-        w = min(max_w, max(sp(170, sc, 130), tw + sp(68, sc, 52)))
+        w = min(max_w, max(sp(175, sc, 134), tw + sp(72, sc, 54)))
         h = sp(38, sc, 28)
         self.setFixedSize(w + 10, h + 10)
         self._reposition()
@@ -1277,7 +1644,7 @@ class VelvetToastOverlay(QWidget):
         p.setOpacity(sv)
         p.translate(0.0, (1.0 - sv) * 14.0 * sc)
 
-        skew = 10.0 * sc
+        skew = 11.0 * sc
         r = QRectF(3.0, 2.0, self.width() - 10.0, self.height() - 10.0)
         poly = QPolygonF([
             QPointF(r.left() + skew, r.top()),
@@ -1287,17 +1654,18 @@ class VelvetToastOverlay(QWidget):
         ])
 
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 150))
+        p.setBrush(QColor(2, 11, 31, 170))
         p.drawPolygon(poly.translated(5.0, 5.0))
         p.setBrush(accent)
         p.drawPolygon(poly.translated(3.0, 3.0))
-        p.setBrush(QColor("#061033"))
+        # Pure WHITE P3R floating notification surface!
+        p.setBrush(C_WHITE)
         p.drawPolygon(poly)
 
         clip = QPainterPath()
         clip.addPolygon(poly)
         clip.closeSubpath()
-        badge_w = 29.0 * sc
+        badge_w = 30.0 * sc
         p.save()
         p.setClipPath(clip)
         slash = QPolygonF([
@@ -1308,12 +1676,17 @@ class VelvetToastOverlay(QWidget):
         ])
         p.setBrush(accent)
         p.drawPolygon(slash)
-        p.setPen(pen(C_WHITE, 1.4))
-        p.drawLine(QPointF(r.left() + skew + badge_w + 1.0, r.top()),
-                   QPointF(r.left() + badge_w + 1.0, r.bottom()))
+        # Signature tiny P3R crimson diagonal razor slash
+        p.setBrush(C_P3R_RED)
+        p.drawPolygon(QPolygonF([
+            QPointF(r.left() + skew + badge_w + 2.0, r.top()),
+            QPointF(r.left() + skew + badge_w + 5.5, r.top()),
+            QPointF(r.left() + badge_w + 5.5, r.bottom()),
+            QPointF(r.left() + badge_w + 2.0, r.bottom()),
+        ]))
         p.restore()
 
-        p.setPen(pen(C_WHITE, 1.7))
+        p.setPen(pen(C_CYAN if self._tone != "err" else C_P3R_RED, 1.7))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPolygon(poly)
 
@@ -1324,8 +1697,8 @@ class VelvetToastOverlay(QWidget):
 
         f = velvet_body_font(13, sc, bold=True)
         p.setFont(f)
-        p.setPen(C_WHITE)
-        tx = r.left() + skew + badge_w + 9.0 * sc
+        p.setPen(C_NAVY)
+        tx = r.left() + skew + badge_w + 11.0 * sc
         tw = max(40.0, r.right() - tx - skew - 4.0 * sc)
         elided = QFontMetrics(f).elidedText(self._text, Qt.TextElideMode.ElideRight, int(tw))
         p.drawText(QRectF(tx, r.top(), tw, r.height()),
@@ -1334,36 +1707,35 @@ class VelvetToastOverlay(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# 9. VelvetSparkleOverlay (0%-CPU-when-idle Blue Butterflies & Sparkles!)
+# 10. VelvetSparkleOverlay (0%-CPU-when-idle P3R Glass Shards, Bubbles & Ripples!)
 # ---------------------------------------------------------------------------
 @dataclass
-class _VelvetParticle:
-    kind: str  # "sparkle" | "butterfly" | "ring"
+class _P3RParticle:
+    kind: str  # "shard" | "bubble" | "ring"
     x: float
     y: float
     vx: float
     vy: float
     size: float
     life: float = 0.0
-    max_life: float = 1.1
+    max_life: float = 1.0
     rot: float = 0.0
     vrot: float = 0.0
-    phase: float = 0.0
     color: QColor = field(default_factory=lambda: QColor(C_CYAN))
 
 
 class VelvetSparkleOverlay(QWidget):
-    """Click-through Velvet Room particle celebration overlay (0% CPU when idle)."""
+    """Click-through Persona 3 Reload glass-shard, rising-bubble & double-ripple burst (0% idle CPU)."""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self._particles: list[_VelvetParticle] = []
+        self._particles: list[_P3RParticle] = []
         self._ticker = FrameTicker(self._frame, self)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.hide()
 
-    def burst(self, x: float | None = None, y: float | None = None, *, tone: str = "velvet", count: int = 12) -> None:
+    def burst(self, x: float | None = None, y: float | None = None, *, tone: str = "velvet", count: int = 14) -> None:
         par = self.parentWidget()
         if par is None:
             return
@@ -1371,39 +1743,44 @@ class VelvetSparkleOverlay(QWidget):
         cx = float(par.width() * 0.5) if x is None else float(x)
         cy = float(par.height() * 0.45) if y is None else float(y)
         palette = (
-            (C_CYAN, C_COBALT_HI, C_GOLD_HI, C_WHITE)
+            (C_CYAN, C_AQUA, C_WHITE, C_ICE, C_P3R_RED)
             if tone != "morgana"
-            else (C_CRIMSON_HI, C_GOLD_HI, C_WHITE, C_CYAN)
+            else (C_P3R_RED, C_WHITE, C_CYAN, C_P3R_RED_SOFT)
         )
-        # Expanding Velvet ring
-        self._particles.append(_VelvetParticle(
-            kind="ring", x=cx, y=cy, vx=0.0, vy=0.0, size=18.0,
-            max_life=0.65, color=QColor(palette[0]),
+        # Signature P3R expanding double-circle water ripple!
+        self._particles.append(_P3RParticle(
+            kind="ring", x=cx, y=cy, vx=0.0, vy=0.0, size=14.0,
+            max_life=0.60, color=QColor(palette[0]),
         ))
-        # 2 fluttering Velvet Blue Butterflies
-        for i in range(2):
-            ang = -math.pi * 0.5 + (-0.55 if i == 0 else 0.55) + random.uniform(-0.2, 0.2)
-            spd = random.uniform(55.0, 95.0)
-            self._particles.append(_VelvetParticle(
-                kind="butterfly", x=cx, y=cy,
-                vx=math.cos(ang) * spd, vy=math.sin(ang) * spd - 20.0,
-                size=random.uniform(20.0, 26.0), max_life=1.25,
-                phase=random.uniform(0.0, 6.28),
+        self._particles.append(_P3RParticle(
+            kind="ring", x=cx, y=cy, vx=0.0, vy=0.0, size=6.0,
+            max_life=0.78, color=QColor(C_WHITE),
+        ))
+        # Rising translucent underwater bubbles
+        for _ in range(5):
+            self._particles.append(_P3RParticle(
+                kind="bubble",
+                x=cx + random.uniform(-24.0, 24.0),
+                y=cy + random.uniform(-10.0, 14.0),
+                vx=random.uniform(-24.0, 24.0),
+                vy=random.uniform(-110.0, -55.0),
+                size=random.uniform(4.5, 9.5),
+                max_life=random.uniform(0.75, 1.25),
+                color=QColor(C_ICE),
             ))
-        # Crisp 4-point Velvet sparkles
+        # Crisp angular P3R translucent glass shards
         for _ in range(min(18, count)):
             ang = random.uniform(0.0, math.tau)
-            spd = random.uniform(45.0, 155.0)
-            self._particles.append(_VelvetParticle(
-                kind="sparkle", x=cx, y=cy,
-                vx=math.cos(ang) * spd, vy=math.sin(ang) * spd - 15.0,
-                size=random.uniform(6.0, 12.0), max_life=random.uniform(0.65, 1.15),
-                rot=random.uniform(0.0, 360.0), vrot=random.uniform(-140.0, 140.0),
+            spd = random.uniform(55.0, 170.0)
+            self._particles.append(_P3RParticle(
+                kind="shard", x=cx, y=cy,
+                vx=math.cos(ang) * spd, vy=math.sin(ang) * spd - 12.0,
+                size=random.uniform(7.0, 14.0), max_life=random.uniform(0.55, 1.05),
+                rot=random.uniform(0.0, 360.0), vrot=random.uniform(-220.0, 220.0),
                 color=QColor(random.choice(palette)),
             ))
-        # Bound max particles to protect memory
-        if len(self._particles) > 64:
-            self._particles = self._particles[-64:]
+        if len(self._particles) > 68:
+            self._particles = self._particles[-68:]
         self.show()
         self.raise_()
         self._ticker.start()
@@ -1414,18 +1791,18 @@ class VelvetSparkleOverlay(QWidget):
         self.hide()
 
     def _frame(self, dt: float) -> bool:
-        alive: list[_VelvetParticle] = []
+        alive: list[_P3RParticle] = []
         for pt in self._particles:
             pt.life += dt
             if pt.life >= pt.max_life:
                 continue
-            pt.vx *= max(0.0, 1.0 - 1.8 * dt)
-            pt.vy *= max(0.0, 1.0 - 1.6 * dt)
-            if pt.kind == "butterfly":
-                pt.phase += dt * 14.0
-                pt.x += (pt.vx + math.sin(pt.phase * 0.5) * 18.0) * dt
-                pt.y += (pt.vy - 12.0) * dt
+            if pt.kind == "bubble":
+                pt.vx *= max(0.0, 1.0 - 1.2 * dt)
+                pt.x += (pt.vx + math.sin(pt.life * 9.0) * 16.0) * dt
+                pt.y += pt.vy * dt
             else:
+                pt.vx *= max(0.0, 1.0 - 2.2 * dt)
+                pt.vy *= max(0.0, 1.0 - 2.0 * dt)
                 pt.x += pt.vx * dt
                 pt.y += pt.vy * dt
                 pt.rot += pt.vrot * dt
@@ -1448,36 +1825,48 @@ class VelvetSparkleOverlay(QWidget):
             p.save()
             p.setOpacity(alpha)
             if pt.kind == "ring":
-                rad = pt.size + prog * 68.0
-                p.setPen(QPen(pt.color, max(1.0, 3.0 * (1.0 - prog))))
+                rad = pt.size + prog * 76.0
+                p.setPen(QPen(pt.color, max(1.0, 2.8 * (1.0 - prog))))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawEllipse(QPointF(pt.x, pt.y), rad, rad)
-            elif pt.kind == "butterfly":
-                flap = 0.65 + 0.35 * abs(math.sin(pt.phase))
-                _draw_velvet_butterfly(p, pt.x, pt.y, pt.size, wing_flap=flap, glow=0.7 * alpha)
+            elif pt.kind == "bubble":
+                p.setPen(QPen(C_WHITE, 1.2))
+                p.setBrush(QColor(119, 254, 252, 55))
+                p.drawEllipse(QPointF(pt.x, pt.y), pt.size, pt.size)
+                # Specular water-bubble glint
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(C_WHITE)
+                p.drawEllipse(QPointF(pt.x - pt.size * 0.32, pt.y - pt.size * 0.32), pt.size * 0.22, pt.size * 0.22)
             else:
                 p.translate(pt.x, pt.y)
                 p.rotate(pt.rot)
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(pt.color)
-                sz = pt.size * (0.65 + 0.45 * math.sin(prog * math.pi))
-                p.drawPolygon(star_polygon(0.0, 0.0, sz, sz * 0.30, 4))
+                sz = pt.size * (1.0 - 0.35 * prog)
+                p.drawPolygon(shard_polygon(0.0, 0.0, sz * 1.35, sz * 0.65))
             p.restore()
         p.end()
 
 
 # ---------------------------------------------------------------------------
-# 10. VelvetFileCardDelegate (Custom Painted Persona Velvet Room File Cards)
+# 11. VelvetFileCardDelegate (Persona 3 Reload Camp-Menu File Cards!)
 # ---------------------------------------------------------------------------
 class VelvetFileCardDelegate(QStyledItemDelegate):
-    """Rich Persona Velvet Room file/note card renderer (inspired by Morgana NoteCardDelegate)."""
+    """Persona 3 Reload file/note card: ocean glass at rest -> crisp PURE WHITE + crimson slash when selected!"""
 
-    KIND_COLORS = {
-        "note":   (QColor("#1742B8"), C_CYAN,              "MD"),
-        "pdf":    (QColor("#6E152E"), QColor("#FF8DA8"),   "PDF"),
-        "office": (QColor("#0F4A3C"), C_MINT,              "DOC"),
-        "image":  (QColor("#1A3D78"), QColor("#7CE8FF"),   "IMG"),
-        "code":   (QColor("#3D3010"), C_GOLD_HI,           "CODE"),
+    KIND_COLORS_DARK = {
+        "note":   (QColor("#0D3E8F"), C_ICE,             "MD"),
+        "pdf":    (QColor("#5C122B"), QColor("#FF8BA5"), "PDF"),
+        "office": (QColor("#09414A"), C_MINT,            "DOC"),
+        "image":  (QColor("#103B78"), C_SKY,             "IMG"),
+        "code":   (QColor("#0D3A6B"), C_AQUA,            "CODE"),
+    }
+    KIND_COLORS_SEL = {
+        "note":   (C_NAVY,            C_ICE,             "MD"),
+        "pdf":    (C_P3R_RED,         C_WHITE,           "PDF"),
+        "office": (QColor("#0B4F4A"), C_WHITE,           "DOC"),
+        "image":  (QColor("#0D3B8E"), C_WHITE,           "IMG"),
+        "code":   (QColor("#0A2E66"), C_AQUA,            "CODE"),
     }
 
     def __init__(self, view: QListWidget, scale: float = 1.0) -> None:
@@ -1489,7 +1878,7 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
         self._sc = max(0.75, min(1.5, float(scale)))
         self._title_font = velvet_body_font(14, self._sc, bold=True)
         self._sub_font = velvet_body_font(11.5, self._sc, bold=False)
-        self._chip_font = velvet_display_font(10.5, self._sc, bold=True)
+        self._chip_font = p3r_italic_font(10.5, self._sc, heavy=True)
         self._date_font = velvet_body_font(10.5, self._sc, bold=False)
 
     def sizeHint(self, option, index) -> QSize:
@@ -1516,61 +1905,96 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        if selected:
-            bg0, bg1, bd = QColor("#1E46B8"), QColor("#122B78"), C_GOLD_HI
-        elif hovered:
-            bg0, bg1, bd = QColor("#173387"), QColor("#0F2362"), C_CYAN
-        else:
-            bg0, bg1, bd = QColor("#112566"), QColor("#0B1A4B"), C_BORDER
+        ch = 7.0
+        poly = QPolygonF([
+            QPointF(card.left() + ch, card.top()),
+            QPointF(card.right(), card.top()),
+            QPointF(card.right(), card.bottom() - ch),
+            QPointF(card.right() - ch, card.bottom()),
+            QPointF(card.left(), card.bottom()),
+            QPointF(card.left(), card.top() + ch),
+        ])
+        clip = QPainterPath()
+        clip.addPolygon(poly)
+        clip.closeSubpath()
 
-        grad = QLinearGradient(card.topLeft(), card.bottomLeft())
+        if selected:
+            # Iconic P3R active item highlight: crisp PURE WHITE -> ICE CYAN with red slash!
+            bg0, bg1, bd = C_WHITE, QColor("#DCF7FF"), C_CYAN
+        elif hovered:
+            bg0, bg1, bd = QColor("#123C96"), QColor("#0B276B"), C_CYAN
+        else:
+            bg0, bg1, bd = QColor("#0C2A6C"), QColor("#071B49"), C_BORDER
+
+        grad = QLinearGradient(card.topLeft(), card.bottomRight())
         grad.setColorAt(0.0, bg0)
         grad.setColorAt(1.0, bg1)
-        painter.setPen(QPen(bd, 1.4 if selected else 1.1))
-        painter.setBrush(grad)
-        painter.drawRoundedRect(card, 8.0, 8.0)
+        painter.fillPath(clip, grad)
 
-        # Left Persona Velvet stripe (Gold when pinned/selected, Cyan on hover)
-        if selected or pinned or hovered:
-            painter.setPen(Qt.PenStyle.NoPen)
-            stripe_col = C_GOLD_HI if (selected or pinned) else C_CYAN
-            painter.setBrush(stripe_col)
-            painter.drawRoundedRect(QRectF(card.left(), card.top() + 5, 3.6, card.height() - 10), 1.6, 1.6)
-
-        # Top subtle specular edge
+        painter.save()
+        painter.setClipPath(clip)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 28 if selected else 15))
-        painter.drawRect(QRectF(card.left() + 8, card.top() + 1, card.width() - 16, 1.0))
+
+        if selected:
+            # Signature P3R diagonal cyan sheen + bold crimson left cursor triangle!
+            painter.setBrush(QColor(22, 207, 251, 38))
+            painter.drawPolygon(QPolygonF([
+                QPointF(card.right() - 78.0, card.top()),
+                QPointF(card.right() - 28.0, card.top()),
+                QPointF(card.right() - 56.0, card.bottom()),
+                QPointF(card.right() - 106.0, card.bottom()),
+            ]))
+            painter.setBrush(C_P3R_RED)
+            painter.drawPolygon(QPolygonF([
+                QPointF(card.left(), card.top()),
+                QPointF(card.left() + 12.0 * sc, card.top()),
+                QPointF(card.left() + 5.5 * sc, card.bottom()),
+                QPointF(card.left(), card.bottom()),
+            ]))
+        elif pinned or hovered:
+            painter.setBrush(C_AQUA if pinned else C_CYAN)
+            painter.drawRect(QRectF(card.left(), card.top(), 4.0, card.height()))
+
+        # Top glass edge glint
+        painter.setBrush(QColor(255, 255, 255, 36 if not selected else 140))
+        painter.drawRect(QRectF(card.left() + 8, card.top() + 0.5, card.width() - 16, 1.0))
+        painter.restore()
+
+        painter.setPen(QPen(bd, 1.6 if selected else 1.1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPolygon(poly)
 
         # File kind pill badge (top-left)
         doc_kind = str(item.get("doc_kind") or "file")
         ext = str(item.get("ext") or "")
-        k_bg, k_fg, k_lbl = self.KIND_COLORS.get(
-            doc_kind, (QColor("#1A2D64"), C_SUB, ext.lstrip(".").upper()[:4] or "FILE")
+        kmap = self.KIND_COLORS_SEL if selected else self.KIND_COLORS_DARK
+        k_bg, k_fg, k_lbl = kmap.get(
+            doc_kind,
+            (C_NAVY if selected else QColor("#12306E"), C_ICE if selected else C_SKY, ext.lstrip(".").upper()[:4] or "FILE"),
         )
         if doc_kind == "office" and ext:
             k_lbl = ext.lstrip(".").upper()[:4]
 
-        x0 = card.left() + 11.0 * sc
+        x0 = card.left() + (15.0 if selected else 11.0) * sc
         top_y = card.top() + 8.0 * sc
         cfm = QFontMetrics(self._chip_font)
-        kw = max(30.0 * sc, cfm.horizontalAdvance(k_lbl) + 10.0 * sc)
+        kw = max(30.0 * sc, cfm.horizontalAdvance(k_lbl) + 11.0 * sc)
         kh = 18.0 * sc
         k_rect = QRectF(x0, top_y, kw, kh)
         painter.setBrush(k_bg)
-        painter.setPen(QPen(k_fg, 0.9))
-        painter.drawRoundedRect(k_rect, 4.0, 4.0)
+        painter.setPen(QPen(k_fg if not selected else k_bg, 0.9))
+        painter.drawRoundedRect(k_rect, 2.5, 2.5)
         painter.setFont(self._chip_font)
         painter.setPen(k_fg)
         painter.drawText(k_rect, Qt.AlignmentFlag.AlignCenter.value, k_lbl)
 
-        # Title + optional gold star pin on far right
+        # Title + optional P3R pin icon on far right
         title_x = k_rect.right() + 7.0 * sc
         pin_space = 18.0 * sc if pinned else 0.0
         title_w = max(40.0, card.right() - title_x - 10.0 * sc - pin_space)
         tfm = QFontMetrics(self._title_font)
         painter.setFont(self._title_font)
-        painter.setPen(C_WHITE)
+        painter.setPen(C_NAVY if selected else C_WHITE)
         title_txt = tfm.elidedText(str(item.get("name") or ""), Qt.TextElideMode.ElideRight, int(title_w))
         painter.drawText(
             QRectF(title_x, top_y - 1.0, title_w, kh + 2.0),
@@ -1578,7 +2002,11 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
             title_txt,
         )
         if pinned:
-            draw_velvet_icon(painter, "pin", QRectF(card.right() - 22.0 * sc, top_y + 1.0, 15.0 * sc, 15.0 * sc), C_GOLD_HI)
+            draw_velvet_icon(
+                painter, "pin",
+                QRectF(card.right() - 22.0 * sc, top_y + 1.0, 15.0 * sc, 15.0 * sc),
+                C_P3R_RED if selected else C_AQUA,
+            )
 
         # Middle line: folder path + optional FTS5 snippet
         sub_y = top_y + kh + 4.0 * sc
@@ -1587,7 +2015,7 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
         loc = str(item.get("folder_rel") or "(Vault Root)")
         size_str = str(item.get("_size_str") or "")
         sub_txt = f"{loc}  ·  {size_str}" if size_str else loc
-        painter.setPen(QColor("#D0E2FF") if selected else C_SUB)
+        painter.setPen(QColor("#113A82") if selected else C_SUB)
         max_sub_w = max(40.0, card.right() - x0 - 10.0 * sc)
         painter.drawText(
             QPointF(x0, sub_y + sfm.ascent()),
@@ -1596,15 +2024,15 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
 
         snip = str(item.get("snippet") or "").replace("\n", " ").strip()
         if snip:
-            painter.setPen(C_CYAN)
+            painter.setPen(QColor("#0A4A9E") if selected else C_ICE)
             painter.drawText(
                 QPointF(x0, sub_y + sfm.height() + 2.0 + sfm.ascent()),
                 sfm.elidedText(f"↳ {snip}", Qt.TextElideMode.ElideRight, int(max_sub_w)),
             )
 
         # Bottom chip strip: Course/Roman pill, ADMIN pill, PARA, #tag, Drive SYNCED + Date right-aligned
-        ch = 16.5 * sc
-        by = card.bottom() - ch - 6.0 * sc
+        ch_h = 16.5 * sc
+        by = card.bottom() - ch_h - 6.0 * sc
         date_txt = str(item.get("_date_str") or "")
         dfm = QFontMetrics(self._date_font)
         date_w = (dfm.horizontalAdvance(date_txt) + 10.0) if date_txt else 0.0
@@ -1615,37 +2043,37 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
         roman = str(item.get("_roman") or "")
         course = str(item.get("course") or "")
         if roman and course:
-            chips.append((f"{roman} · {course.upper()}", QColor("#15358F"), C_CYAN))
+            chips.append((f"{roman} · {course.upper()}", C_NAVY if selected else QColor("#0E3C8F"), C_ICE))
         elif course:
-            chips.append((course.upper(), QColor("#15358F"), C_CYAN))
+            chips.append((course.upper(), C_NAVY if selected else QColor("#0E3C8F"), C_ICE))
         if is_admin:
-            chips.append(("ADMIN", C_GOLD_BG, C_GOLD_HI))
+            chips.append(("ADMIN", C_P3R_RED if selected else QColor("#4D0F28"), C_WHITE if selected else QColor("#FF99B0")))
         if item.get("para_bucket"):
-            chips.append((str(item["para_bucket"]).upper(), QColor("#1B2D69"), C_TEXT))
+            chips.append((str(item["para_bucket"]).upper(), QColor("#154BB8") if selected else QColor("#12398A"), C_WHITE))
         tags = item.get("tags") or []
         if tags:
-            chips.append((f"#{tags[0]}", C_GOLD_BG, C_GOLD_HI))
+            chips.append((f"#{tags[0]}", QColor("#0C3575") if selected else QColor("#0B355C"), C_AQUA))
         if item.get("sync_status") == "synced":
-            chips.append(("SYNCED", C_MINT_BG, C_MINT))
+            chips.append(("SYNCED", QColor("#0B4F4A") if selected else C_MINT_BG, C_WHITE if selected else C_MINT))
 
         painter.setFont(self._chip_font)
         for label, bg_c, fg_c in chips:
             cw = cfm.horizontalAdvance(label) + 10.0 * sc
             if cx + cw > max_chip_x:
                 break
-            pill = QRectF(cx, by, cw, ch)
+            pill = QRectF(cx, by, cw, ch_h)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(bg_c)
-            painter.drawRoundedRect(pill, 4.0, 4.0)
+            painter.drawRoundedRect(pill, 2.5, 2.5)
             painter.setPen(fg_c)
             painter.drawText(pill, Qt.AlignmentFlag.AlignCenter.value, label)
             cx = pill.right() + 4.5 * sc
 
         if date_txt:
             painter.setFont(self._date_font)
-            painter.setPen(C_MUTED if not selected else QColor("#B9D3FF"))
+            painter.setPen(QColor("#1E4E96") if selected else C_MUTED)
             painter.drawText(
-                QRectF(cx, by, max(0.0, card.right() - cx - 8.0 * sc), ch),
+                QRectF(cx, by, max(0.0, card.right() - cx - 8.0 * sc), ch_h),
                 Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignRight.value,
                 date_txt,
             )
@@ -1654,50 +2082,107 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
 
 
 # ---------------------------------------------------------------------------
-# 11. VelvetWelcomeCanvas (Persona Velvet Room Arcana Clock Sanctuary Backdrop)
+# 12. VelvetWelcomeCanvas (Authentic Persona 3 Reload Underwater Sea-of-Souls Backdrop!)
 # ---------------------------------------------------------------------------
 class VelvetWelcomeCanvas(QWidget):
-    """Paints a subtle Persona Velvet Room Arcana Clock (`I`..`XII`) & sapphire radial aura behind welcome cards."""
+    """Paints Persona 3 Reload's iconic underwater caustics, rising bubbles, glass shards & moon orbit."""
 
-    ROMAN_TICKS = ("XII", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI")
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._reveal = Spring(1.0, 220.0)
+        self._ticker = FrameTicker(self._frame, self)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._reveal.snap(0.20)
+        self._reveal.target = 1.0
+        self._ticker.start()
+
+    def _frame(self, dt: float) -> bool:
+        moving = self._reveal.step(dt)
+        self.update()
+        return moving
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         w, h = float(self.width()), float(self.height())
         cx, cy = w * 0.5, h * 0.5
-        rad = min(w, h) * 0.44
+        rev = clamp(self._reveal.value)
 
-        # Deep Velvet Sanctuary radial cobalt halo
-        aura = QRadialGradient(cx, cy, max(w, h) * 0.58)
-        aura.setColorAt(0.0, QColor(30, 102, 255, 58))
-        aura.setColorAt(0.5, QColor(12, 34, 108, 30))
-        aura.setColorAt(1.0, QColor(4, 10, 34, 0))
-        p.fillRect(self.rect(), aura)
+        # 1. P3R Underwater 3-stop ocean depth grading (light cyan-blue top -> deep abyss bottom)
+        depth = QLinearGradient(0, 0, 0, h)
+        depth.setColorAt(0.0, QColor(22, 130, 235, 72))
+        depth.setColorAt(0.45, QColor(11, 56, 152, 42))
+        depth.setColorAt(1.0, QColor(2, 11, 31, 110))
+        p.fillRect(self.rect(), depth)
 
-        # Concentric gilded Velvet Room Arcana Clock rings
+        # 2. Luminous underwater light shaft / caustic radial glow from top-center
+        shaft = QRadialGradient(cx, h * 0.14, max(w, h) * 0.62)
+        shaft.setColorAt(0.0, QColor(81, 238, 252, 62))
+        shaft.setColorAt(0.45, QColor(22, 207, 251, 24))
+        shaft.setColorAt(1.0, QColor(2, 11, 31, 0))
+        p.fillRect(self.rect(), shaft)
+
+        # 3. Layered translucent Persona 3 Reload diagonal glass shards
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(22, 207, 251, 22))
+        p.drawPolygon(QPolygonF([
+            QPointF(-20, h * 0.72),
+            QPointF(w * 0.58, h * 0.08),
+            QPointF(w * 0.70, h * 0.18),
+            QPointF(w * 0.06, h * 0.94),
+        ]))
+        p.setBrush(QColor(255, 255, 255, 16))
+        p.drawPolygon(QPolygonF([
+            QPointF(w * 0.34, h),
+            QPointF(w + 20, h * 0.30),
+            QPointF(w + 20, h * 0.44),
+            QPointF(w * 0.50, h),
+        ]))
+
+        # 4. Huge stylized Persona 3 Reload slanted watermark text behind card!
+        p.save()
+        p.setFont(p3r_italic_font(max(44, int(min(w, h) * 0.14)), 1.0, heavy=True))
+        p.setPen(QColor(125, 230, 253, 18))
+        p.drawText(QRectF(18, 12, w - 36, h * 0.32), Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignTop.value, "VELVET // P3R")
+        p.setPen(QColor(255, 255, 255, 13))
+        p.drawText(QRectF(18, h * 0.70, w - 36, h * 0.28), Qt.AlignmentFlag.AlignRight.value | Qt.AlignmentFlag.AlignBottom.value, "RELOAD")
+        p.restore()
+
+        # 5. Expanding double-circle underwater ripple rings & subtle moon orbit
+        rad = min(w, h) * 0.42 * (0.85 + 0.15 * rev)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(228, 192, 90, 42), 1.4))
+        p.setPen(QPen(QColor(81, 238, 252, 46), 1.6))
         p.drawEllipse(QPointF(cx, cy), rad, rad)
-        p.setPen(QPen(QColor(92, 225, 255, 32), 1.0))
-        p.drawEllipse(QPointF(cx, cy), rad * 0.84, rad * 0.84)
+        p.setPen(QPen(QColor(255, 255, 255, 28), 1.1))
+        p.drawEllipse(QPointF(cx, cy), rad * 0.86, rad * 0.86)
 
-        # Roman numerals I..XII around the outer Velvet clock
-        p.setFont(velvet_display_font(12, 1.0, bold=True))
-        p.setPen(QColor(228, 192, 90, 72))
-        for i, numeral in enumerate(self.ROMAN_TICKS):
-            ang = i * (math.tau / 12.0) - math.pi * 0.5
-            tx = cx + math.cos(ang) * (rad * 0.92)
-            ty = cy + math.sin(ang) * (rad * 0.92)
-            p.drawText(QRectF(tx - 18, ty - 10, 36, 20), Qt.AlignmentFlag.AlignCenter.value, numeral)
+        # 6. Delicate rising underwater bubbles around edges
+        for bx, by, br in (
+            (w * 0.11, h * 0.24, 10.0),
+            (w * 0.15, h * 0.32, 5.0),
+            (w * 0.12, h * 0.76, 8.0),
+            (w * 0.87, h * 0.22, 12.0),
+            (w * 0.84, h * 0.33, 5.5),
+            (w * 0.89, h * 0.78, 9.0),
+            (w * 0.82, h * 0.84, 4.5),
+        ):
+            p.setPen(QPen(QColor(119, 254, 252, 68), 1.3))
+            p.setBrush(QColor(22, 207, 251, 20))
+            p.drawEllipse(QPointF(bx, by), br, br)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 110))
+            p.drawEllipse(QPointF(bx - br * 0.3, by - br * 0.3), br * 0.22, br * 0.22)
         p.end()
 
 
 # ---------------------------------------------------------------------------
-# 12. VelvetFluidDialog (Frameless Persona Velvet Room Dialog — Morgana P5FluidPanel inspired!)
+# 13. VelvetFluidDialog (Frameless Persona 3 Reload Camp-Menu Dialog + SFX!)
 # ---------------------------------------------------------------------------
 class VelvetFluidDialog(QDialog):
-    """Frameless Persona Velvet Room dialog with slanted Royal Cobalt banner, crisp white border & spring slide reveal."""
+    """Frameless Persona 3 Reload dialog with pure-white skewed banner, cyan shadow, bubbles & open/close SFX."""
 
     M = 10
     SHADOW = 6
@@ -1731,7 +2216,7 @@ class VelvetFluidDialog(QDialog):
         self.outer.setContentsMargins(m + 2, m + 2, m + self.SHADOW + 2, m + self.SHADOW + 2)
         self.outer.setSpacing(0)
 
-        # Integrated Velvet Room header bar
+        # Integrated Persona 3 Reload pure-white skewed title bar
         hdr_w = QWidget()
         hdr_w.setFixedHeight(self._header_h)
         self.header_bar = QHBoxLayout(hdr_w)
@@ -1742,10 +2227,12 @@ class VelvetFluidDialog(QDialog):
         self.header_bar.addWidget(self.emblem)
 
         self._title_lbl = QLabel(title.upper())
+        # Dark navy italic text sits cleanly inside the pure-WHITE skewed left banner!
         self._title_lbl.setStyleSheet(
-            f'color: #FFFFFF; background: transparent; '
-            f'font-family: "Anton", "Barlow Condensed", "Impact", sans-serif; '
-            f'font-size: {sp(22, sc, 16)}px; letter-spacing: 1px;'
+            f'color: #041029; background: transparent; '
+            f'font-family: "Barlow Condensed", "Anton", "Impact", sans-serif; '
+            f'font-style: italic; font-weight: 900; '
+            f'font-size: {sp(22, sc, 16)}px; letter-spacing: 0.9px;'
         )
         self.header_bar.addWidget(self._title_lbl)
         self.header_bar.addStretch(1)
@@ -1753,11 +2240,12 @@ class VelvetFluidDialog(QDialog):
         if accent_badge:
             self.header_badge = QLabel(accent_badge)
             self.header_badge.setObjectName("badgeGold")
-            self.header_bar.addWidget(self.header_badge)
+            self.header_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            self.header_bar.addWidget(self.header_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         else:
             self.header_badge = None
 
-        self._close_btn = VelvetFluidButton("", variant="ghost", icon="close", scale=sc)
+        self._close_btn = VelvetFluidButton("", variant="ghost", icon="close", scale=sc, sfx="none")
         csz = sp(28, sc, 22)
         self._close_btn.setFixedSize(csz, csz)
         self._close_btn.setToolTip("Close (Esc)")
@@ -1774,16 +2262,21 @@ class VelvetFluidDialog(QDialog):
 
         self._toast = VelvetToastOverlay(self, scale=sc)
 
-    def notify(self, message: str, tone: str = "velvet", ms: int = 2400) -> None:
-        self._toast.show_toast(message, tone=tone, ms=ms)
+    def notify(self, message: str, tone: str = "velvet", ms: int = 2400, quiet: bool = False) -> None:
+        self._toast.show_toast(message, tone=tone, ms=ms, quiet=quiet)
+
+    def reject(self) -> None:
+        audio_manager.play_sfx("close")
+        super().reject()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        # Windows-safe smooth Persona banner sweep & subtle spring settle (never sets opacity=0!)
-        self._open.snap(0.35)
+        # Windows-safe smooth P3R banner sweep (never sets window opacity to 0!)
+        self._open.snap(0.32)
         self._open.target = 1.0
         self._ticker.start()
         self.emblem.trigger_flutter()
+        audio_manager.play_sfx("open")
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._ticker.stop()
@@ -1803,17 +2296,17 @@ class VelvetFluidDialog(QDialog):
         o = clamp(self._open.value)
         body = QRectF(M, M, self.width() - 2 * M - S, self.height() - 2 * M - S)
 
-        # Layered Persona hard offset Velvet Cobalt shadow + deep dark shadow
+        # Layered Persona 3 Reload hard offset ELECTRIC CYAN shadow + deep ocean shadow
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 125))
+        p.setBrush(QColor(2, 11, 31, 145))
         p.drawRect(body.translated((S + 2.5) * o, (S + 2.5) * o))
-        p.setBrush(C_COBALT)
+        p.setBrush(C_CYAN)
         p.drawRect(body.translated(S * o, S * o))
 
-        # Deep Velvet Room midnight sapphire gradient canvas
+        # Deep Persona 3 Reload oceanic cerulean gradient canvas
         bg = QLinearGradient(body.topLeft(), body.bottomRight())
-        bg.setColorAt(0.0, QColor("#0B1C52"))
-        bg.setColorAt(0.45, C_RAIL)
+        bg.setColorAt(0.0, QColor("#0B2D78"))
+        bg.setColorAt(0.48, C_PANEL)
         bg.setColorAt(1.0, C_ABYSS)
         p.setBrush(bg)
         p.drawRect(body)
@@ -1821,63 +2314,67 @@ class VelvetFluidDialog(QDialog):
         p.save()
         p.setClipRect(body)
 
-        # Ambient radial cobalt Velvet aura
-        glow = QRadialGradient(QPointF(M + 70.0 * sc, M + H * 0.65), 290.0 * sc)
-        glow.setColorAt(0.0, QColor(30, 102, 255, 42))
-        glow.setColorAt(0.55, QColor(30, 102, 255, 14))
-        glow.setColorAt(1.0, QColor(30, 102, 255, 0))
+        # Ambient underwater caustic glow + subtle diagonal glass shard
+        glow = QRadialGradient(QPointF(M + 95.0 * sc, M + H * 0.7), 310.0 * sc)
+        glow.setColorAt(0.0, QColor(22, 207, 251, 48))
+        glow.setColorAt(0.55, QColor(14, 82, 232, 16))
+        glow.setColorAt(1.0, QColor(2, 11, 31, 0))
         p.fillRect(body, glow)
 
-        # Dark header strip + subtle Persona racing stripes on right
-        p.fillRect(QRectF(M, M, body.width(), H), QColor("#050D29"))
-        p.setBrush(QColor(92, 225, 255, 14))
-        sx = M + body.width() - 20.0 * sc
-        for _ in range(4):
-            p.drawPolygon(QPolygonF([
-                QPointF(sx, M),
-                QPointF(sx + 10.0 * sc, M),
-                QPointF(sx + 10.0 * sc - 16.0 * sc, M + H),
-                QPointF(sx - 16.0 * sc, M + H),
-            ]))
-            sx -= 22.0 * sc
+        p.setBrush(QColor(125, 230, 253, 12))
+        p.drawPolygon(QPolygonF([
+            QPointF(body.right() - 180.0 * sc, body.top() + H),
+            QPointF(body.right() - 60.0 * sc, body.top() + H),
+            QPointF(body.right() - 140.0 * sc, body.bottom()),
+            QPointF(body.right() - 260.0 * sc, body.bottom()),
+        ]))
 
-        # Dynamic title-fitted slanted Royal Velvet Cobalt banner + trailing WHITE & GOLD slashes!
-        slant = 20.0 * sc
-        title_need = self._title_lbl.sizeHint().width() + sp(76, sc, 56) + slant
-        cut = min(body.width() * 0.64, max(185.0 * sc, float(title_need))) * o
-        if cut > 28:
-            slash_grad = QLinearGradient(QPointF(M, M), QPointF(M, M + H))
-            slash_grad.setColorAt(0.0, QColor("#2D7BFF"))
-            slash_grad.setColorAt(1.0, QColor("#1244CA"))
-            p.setBrush(slash_grad)
+        # Dark cerulean header strip + subtle underwater bubbles on right
+        p.fillRect(QRectF(M, M, body.width(), H), QColor("#04143B"))
+        p.setPen(QPen(QColor(119, 254, 252, 34), 1.1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for bx, by, br in (
+            (M + body.width() - 92.0 * sc, M + H * 0.34, 5.0 * sc),
+            (M + body.width() - 74.0 * sc, M + H * 0.68, 3.0 * sc),
+        ):
+            p.drawEllipse(QPointF(bx, by), br, br)
+
+        # Dynamic title-fitted PURE WHITE skewed P3R banner + trailing CYAN & CRIMSON shards!
+        p.setPen(Qt.PenStyle.NoPen)
+        slant = 22.0 * sc
+        title_need = self._title_lbl.sizeHint().width() + sp(80, sc, 58) + slant
+        cut = min(body.width() * 0.72, max(195.0 * sc, float(title_need))) * o
+        if cut > 30:
+            # Cyan backing slash
+            p.setBrush(C_CYAN)
+            p.drawPolygon(QPolygonF([
+                QPointF(M, M),
+                QPointF(M + cut + 7.0 * sc, M),
+                QPointF(M + cut + 7.0 * sc - slant, M + H),
+                QPointF(M, M + H),
+            ]))
+            # Crisp PURE WHITE title polygon
+            p.setBrush(C_WHITE)
             p.drawPolygon(QPolygonF([
                 QPointF(M, M),
                 QPointF(M + cut, M),
                 QPointF(M + cut - slant, M + H),
                 QPointF(M, M + H),
             ]))
-            gap = 4.0 * sc
-            wb = 5.0 * sc
-            p.setBrush(C_WHITE)
+            # Razor P3R CRIMSON-RED parallel shard
+            r_off = 11.0 * sc
+            rb = 4.0 * sc
+            p.setBrush(C_P3R_RED)
             p.drawPolygon(QPolygonF([
-                QPointF(M + cut + gap, M),
-                QPointF(M + cut + gap + wb, M),
-                QPointF(M + cut + gap + wb - slant, M + H),
-                QPointF(M + cut + gap - slant, M + H),
-            ]))
-            g_off = gap + wb + 3.0 * sc
-            gb = 2.4 * sc
-            p.setBrush(C_GOLD_HI)
-            p.drawPolygon(QPolygonF([
-                QPointF(M + cut + g_off, M),
-                QPointF(M + cut + g_off + gb, M),
-                QPointF(M + cut + g_off + gb - slant, M + H),
-                QPointF(M + cut + g_off - slant, M + H),
+                QPointF(M + cut + r_off, M),
+                QPointF(M + cut + r_off + rb, M),
+                QPointF(M + cut + r_off + rb - slant, M + H),
+                QPointF(M + cut + r_off - slant, M + H),
             ]))
 
-        # Bottom-right gold geometric Persona corner notch
+        # Bottom-right P3R crimson & cyan corner notch
         cn = 14.0 * sc
-        p.setBrush(QColor(228, 192, 90, 95))
+        p.setBrush(C_CYAN)
         p.drawPolygon(QPolygonF([
             QPointF(body.right(), body.bottom() - cn),
             QPointF(body.right(), body.bottom()),
@@ -1885,12 +2382,12 @@ class VelvetFluidDialog(QDialog):
         ]))
         p.restore()
 
-        # Header divider + gold dash + crisp Persona WHITE outer border
-        p.setPen(pen(C_COBALT_HI, 2.0))
+        # Header cyan divider + crimson highlight dash + crisp PURE WHITE outer border
+        p.setPen(pen(C_CYAN, 2.0))
         p.drawLine(QPointF(M, M + H), QPointF(M + body.width(), M + H))
-        if cut > 28:
-            p.setPen(pen(C_GOLD_HI, 2.5))
-            p.drawLine(QPointF(M + cut - slant, M + H), QPointF(M + cut - slant + 26.0 * sc, M + H))
+        if cut > 30:
+            p.setPen(pen(C_P3R_RED, 2.6))
+            p.drawLine(QPointF(M + cut - slant, M + H), QPointF(M + cut - slant + 28.0 * sc, M + H))
         p.setPen(pen(C_WHITE, 2.2))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(body)

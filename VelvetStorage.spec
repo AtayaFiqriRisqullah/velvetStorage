@@ -18,6 +18,7 @@ a = Analysis(
         (str(ROOT / "assets"), "assets"),
     ],
     hiddenimports=[
+        "PyQt6.QtMultimedia",
         "pypdf",
         "googleapiclient.discovery",
         "googleapiclient.http",

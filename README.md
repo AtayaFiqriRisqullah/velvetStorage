@@ -31,8 +31,10 @@ Modern **Persona Velvet Room**-inspired **Second Brain & Academic Knowledge Vaul
 - **Opt-In AI Velvet Compendium (Gemini or Ollama / OpenAI-compatible)**
   - **Ask Your Vault (RAG)**: Ask natural-language questions grounded in your indexed PDFs, slides, and notes with clickable citations.
   - **1-Click AI Summarize → `.md`** and **AI Study Quiz Flashcards**.
-- **Modern Persona Velvet Room UI**
-  - Deep midnight velvet surfaces, luminous electric cobalt & cyan highlights, antique gold hairlines, bundled SIL OFL fonts (`Arsenal`, `Barlow Condensed`), Windows system tray background mode, optional Start-with-Windows registry toggle, and live **UI Scale (`85%` / `100%` / `115%` / `130%`)**.
+- **Persona 3 Reload UI & Low-Latency UI Sound Effects**
+  - Deep oceanic cerulean surfaces (`#020B1F` / `#071D4E`), P3R pause-menu electric cyan triad (`#16CFFB`, `#7DE6FD`, `#77FEFC`), skewed pure-white polygons with razor-sharp P3R crimson-red (`#FF1E42`) cursor highlights, underwater caustics, rising bubbles, glass-shard celebration bursts, and a live top-right **P3R Date / Time-of-Day / Moon Phase HUD**.
+  - Built-in low-latency RAM-PCM sound engine (`audio_manager.py`, modeled on Morgana Companion's warm `QAudioSink`) with 9 P3R-inspired crystalline/underwater `.wav` UI cues in `assets/audio/`, 1-click mute pill in the status bar, and volume/test controls in **Settings**. You can drop your own `.wav` files into `assets/audio/` (`p3r_hover.wav`, `p3r_select.wav`, `p3r_cancel.wav`, `p3r_open.wav`, `p3r_close.wav`, `p3r_pin.wav`, `p3r_sync_done.wav`, `p3r_notify.wav`, `p3r_error.wav`) to customize any sound effect.
+  - Bundled SIL OFL fonts (`Barlow Condensed`, `Anton`, `Arsenal`), Windows system tray background mode, optional Start-with-Windows registry toggle, and live **UI Scale (`85%` / `100%` / `115%` / `130%`)**.
 
 ---
 
@@ -56,7 +58,7 @@ Run `build_exe.bat` (or `pyinstaller --noconfirm --clean VelvetStorage.spec`) to
 2. Go to **APIs & Services → Library**, search **Google Drive API**, and click **Enable**.
 3. Go to **Google Auth Platform → Branding & Audience**, choose **External**, and add your Google account(s) under **Test users**.
 4. Go to **Clients → Create Client → Desktop app**, download the OAuth JSON file.
-5. Inside **Velvet Storage**, click **Drive Sync → Select credentials.json…**, then click **Sign In / Switch Account** to pick which Google account you want to use, and click **Choose Drive Folder…** to pick or create your sync folder.
+5. Inside **Velvet Storage**, click **Drive → Select credentials.json…**, then click **Sign In / Switch Account** to pick which Google account you want to use, and click **Choose Drive Folder…** to pick or create your sync folder.
 
 `credentials.json`, `drive_token.json`, `settings.json`, `bridge_info.json`, and `velvet_index.db` are all git-ignored and stored strictly locally.
 
@@ -73,6 +75,9 @@ Run `build_exe.bat` (or `pyinstaller --noconfirm --clean VelvetStorage.spec`) to
 | `drive_sync.py` | Google Drive OAuth2 account selector, folder picker & MD5 auto-sync engine (Qt-free) |
 | `ai_service.py` | Opt-in Gemini / OpenAI-compatible RAG Vault Q&A & document distiller (Qt-free) |
 | `morgana_bridge.py` | Direct Morgana Companion JSON bridge + loopback HTTP API server (Qt-free) |
-| `theme.py` | Modern Velvet Room palette, bundled fonts, custom `QPainter` emblems & scaled QSS |
-| `ui_dialogs.py` | Drive Sync, Drive Folder Picker, Morgana Link, Quick Capture, AI Q&A & Settings dialogs |
+| `audio_manager.py` | Low-latency RAM-PCM warm `QAudioSink` engine for Persona 3 Reload UI sound effects |
+| `motion.py` | Critically-damped `Spring` physics & 0%-CPU-at-rest `FrameTicker` |
+| `theme.py` | Persona 3 Reload oceanic/cyan/white/crimson palette, bundled fonts & scaled QSS |
+| `velvet_widgets.py` | P3R `QPainter` widgets: Date/Moon HUD, camp-menu cursor, underwater caustics, glass shards & dialogs |
+| `ui_dialogs.py` | Drive Sync, Drive Folder Picker, Morgana Link, Quick Capture, AI Q&A & Settings/Audio dialogs |
 | `main.py` | 3-pane Velvet Storage desktop window, Markdown editor, inspector, tray & background workers |

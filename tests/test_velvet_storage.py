@@ -464,6 +464,38 @@ class VelvetCoreTests(unittest.TestCase):
         self.assertAlmostEqual(s.value, 1.0, places=3)
         self.assertLess(steps, 120)
 
+    def test_p3r_audio_engine_and_moon_hud_helpers(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        import audio_manager
+        from velvet_widgets import compute_moon_phase, p3r_time_period
+
+        app = QApplication.instance() or QApplication([])
+        # All 9 P3R WAV files must exist and load cleanly into RAM PCM
+        mgr = audio_manager.init_audio(None, enabled=True, volume_pct=80)
+        try:
+            self.assertEqual(set(mgr.loaded_keys), set(audio_manager.SFX_FILES.keys()))
+            for key in audio_manager.SFX_FILES:
+                self.assertGreater(len(mgr._pcm[key]), 1000)
+                # Safe silent degradation in offscreen mode (no crash)
+                mgr.play(key)
+            audio_manager.set_sfx_volume(150)
+            self.assertEqual(audio_manager.get_sfx_volume(), 100)
+            audio_manager.set_sound_enabled(False)
+            self.assertFalse(audio_manager.is_sound_enabled())
+            self.assertFalse(audio_manager.play_sfx("select"))
+        finally:
+            audio_manager.shutdown_audio()
+
+        # Moon phase & Persona 3 Reload time-of-day periods
+        cyc, lbl, days = compute_moon_phase(datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc))
+        self.assertTrue(0.0 <= cyc < 1.0)
+        self.assertTrue(len(lbl) >= 3)
+        self.assertTrue(0 <= days <= 30)
+        self.assertEqual(p3r_time_period(datetime(2026, 12, 5, 0, 15)), "DARK HOUR")
+        self.assertEqual(p3r_time_period(datetime(2026, 12, 5, 16, 0)), "AFTER SCHOOL")
+        self.assertEqual(p3r_time_period(datetime(2026, 12, 5, 20, 0)), "EVENING")
+
     def test_offscreen_ui_dialogs_and_multiscale_render(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PyQt6.QtWidgets import QApplication
@@ -476,13 +508,13 @@ class VelvetCoreTests(unittest.TestCase):
         win.settings.set(minimize_to_tray=False, morgana_data_dir=str(self.base / "Morgana-Companion"))
         shot_dir = os.environ.get("VELVET_QA_SHOT_DIR", "")
 
-        # Capture Welcome Arcana Sanctuary page before mounting vault
+        # Capture P3R Underwater Welcome page before mounting vault
         win.show()
         win.header._reveal.snap(1.0)
         app.processEvents()
         if shot_dir:
             Path(shot_dir).mkdir(parents=True, exist_ok=True)
-            win.grab().save(str(Path(shot_dir) / "main_welcome_100.png"))
+            win.grab().save(str(Path(shot_dir) / "p3r_welcome_100.png"))
 
         # Mount & index synchronously for deterministic UI snapshot
         win.settings.record_recent_vault(str(self.vault))
@@ -505,7 +537,7 @@ class VelvetCoreTests(unittest.TestCase):
             self.assertGreater(pix.width(), 600)
             self.assertGreater(pix.height(), 400)
             if shot_dir:
-                pix.save(str(Path(shot_dir) / f"main_{sc}.png"))
+                pix.save(str(Path(shot_dir) / f"p3r_main_{sc}.png"))
 
         # Test inspector page (PDF/Admin file)
         win._apply_ui_scale(100, persist=False)
@@ -515,9 +547,9 @@ class VelvetCoreTests(unittest.TestCase):
         app.processEvents()
         self.assertEqual(win.detail_stack.currentIndex(), 2)
         if shot_dir:
-            win.grab().save(str(Path(shot_dir) / "main_inspector_100.png"))
+            win.grab().save(str(Path(shot_dir) / "p3r_inspector_100.png"))
 
-        # Open -> close -> reopen lifecycle test on frameless VelvetFluidDialogs
+        # Open -> close -> reopen lifecycle test on frameless P3R VelvetFluidDialogs
         for dlg_name, factory in (
             ("drive", lambda: ui_dialogs.DriveSyncDialog(win.settings, win.db, data_dir, 1.0, win)),
             ("morgana", lambda: ui_dialogs.MorganaBridgeDialog(win.settings, win.bridge_server, win._current_item, 1.0, win)),
@@ -532,8 +564,8 @@ class VelvetCoreTests(unittest.TestCase):
                 app.processEvents()
                 pix = dlg.grab()
                 self.assertGreater(pix.width(), 300)
-                if shot_dir and cycle == 0 and dlg_name in ("drive", "morgana", "capture"):
-                    pix.save(str(Path(shot_dir) / f"dialog_{dlg_name}_100.png"))
+                if shot_dir and cycle == 0 and dlg_name in ("drive", "morgana", "settings"):
+                    pix.save(str(Path(shot_dir) / f"p3r_dialog_{dlg_name}_100.png"))
                 dlg.close()
                 app.processEvents()
 

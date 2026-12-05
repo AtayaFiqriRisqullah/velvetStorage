@@ -47,6 +47,7 @@ from PyQt6.QtWidgets import (
 
 import ai_service
 import app_paths
+import audio_manager
 import drive_sync
 import morgana_bridge
 from indexer import (
@@ -78,6 +79,7 @@ from ui_dialogs import (
 )
 from vault_db import PARA_BUCKETS, VaultDB
 from velvet_widgets import (
+    P3RDateMoonHud,
     ROLE_ITEM_DICT,
     ROLE_REL_PATH,
     VelvetButterflyEmblem,
@@ -128,7 +130,7 @@ class _MainSignals(QObject):
 
 
 class VelvetMainWindow(QMainWindow):
-    """Main 3-pane Persona Velvet Room desktop window."""
+    """Main 3-pane Persona 3 Reload Second Brain desktop window."""
 
     def __init__(self, data_dir: Path | None = None) -> None:
         super().__init__()
@@ -136,6 +138,12 @@ class VelvetMainWindow(QMainWindow):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.settings = SettingsStore(self.data_dir / "settings.json")
         self.db = VaultDB(self.data_dir / "velvet_index.db")
+
+        audio_manager.init_audio(
+            self,
+            enabled=bool(self.settings["sound_enabled"]),
+            volume_pct=int(self.settings["sfx_volume"]),
+        )
 
         self.ui_scale: float = max(0.75, min(1.50, float(self.settings["ui_scale"]) / 100.0))
         self._signals = _MainSignals(self)
@@ -222,8 +230,8 @@ class VelvetMainWindow(QMainWindow):
         self._fluid_buttons.append(btn)
         return btn
 
-    def notify(self, message: str, tone: str = "velvet", ms: int = 2400) -> None:
-        self._toast.show_toast(message, tone=tone, ms=ms)
+    def notify(self, message: str, tone: str = "velvet", ms: int = 2400, quiet: bool = False) -> None:
+        self._toast.show_toast(message, tone=tone, ms=ms, quiet=quiet)
 
     def celebrate(self, widget: QWidget | None = None, *, tone: str = "velvet") -> None:
         if widget is not None and widget.isVisible():
@@ -254,14 +262,14 @@ class VelvetMainWindow(QMainWindow):
         root_lay.setContentsMargins(0, 0, 0, 0)
         root_lay.setSpacing(0)
 
-        # --- Top Persona Velvet Room Slanted Header ---
+        # --- Top Persona 3 Reload Underwater Header + Pure-White Anchor + Date/Moon HUD ---
         self.header = VelvetHeaderBanner()
         h_lay = QHBoxLayout(self.header)
-        h_lay.setContentsMargins(14, 9, 14, 9)
-        h_lay.setSpacing(10)
+        h_lay.setContentsMargins(14, 8, 12, 8)
+        h_lay.setSpacing(8)
 
         self.emblem = VelvetButterflyEmblem(38)
-        self.emblem.setToolTip("Welcome to the Velvet Room")
+        self.emblem.setToolTip("Velvet Storage — Persona 3 Reload Edition")
         self.emblem.clicked.connect(lambda: (self.celebrate(self.emblem, tone="velvet"), self.header.pulse_shimmer()))
         h_lay.addWidget(self.emblem)
 
@@ -269,21 +277,24 @@ class VelvetMainWindow(QMainWindow):
         brand_col.setSpacing(0)
         self.lbl_brand = QLabel("VELVET STORAGE")
         self.lbl_brand.setObjectName("brandTitle")
-        self.lbl_vault_sub = QLabel("No vault mounted")
+        self.lbl_vault_sub = QLabel("SECOND BRAIN // P3R")
         self.lbl_vault_sub.setObjectName("brandSubtitle")
+        self.lbl_vault_sub.setMaximumWidth(sp(175, self.ui_scale, 130))
         brand_col.addWidget(self.lbl_brand)
         brand_col.addWidget(self.lbl_vault_sub)
         h_lay.addLayout(brand_col)
 
-        h_lay.addSpacing(22)
-        self.btn_switch_vault = self._fbtn("Open Folder", variant="soft", icon="folder")
+        h_lay.addSpacing(34)
+        self.btn_switch_vault = self._fbtn("Folder", variant="soft", icon="folder")
+        self.btn_switch_vault.setToolTip("Open / Switch Local Folder (e.g. D:\\Kuliah)")
         self.btn_switch_vault.clicked.connect(self._choose_vault_folder)
         h_lay.addWidget(self.btn_switch_vault)
 
         self.omnibox = QLineEdit()
         self.omnibox.setObjectName("omnibox")
+        self.omnibox.setMinimumWidth(sp(150, self.ui_scale, 120))
         self.omnibox.setClearButtonEnabled(True)
-        self.omnibox.setPlaceholderText("Search notes, PDFs, KRS, JarKom, tags, code... (Ctrl+K)")
+        self.omnibox.setPlaceholderText("Search notes, PDFs, KRS, JarKom, tags... (Ctrl+K)")
         self.omnibox.textChanged.connect(lambda: self._search_debounce.start())
         h_lay.addWidget(self.omnibox, 1)
 
@@ -293,16 +304,22 @@ class VelvetMainWindow(QMainWindow):
         self.btn_capture.clicked.connect(self._open_quick_capture)
         self.btn_ask_ai = self._fbtn("Ask AI", variant="soft", icon="sparkle", display=True)
         self.btn_ask_ai.clicked.connect(self._open_ask_vault)
-        self.btn_drive = self._fbtn("Drive Sync", variant="soft", icon="cloud", display=True)
+        self.btn_drive = self._fbtn("Drive", variant="soft", icon="cloud", display=True)
+        self.btn_drive.setToolTip("Google Drive Auto-Sync")
         self.btn_drive.clicked.connect(self._open_drive_dialog)
         self.btn_morgana = self._fbtn("Morgana", variant="morgana", icon="morgana", display=True)
         self.btn_morgana.clicked.connect(lambda: self._open_morgana_dialog(None))
         self.btn_settings = self._fbtn("", variant="soft", icon="gear")
-        self.btn_settings.setToolTip("Settings")
+        self.btn_settings.setToolTip("Settings & Audio SFX")
         self.btn_settings.clicked.connect(self._open_settings)
 
         for b in (self.btn_new_note, self.btn_capture, self.btn_ask_ai, self.btn_drive, self.btn_morgana, self.btn_settings):
             h_lay.addWidget(b)
+
+        # Iconic Persona 3 Reload top-right Date / Time-of-Day / Moon Phase HUD!
+        self.p3r_hud = P3RDateMoonHud(scale=self.ui_scale)
+        self.p3r_hud.clicked.connect(lambda: (self.celebrate(self.p3r_hud, tone="velvet"), self.header.pulse_shimmer()))
+        h_lay.addWidget(self.p3r_hud)
 
         root_lay.addWidget(self.header)
 
@@ -310,7 +327,7 @@ class VelvetMainWindow(QMainWindow):
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
 
-        # PANE 1: Left Sanctuary Navigation Rail
+        # PANE 1: Left Persona 3 Reload Camp-Menu Navigation Rail
         self.rail = QWidget()
         self.rail.setObjectName("railPanel")
         self.rail.setMinimumWidth(220)
@@ -327,20 +344,20 @@ class VelvetMainWindow(QMainWindow):
         r_lay.setContentsMargins(10, 10, 10, 10)
         r_lay.setSpacing(5)
 
-        sec_views = QLabel("SANCTUARY VIEWS")
+        sec_views = QLabel("CAMP MENU // VIEWS")
         sec_views.setObjectName("sectionLabel")
         r_lay.addWidget(sec_views)
 
         self._nav_buttons: dict[str, VelvetNavButton] = {}
-        for key, label, icon in (
+        for idx, (key, label, icon) in enumerate((
             ("all", "All Vault", "folder"),
             ("pinned", "Pinned Favorites", "pin"),
             ("notes", "Markdown Notes", "quiz"),
             ("admin", "Admin & Essentials", "sparkle"),
             ("pdfs", "PDFs & Slides", "open"),
             ("recent", "Recently Modified", "refresh"),
-        ):
-            btn = VelvetNavButton(label, icon=icon, scale=self.ui_scale)
+        )):
+            btn = VelvetNavButton(label, icon=icon, scale=self.ui_scale, color_index=idx)
             btn.clicked.connect(lambda _=False, k=key: self._select_view(k))
             r_lay.addWidget(btn)
             self._nav_buttons[key] = btn
@@ -401,7 +418,7 @@ class VelvetMainWindow(QMainWindow):
         rail_outer.addWidget(rail_scroll)
         self.splitter.addWidget(self.rail)
 
-        # PANE 2: Center Compendium KPI Strip + Custom-Painted Velvet File Cards
+        # PANE 2: Center P3R KPI Strip + High-Contrast Persona 3 Reload File Cards
         self.list_panel = QWidget()
         self.list_panel.setObjectName("listPanel")
         self.list_panel.setMinimumWidth(340)
@@ -409,16 +426,16 @@ class VelvetMainWindow(QMainWindow):
         l_lay.setContentsMargins(10, 10, 10, 8)
         l_lay.setSpacing(7)
 
-        # Interactive Persona Velvet Room KPI Cards (2x2 compact grid)
+        # Interactive Persona 3 Reload Angled Glass KPI Cards (2x2 compact grid)
         kpi_grid = QGridLayout()
         kpi_grid.setSpacing(6)
-        self.kpi_files = VelvetKpiCard("VAULT FILES", "#5CE1FF", "#0E2563", "ALL", scale=self.ui_scale)
+        self.kpi_files = VelvetKpiCard("VAULT FILES", "#16CFFB", "#0A2E75", "ALL", scale=self.ui_scale)
         self.kpi_files.clicked.connect(self._clear_filters)
-        self.kpi_courses = VelvetKpiCard("COURSES", "#6DA8FF", "#0E225C", "ACADEMIC", scale=self.ui_scale)
+        self.kpi_courses = VelvetKpiCard("COURSES", "#77FEFC", "#093268", "ACADEMIC", scale=self.ui_scale)
         self.kpi_courses.clicked.connect(lambda: self._select_view("notes"))
-        self.kpi_admin = VelvetKpiCard("ADMIN DOCS", "#FFE28A", "#2A220F", "FILTER", scale=self.ui_scale)
+        self.kpi_admin = VelvetKpiCard("ADMIN DOCS", "#FFFFFF", "#0E3685", "FILTER", scale=self.ui_scale)
         self.kpi_admin.clicked.connect(lambda: self._select_view("admin"))
-        self.kpi_synced = VelvetKpiCard("DRIVE SYNC", "#4CE39B", "#0B2E28", "SYNC", scale=self.ui_scale)
+        self.kpi_synced = VelvetKpiCard("DRIVE SYNC", "#4CF0C4", "#083440", "SYNC", scale=self.ui_scale)
         self.kpi_synced.clicked.connect(self._open_drive_dialog)
         self._kpi_cards.extend([self.kpi_files, self.kpi_courses, self.kpi_admin, self.kpi_synced])
         kpi_grid.addWidget(self.kpi_files, 0, 0)
@@ -463,7 +480,7 @@ class VelvetMainWindow(QMainWindow):
         l_lay.addWidget(self.file_list, 1)
         self.splitter.addWidget(self.list_panel)
 
-        # PANE 3: Right Workspace (Welcome Arcana Gate / Markdown Editor / Document Inspector)
+        # PANE 3: Right Workspace (P3R Underwater Welcome / Markdown Editor / Document Inspector)
         self.detail_panel = QWidget()
         self.detail_panel.setObjectName("detailPanel")
         d_lay = QVBoxLayout(self.detail_panel)
@@ -480,7 +497,7 @@ class VelvetMainWindow(QMainWindow):
         self.splitter.setSizes([255, 420, 625])
         root_lay.addWidget(self.splitter, 1)
 
-        # --- Bottom Velvet Status Strip ---
+        # --- Bottom Persona 3 Reload Context & Status Strip ---
         self.status_strip = QWidget()
         self.status_strip.setObjectName("statusStrip")
         st_lay = QHBoxLayout(self.status_strip)
@@ -490,6 +507,13 @@ class VelvetMainWindow(QMainWindow):
         self.lbl_stats = QLabel("Ready")
         self.lbl_stats.setObjectName("muted")
         st_lay.addWidget(self.lbl_stats, 1)
+
+        self.btn_status_sfx = QPushButton("SFX: ON")
+        self.btn_status_sfx.setObjectName("pillBtn")
+        self.btn_status_sfx.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_status_sfx.setToolTip("Toggle Persona 3 Reload UI sound effects")
+        self.btn_status_sfx.clicked.connect(self._toggle_sfx_quick)
+        st_lay.addWidget(self.btn_status_sfx)
 
         self.btn_status_drive = QPushButton("Drive: Off")
         self.btn_status_drive.setObjectName("pillBtn")
@@ -534,7 +558,7 @@ class VelvetMainWindow(QMainWindow):
         em_row.addStretch()
         cl.addLayout(em_row)
 
-        h = QLabel("WELCOME TO THE VELVET ROOM")
+        h = QLabel("VELVET STORAGE // RELOAD")
         h.setObjectName("heading")
         h.setAlignment(Qt.AlignmentFlag.AlignCenter)
         cl.addWidget(h)
@@ -754,12 +778,14 @@ class VelvetMainWindow(QMainWindow):
         self._autosave_timer.stop()
         self._auto_index_timer.stop()
         self._auto_drive_timer.stop()
+        self.p3r_hud.stop_timers()
         self._toast.stop_all()
         self._sparkles.stop_all()
         if self.bridge_server:
             self.bridge_server.stop()
         if self.tray:
             self.tray.hide()
+        audio_manager.shutdown_audio()
         self.db.close()
         event.accept()
         if self._quitting or not (self.settings["minimize_to_tray"] and self.tray):
@@ -775,13 +801,17 @@ class VelvetMainWindow(QMainWindow):
         self.ui_scale = pct / 100.0
         if persist:
             self.settings.set(ui_scale=pct)
+            audio_manager.play_sfx("select")
         app = QApplication.instance()
         if app:
             load_fonts()
             app.setStyleSheet(app_qss(self.ui_scale))
         self.emblem.set_emblem_size(sp(38, self.ui_scale, 28))
+        self.p3r_hud.set_scale(self.ui_scale)
+        self.lbl_vault_sub.setMaximumWidth(sp(175, self.ui_scale, 130))
+        self.omnibox.setMinimumWidth(sp(150, self.ui_scale, 120))
         self.rail.setMinimumWidth(sp(238, self.ui_scale, 200))
-        self.header.set_banner_width(sp(238, self.ui_scale, 195))
+        self.header.set_banner_width(sp(218, self.ui_scale, 182))
         self.note_editor.setFont(velvet_mono_font(13, self.ui_scale))
         self._card_delegate.set_scale(self.ui_scale)
         self.file_list.doItemsLayout()
@@ -899,9 +929,13 @@ class VelvetMainWindow(QMainWindow):
     def _refresh_all_views(self) -> None:
         vault = self.settings["vault_path"]
         if vault and Path(vault).is_dir():
-            self.lbl_vault_sub.setText(vault)
+            vp = Path(vault)
+            short_lbl = f"VAULT // {vp.name.upper()}" if vp.name else vault
+            self.lbl_vault_sub.setText(short_lbl)
+            self.lbl_vault_sub.setToolTip(vault)
         else:
-            self.lbl_vault_sub.setText("No vault mounted — click Open Folder")
+            self.lbl_vault_sub.setText("SECOND BRAIN // P3R")
+            self.lbl_vault_sub.setToolTip("No local vault mounted — click Folder")
             self.detail_stack.setCurrentIndex(0)
 
         self._refresh_sidebar()
@@ -1031,12 +1065,29 @@ class VelvetMainWindow(QMainWindow):
             self.file_list.setCurrentRow(select_row)
         self.file_list.blockSignals(False)
 
+    def _toggle_sfx_quick(self) -> None:
+        new_state = not bool(self.settings["sound_enabled"])
+        self.settings.set(sound_enabled=new_state)
+        audio_manager.set_sound_enabled(new_state)
+        if new_state:
+            audio_manager.play_sfx("select")
+        self._refresh_status_strip()
+        self.notify("P3R Sound Effects ON" if new_state else "P3R Sound Effects MUTED", tone="velvet", ms=1400)
+
     def _refresh_status_strip(self) -> None:
         stats = self.db.stats_summary()
+        vault_hint = f"  ·  {self.settings['vault_path']}" if self.settings["vault_path"] else ""
         self.lbl_stats.setText(
-            f"{stats['total_files']} indexed files  ·  {stats['courses']} courses  ·  "
-            f"{stats['notes']} notes  ·  {stats['synced']} synced to Drive"
+            f"{stats['total_files']} files  ·  {stats['courses']} courses  ·  "
+            f"{stats['notes']} notes  ·  {stats['synced']} Drive synced{vault_hint}"
         )
+
+        sfx_on = bool(self.settings["sound_enabled"])
+        self.btn_status_sfx.setText(f"SFX: {self.settings['sfx_volume']}%" if sfx_on else "SFX: MUTE")
+        self.btn_status_sfx.setProperty("active", "true" if sfx_on else "false")
+        self.btn_status_sfx.style().unpolish(self.btn_status_sfx)
+        self.btn_status_sfx.style().polish(self.btn_status_sfx)
+
         email = self.settings["drive_account_email"]
         fid = self.settings["drive_folder_id"]
         auto_on = bool(self.settings["drive_sync_enabled"])
@@ -1090,6 +1141,7 @@ class VelvetMainWindow(QMainWindow):
         self._refresh_file_list()
 
     def _toggle_para_filter(self, para: str) -> None:
+        audio_manager.play_sfx("select")
         self._active_para = "" if self._active_para == para else para
         self._refresh_sidebar()
         self._refresh_file_list()
@@ -1098,6 +1150,7 @@ class VelvetMainWindow(QMainWindow):
         data = item.data(0, Qt.ItemDataRole.UserRole)
         if not data:
             return
+        audio_manager.play_sfx("select")
         kind, sem, course = data
         self._active_view = "all"
         self._active_folder = ""
@@ -1110,6 +1163,7 @@ class VelvetMainWindow(QMainWindow):
         rel_f = item.data(0, Qt.ItemDataRole.UserRole)
         if rel_f is None:
             return
+        audio_manager.play_sfx("select")
         self._active_view = "all"
         self._active_semester = ""
         self._active_course = ""
@@ -1121,6 +1175,7 @@ class VelvetMainWindow(QMainWindow):
         tag = item.data(Qt.ItemDataRole.UserRole)
         if not tag:
             return
+        audio_manager.play_sfx("select")
         self._active_tag = "" if self._active_tag == tag else str(tag)
         self._refresh_file_list()
 
@@ -1145,6 +1200,7 @@ class VelvetMainWindow(QMainWindow):
         rel = current.data(ROLE_REL_PATH)
         if not rel:
             return
+        audio_manager.play_sfx("select")
         self.open_vault_item(str(rel))
 
     def open_vault_item(self, rel_path: str) -> None:
@@ -1154,6 +1210,17 @@ class VelvetMainWindow(QMainWindow):
         self._current_item = item
         self.db.touch_opened(rel_path)
         self.settings.set(save=False, last_selected_rel_path=rel_path)
+
+        # Keep center file_list highlight synced with currently opened item
+        cur = self.file_list.currentItem()
+        if cur is None or cur.data(ROLE_REL_PATH) != rel_path:
+            self.file_list.blockSignals(True)
+            for row in range(self.file_list.count()):
+                li = self.file_list.item(row)
+                if li is not None and li.data(ROLE_REL_PATH) == rel_path:
+                    self.file_list.setCurrentRow(row)
+                    break
+            self.file_list.blockSignals(False)
 
         vault = self.settings["vault_path"]
         abs_path = resolve_safe_vault_path(Path(vault), rel_path) if vault else None
@@ -1313,11 +1380,13 @@ class VelvetMainWindow(QMainWindow):
         if self._current_item:
             self.open_vault_item(rel)
         if new_pin:
+            audio_manager.play_sfx("pin")
             anchor = self.btn_note_pin if self.detail_stack.currentIndex() == 1 else self.btn_insp_pin
             self.celebrate(anchor, tone="velvet")
-            self.notify(f"Pinned '{self._current_item['name']}'", tone="gold")
+            self.notify(f"Pinned '{self._current_item['name']}'", tone="gold", quiet=True)
         else:
-            self.notify("Removed from Pinned Favorites", tone="velvet", ms=1700)
+            audio_manager.play_sfx("cancel")
+            self.notify("Removed from Pinned Favorites", tone="velvet", ms=1700, quiet=True)
 
     def _on_note_meta_changed(self) -> None:
         if self._loading_editor or not self._current_item:
@@ -1572,8 +1641,9 @@ class VelvetMainWindow(QMainWindow):
                 )
             if self._current_item and self._current_item["rel_path"] == rel:
                 self.open_vault_item(rel)
+            audio_manager.play_sfx("sync_done")
             self.celebrate(tone="velvet")
-            self.notify(f"AI Summary saved for '{name}' (+Knowledge)!", tone="gold")
+            self.notify(f"AI Summary saved for '{name}' (+Knowledge)!", tone="gold", quiet=True)
         else:
             dlg = VelvetFluidDialog(f"STUDY QUIZ — {name[:26]}", QSize(620, 500), self.ui_scale, self, accent_badge="QUIZ")
             tb = QTextBrowser()
@@ -1595,8 +1665,9 @@ class VelvetMainWindow(QMainWindow):
         )
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.created_rel_path:
             self._pending_open_rel = dlg.created_rel_path
+            audio_manager.play_sfx("sync_done")
             self.celebrate(self.btn_capture, tone="velvet")
-            self.notify("Captured to Velvet Storage!", tone="ok")
+            self.notify("Captured to Velvet Storage!", tone="ok", quiet=True)
             self._trigger_scan(force=False)
 
     def _open_ask_vault(self) -> None:
@@ -1692,6 +1763,7 @@ class VelvetMainWindow(QMainWindow):
         self._refresh_sidebar()
         self._refresh_status_strip()
         if res and (res.downloaded or res.uploaded or res.updated_remote):
+            audio_manager.play_sfx("sync_done")
             self.kpi_synced.pulse()
             self._trigger_scan(force=False)
 

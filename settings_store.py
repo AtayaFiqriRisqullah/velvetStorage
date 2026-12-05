@@ -75,8 +75,10 @@ SETTINGS_DEFAULTS: dict = {
     "ai_model": "gemini-2.5-flash",
     "ai_endpoint": "http://localhost:11434/v1/chat/completions",
 
-    # UI & Windows Behavior
+    # UI, Audio SFX & Windows Behavior
     "ui_scale": 100,                         # 75..150%
+    "sound_enabled": True,                   # Persona 3 Reload UI sound effects
+    "sfx_volume": 75,                        # 0..100%
     "minimize_to_tray": True,
     "start_with_windows": False,
     "last_selected_rel_path": "",
@@ -88,6 +90,7 @@ _INT_RANGES: dict[str, tuple[int, int]] = {
     "drive_sync_interval_min": (1, 120),
     "morgana_bridge_port": (1024, 65535),
     "ui_scale": (75, 150),
+    "sfx_volume": (0, 100),
 }
 
 _BOOL_KEYS: tuple[str, ...] = (
@@ -95,6 +98,7 @@ _BOOL_KEYS: tuple[str, ...] = (
     "morgana_bridge_enabled",
     "morgana_auto_reward_xp",
     "ai_enabled",
+    "sound_enabled",
     "minimize_to_tray",
     "start_with_windows",
 )

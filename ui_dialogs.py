@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Persona Velvet Room animated dialogs for Velvet Storage (modeled on Morgana Companion's P5FluidPanel):
+"""Persona 3 Reload animated dialogs for Velvet Storage:
   * DriveFolderPickerDialog — browse & create remote Google Drive folders
   * DriveSyncDialog         — user Google Account picker, folder binding, auto-sync rules & logs
   * MorganaBridgeDialog     — direct Morgana Companion sync + live loopback HTTP bridge
   * QuickCaptureDialog      — instant Second Brain capture into any course/folder
   * AskVaultDialog          — AI RAG Q&A across indexed notes, PDFs, and Office docs
-  * SettingsDialog          — vault, ignore rules, AI, Windows autostart & live UI scale
+  * SettingsDialog          — vault, ignore rules, UI SFX, AI, Windows autostart & live UI scale
 """
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ from PyQt6.QtWidgets import (
 
 import ai_service
 import app_paths
+import audio_manager
 import drive_sync
 import morgana_bridge
 from indexer import create_markdown_note, list_vault_folders
@@ -662,7 +663,9 @@ class DriveSyncDialog(VelvetFluidDialog):
                 preview += f"\n... and {len(res.planned) - 25} more."
             QMessageBox.information(self, "Dry-Run Sync Preview", f"{res.message}\n\n{preview}")
         else:
-            self.notify(res.message, tone="ok" if res.ok else "warn")
+            if res.ok:
+                audio_manager.play_sfx("sync_done")
+            self.notify(res.message, tone="ok" if res.ok else "warn", quiet=bool(res.ok))
             self.sync_completed.emit(res)
 
     def _cancel_sync(self) -> None:
@@ -1256,12 +1259,12 @@ class AskVaultDialog(VelvetFluidDialog):
 # 6. Settings Dialog
 # ===========================================================================
 class SettingsDialog(VelvetFluidDialog):
-    """Vault, AI Compendium, Ignore rules, Windows autostart & live UI Scale settings."""
+    """Vault, UI Sound Effects, AI Compendium, Ignore rules, Windows autostart & live UI Scale settings."""
 
     settings_saved = pyqtSignal()
 
     def __init__(self, settings: SettingsStore, ui_scale: float = 1.0, parent: QWidget | None = None) -> None:
-        super().__init__("VELVET SETTINGS", QSize(660, 600), ui_scale, parent)
+        super().__init__("VELVET SETTINGS", QSize(670, 650), ui_scale, parent, accent_badge="P3R")
         self.settings = settings
         self._build_ui()
 
@@ -1269,11 +1272,11 @@ class SettingsDialog(VelvetFluidDialog):
         sc = self.ui_scale
         tabs = QTabWidget()
 
-        # --- Tab 1: Vault & Windows ---
+        # --- Tab 1: Vault, Audio SFX & Windows ---
         t_gen = QWidget()
         gf = QFormLayout(t_gen)
         gf.setContentsMargins(sp(12, sc), sp(12, sc), sp(12, sc), sp(12, sc))
-        gf.setSpacing(sp(10, sc))
+        gf.setSpacing(sp(9, sc))
 
         v_row = QHBoxLayout()
         self.edit_vault = QLineEdit(self.settings["vault_path"])
@@ -1303,6 +1306,24 @@ class SettingsDialog(VelvetFluidDialog):
             self.cmb_scale.setCurrentIndex(idx)
         gf.addRow("UI Scale:", self.cmb_scale)
 
+        sfx_row = QHBoxLayout()
+        self.spin_sfx_vol = VelvetSpinBox()
+        self.spin_sfx_vol.setRange(0, 100)
+        self.spin_sfx_vol.setSuffix(" %")
+        self.spin_sfx_vol.setValue(int(self.settings["sfx_volume"]))
+        btn_test_sfx = VelvetFluidButton("Test SFX", variant="soft", icon="sound", scale=sc, sfx="none")
+        btn_test_sfx.clicked.connect(self._test_sfx)
+        sfx_row.addWidget(self.spin_sfx_vol)
+        sfx_row.addWidget(btn_test_sfx)
+        sfx_row.addStretch()
+        gf.addRow("P3R SFX Volume:", sfx_row)
+
+        self.chk_sfx = VelvetCheckBox("Enable Persona 3 Reload UI sound effects (hover, select, dialog, pin, sync)", scale=sc)
+        self.chk_sfx.setChecked(bool(self.settings["sound_enabled"]))
+        self.chk_sfx.toggled.connect(self.spin_sfx_vol.setEnabled)
+        self.spin_sfx_vol.setEnabled(bool(self.settings["sound_enabled"]))
+        gf.addRow(self.chk_sfx)
+
         self.chk_tray = VelvetCheckBox("Minimize to Windows system tray (keeps Drive Sync & Morgana Bridge alive)", scale=sc)
         self.chk_tray.setChecked(bool(self.settings["minimize_to_tray"]))
         gf.addRow(self.chk_tray)
@@ -1315,7 +1336,7 @@ class SettingsDialog(VelvetFluidDialog):
         self.chk_xp.setChecked(bool(self.settings["morgana_auto_reward_xp"]))
         gf.addRow(self.chk_xp)
 
-        tabs.addTab(t_gen, "Vault && Windows")
+        tabs.addTab(t_gen, "Vault && Audio")
 
         # --- Tab 2: AI Compendium ---
         t_ai = QWidget()
@@ -1369,6 +1390,18 @@ class SettingsDialog(VelvetFluidDialog):
         if folder:
             self.edit_vault.setText(folder)
 
+    def _test_sfx(self) -> None:
+        audio_manager.set_sound_enabled(True)
+        audio_manager.set_sfx_volume(int(self.spin_sfx_vol.value()))
+        audio_manager.play_sfx("sync_done")
+        self.notify(f"Playing Persona 3 Reload SFX at {self.spin_sfx_vol.value()}%", tone="velvet", ms=1500)
+
+    def reject(self) -> None:
+        # Restore persisted audio settings if user previewed SFX then cancelled
+        audio_manager.set_sound_enabled(bool(self.settings["sound_enabled"]))
+        audio_manager.set_sfx_volume(int(self.settings["sfx_volume"]))
+        super().reject()
+
     def _import_from_morgana(self) -> None:
         cfg = morgana_bridge.read_morgana_ai_config(self.settings["morgana_data_dir"])
         if not cfg:
@@ -1390,11 +1423,15 @@ class SettingsDialog(VelvetFluidDialog):
         if want_auto != bool(self.settings["start_with_windows"]):
             app_paths.set_windows_autostart(want_auto)
 
+        snd_on = self.chk_sfx.isChecked()
+        snd_vol = int(self.spin_sfx_vol.value())
         self.settings.set(
             notes_inbox_folder=self.edit_inbox.text().strip() or "Velvet Notes",
             ignore_patterns=patterns,
             auto_index_interval_sec=int(self.spin_scan.value()),
             ui_scale=int(self.cmb_scale.currentData() or 100),
+            sound_enabled=snd_on,
+            sfx_volume=snd_vol,
             minimize_to_tray=self.chk_tray.isChecked(),
             start_with_windows=want_auto,
             morgana_auto_reward_xp=self.chk_xp.isChecked(),
@@ -1404,5 +1441,7 @@ class SettingsDialog(VelvetFluidDialog):
             ai_model=self.cmb_model.currentText().strip() or "gemini-2.5-flash",
             ai_endpoint=self.edit_ep.text().strip(),
         )
+        audio_manager.set_sound_enabled(snd_on)
+        audio_manager.set_sfx_volume(snd_vol)
         self.settings_saved.emit()
         self.accept()
