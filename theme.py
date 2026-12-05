@@ -1,69 +1,94 @@
 # -*- coding: utf-8 -*-
-"""Modern Persona Velvet Room theme: palette, bundled fonts, custom emblems, and scaled QSS.
+"""Authentic Persona Velvet Room visual theme (modernized with Morgana Companion's Persona polish).
 
-Aesthetic:
-  Refined Persona 3 Reload / Persona 5 Royal Velvet Room modernized for daily desktop focus —
-  deep midnight velvet blues (#060A18 / #0B132B / #111D42), luminous electric cobalt (#3B82F6 / #67D4FF),
-  antique gilded gold hairlines & Roman numeral accents (#DFB95A / #F5D984), and crisp alabaster text (#EDF3FF).
+Palette:
+  * Deep Velvet Room Royal Indigo / Sapphire (#040A22 / #08143B / #0D1E54 / #132B73)
+  * Signature Electric Velvet Cobalt (#1F66FF / #3B89FF) & P3R Luminous Cyan (#5CE1FF)
+  * Velvet Room Antique Gold / Arcana Brass (#E6C365 / #FFE28A)
+  * Razor-sharp Persona White framing (#FFFFFF / #F0F5FF)
+  * Morgana Companion Crimson accent (#E60012) exclusively for Morgana Link cues
+
+Fonts (SIL OFL bundled in `assets/fonts/`):
+  * Anton            — heavy condensed Persona display headers & slanted banners
+  * Barlow Condensed — crisp tall badges, Roman numerals & fluid action buttons
+  * Arsenal          — Optima-inspired flared humanist sans for reading & body copy
 """
 from __future__ import annotations
 
 import math
-from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import (
-    QColor,
-    QFont,
-    QFontDatabase,
-    QGuiApplication,
-    QLinearGradient,
-    QPainter,
-    QPainterPath,
-    QPen,
-    QPolygonF,
-    QRadialGradient,
-)
-from PyQt6.QtWidgets import QWidget
+
+from PyQt6.QtCore import QPointF, Qt
+from PyQt6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QPen, QPolygonF
 
 import app_paths
 
 FONTS_DIR = app_paths.resource_path("assets/fonts")
 _FONTS_LOADED = False
 
-# Core Modern Velvet Room Palette
-BG_ABYSS = "#060A18"        # deepest midnight velvet canvas
-BG_RAIL = "#091026"         # left navigation sanctuary
-BG_PANEL = "#0D1633"        # main panels & lists
-BG_CARD = "#111D42"         # elevated cards & modals
-BG_SURFACE = "#172654"      # inputs & hover surface
-BG_SELECTED = "#1C3578"     # active selection highlight
+# Core Persona Velvet Room Palette (richer royal blue & silver-white Persona contrast)
+BG_ABYSS = "#040A22"        # deepest Velvet Room canvas
+BG_RAIL = "#071236"         # left sanctuary rail
+BG_PANEL = "#0A1845"        # main Velvet workspace
+BG_CARD = "#0E2058"         # elevated royal velvet card
+BG_SURFACE = "#142B72"      # interactive hover / surface
+BG_SELECTED = "#1B3D9E"     # luminous active selection
 
-COBALT = "#3B82F6"          # Velvet Room primary cobalt
-COBALT_HOVER = "#4E92FF"    # primary button hover
-COBALT_DEEP = "#1D4ED8"     # pressed royal blue
-CYAN_GLOW = "#67D4FF"       # Persona 3 Reload luminous cyan accent
+COBALT = "#1E66FF"          # iconic Velvet Room royal electric blue
+COBALT_HOVER = "#3D82FF"    # luminous hover cobalt
+COBALT_DEEP = "#1346C4"     # deep pressed royal blue
+CYAN_GLOW = "#5CE1FF"       # Persona 3 Reload butterfly cyan glow
 
-GOLD = "#DFB95A"            # Velvet Room gilded accent
-GOLD_BRIGHT = "#F5D984"     # luminous gold label
-GOLD_BG = "#251F11"         # gilded badge backdrop
-BORDER_GOLD = "#725E2E"     # subtle antique gold hairline
+GOLD = "#E4C05A"            # Velvet Room gilded filigree & Roman numerals
+GOLD_BRIGHT = "#FFE28A"     # luminous gold display accent
+GOLD_BG = "#28210E"         # antique gold tint
+BORDER_GOLD = "#8A7130"     # gilded hairline
 
-BORDER_SUBTLE = "#1E3064"   # refined indigo panel border
-BORDER_HI = "#33519C"       # interactive border
+WHITE_HEX = "#FFFFFF"
+TEXT_PRIMARY = "#F1F6FF"    # crisp alabaster white
+TEXT_SECONDARY = "#A6BEE8"  # moonlit royal slate
+TEXT_MUTED = "#6F89BA"      # calm subtle caption
 
-TEXT_PRIMARY = "#EDF3FF"    # crisp alabaster white
-TEXT_SECONDARY = "#A2B6DC"  # calm moonlit slate
-TEXT_MUTED = "#6B82AE"      # secondary captions
+BORDER_SUBTLE = "#1E387E"   # refined Velvet sapphire hairline
+BORDER_HI = "#3A64CA"       # interactive bright cobalt border
 
-MINT = "#4ADE80"            # synced / online
-MINT_BG = "#0D2B24"
-AMBER = "#F5C451"           # pending / warning
-AMBER_BG = "#2D230E"
-CRIMSON = "#F43F5E"         # error / Morgana crimson accent
-CRIMSON_BG = "#331223"
+MINT = "#4CE39B"            # Drive synced / Bridge online
+MINT_BG = "#0C2D27"
+AMBER = "#F8CA52"           # pending / warning
+AMBER_BG = "#2E240E"
+CRIMSON = "#E60012"         # Morgana Companion signature Persona 5 crimson
+CRIMSON_HOVER = "#FF1F30"
+CRIMSON_BG = "#380D19"
+
+# QColor objects for QPainter widgets
+C_ABYSS = QColor(BG_ABYSS)
+C_RAIL = QColor(BG_RAIL)
+C_PANEL = QColor(BG_PANEL)
+C_CARD = QColor(BG_CARD)
+C_SURFACE = QColor(BG_SURFACE)
+C_SELECTED = QColor(BG_SELECTED)
+C_COBALT = QColor(COBALT)
+C_COBALT_HI = QColor(COBALT_HOVER)
+C_COBALT_DEEP = QColor(COBALT_DEEP)
+C_CYAN = QColor(CYAN_GLOW)
+C_GOLD = QColor(GOLD)
+C_GOLD_HI = QColor(GOLD_BRIGHT)
+C_GOLD_BG = QColor(GOLD_BG)
+C_WHITE = QColor("#FFFFFF")
+C_TEXT = QColor(TEXT_PRIMARY)
+C_SUB = QColor(TEXT_SECONDARY)
+C_MUTED = QColor(TEXT_MUTED)
+C_BORDER = QColor(BORDER_SUBTLE)
+C_BORDER_HI = QColor(BORDER_HI)
+C_MINT = QColor(MINT)
+C_MINT_BG = QColor(MINT_BG)
+C_CRIMSON = QColor(CRIMSON)
+C_CRIMSON_HI = QColor(CRIMSON_HOVER)
+C_CRIMSON_BG = QColor(CRIMSON_BG)
+C_BLACK = QColor("#040712")
 
 
 def load_fonts() -> None:
-    """Register bundled SIL OFL fonts (`Arsenal`, `Barlow Condensed`) once a QApplication exists."""
+    """Register bundled Persona-style SIL OFL fonts (`Anton`, `Barlow Condensed`, `Arsenal`)."""
     global _FONTS_LOADED
     if _FONTS_LOADED or QGuiApplication.instance() is None:
         return
@@ -77,12 +102,29 @@ def sp(px: float, scale: float, lo: int = 1) -> int:
     return max(lo, int(round(px * scale)))
 
 
+def velvet_anton_font(px: int, scale: float = 1.0) -> QFont:
+    """Heavy Persona display font (`Anton` >= 16px, `Barlow Condensed` ExtraBold below)."""
+    load_fonts()
+    f = QFont()
+    sized = sp(px, scale, 10)
+    if sized >= 16:
+        f.setFamilies(["Anton", "Barlow Condensed", "Impact", "Arial Black", "DejaVu Sans"])
+        f.setWeight(QFont.Weight.Normal)
+        f.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 105.0)
+    else:
+        f.setFamilies(["Barlow Condensed", "Anton", "Segoe UI", "DejaVu Sans"])
+        f.setWeight(QFont.Weight.ExtraBold)
+        f.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 106.0)
+    f.setPixelSize(sized)
+    return f
+
+
 def velvet_display_font(px: int, scale: float = 1.0, bold: bool = True) -> QFont:
     load_fonts()
     f = QFont()
-    f.setFamilies(["Barlow Condensed", "Arsenal", "Segoe UI", "DejaVu Sans"])
-    f.setPixelSize(sp(px, scale, 10))
-    f.setWeight(QFont.Weight.Bold if bold else QFont.Weight.DemiBold)
+    f.setFamilies(["Barlow Condensed", "Anton", "Arsenal", "Segoe UI", "DejaVu Sans"])
+    f.setPixelSize(sp(px, scale, 9))
+    f.setWeight(QFont.Weight.ExtraBold if bold else QFont.Weight.DemiBold)
     f.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 106.0)
     return f
 
@@ -90,7 +132,7 @@ def velvet_display_font(px: int, scale: float = 1.0, bold: bool = True) -> QFont
 def velvet_body_font(px: int, scale: float = 1.0, bold: bool = False) -> QFont:
     load_fonts()
     f = QFont()
-    f.setFamilies(["Arsenal", "Segoe UI", "Liberation Sans", "DejaVu Sans"])
+    f.setFamilies(["Arsenal", "Optima", "Segoe UI", "Liberation Sans", "DejaVu Sans"])
     f.setPixelSize(sp(px, scale, 10))
     f.setWeight(QFont.Weight.Bold if bold else QFont.Weight.Normal)
     return f
@@ -103,162 +145,38 @@ def velvet_mono_font(px: int, scale: float = 1.0) -> QFont:
     return f
 
 
-class VelvetEmblem(QWidget):
-    """Crisp geometric Modern Velvet Room butterfly & arcana diamond emblem drawn with QPainter."""
-
-    def __init__(self, size: int = 34, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._size = max(20, int(size))
-        self.setFixedSize(self._size, self._size)
-
-    def set_emblem_size(self, size: int) -> None:
-        self._size = max(20, int(size))
-        self.setFixedSize(self._size, self._size)
-        self.update()
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        w, h = float(self.width()), float(self.height())
-        cx, cy = w * 0.5, h * 0.5
-        s = min(w, h)
-
-        # Subtle radial cobalt glow
-        grad = QRadialGradient(cx, cy, s * 0.52)
-        grad.setColorAt(0.0, QColor(78, 150, 255, 110))
-        grad.setColorAt(0.7, QColor(28, 72, 180, 40))
-        grad.setColorAt(1.0, QColor(6, 10, 24, 0))
-        p.setBrush(grad)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(QRectF(0, 0, w, h))
-
-        # Gilded outer diamond lattice
-        r = s * 0.43
-        diamond = QPolygonF([
-            QPointF(cx, cy - r),
-            QPointF(cx + r, cy),
-            QPointF(cx, cy + r),
-            QPointF(cx - r, cy),
-        ])
-        p.setPen(QPen(QColor(GOLD), max(1.2, s * 0.045)))
-        p.setBrush(QColor(11, 20, 52, 210))
-        p.drawPolygon(diamond)
-
-        # Stylized geometric Persona Velvet Room blue butterfly
-        u = s * 0.01
-        upper_l = QPolygonF([
-            QPointF(cx - 2 * u, cy - 3 * u),
-            QPointF(cx - 31 * u, cy - 26 * u),
-            QPointF(cx - 36 * u, cy - 3 * u),
-            QPointF(cx - 20 * u, cy + 5 * u),
-            QPointF(cx - 3 * u, cy + 1 * u),
-        ])
-        upper_r = QPolygonF([QPointF(w - pt.x(), pt.y()) for pt in upper_l])
-        lower_l = QPolygonF([
-            QPointF(cx - 2 * u, cy + 3 * u),
-            QPointF(cx - 23 * u, cy + 9 * u),
-            QPointF(cx - 25 * u, cy + 26 * u),
-            QPointF(cx - 8 * u, cy + 27 * u),
-            QPointF(cx - 2 * u, cy + 9 * u),
-        ])
-        lower_r = QPolygonF([QPointF(w - pt.x(), pt.y()) for pt in lower_l])
-
-        p.setPen(QPen(QColor(CYAN_GLOW), max(0.8, s * 0.025)))
-        p.setBrush(QColor("#4396FF"))
-        p.drawPolygon(upper_l)
-        p.drawPolygon(upper_r)
-        p.setBrush(QColor("#2468E0"))
-        p.drawPolygon(lower_l)
-        p.drawPolygon(lower_r)
-
-        # Gold body pin
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(GOLD_BRIGHT))
-        p.drawRoundedRect(QRectF(cx - 2.2 * u, cy - 11 * u, 4.4 * u, 26 * u), 2.0 * u, 2.0 * u)
-        p.end()
+def pen(color: QColor, width: float) -> QPen:
+    return QPen(
+        color,
+        width,
+        Qt.PenStyle.SolidLine,
+        Qt.PenCapStyle.FlatCap,
+        Qt.PenJoinStyle.MiterJoin,
+    )
 
 
-class VelvetHeaderFrame(QWidget):
-    """Top header painted with a midnight-velvet gradient, subtle lattice motif, and gilded bottom hairline."""
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        w, h = float(self.width()), float(self.height())
-
-        grad = QLinearGradient(0, 0, w, h)
-        grad.setColorAt(0.0, QColor("#08102A"))
-        grad.setColorAt(0.45, QColor("#0D1B44"))
-        grad.setColorAt(1.0, QColor("#071028"))
-        p.fillRect(self.rect(), grad)
-
-        # Subtle modern Persona geometric diagonal velvet sheen
-        sheen = QPolygonF([
-            QPointF(w * 0.62, 0),
-            QPointF(w * 0.78, 0),
-            QPointF(w * 0.70, h),
-            QPointF(w * 0.54, h),
-        ])
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(59, 130, 246, 18))
-        p.drawPolygon(sheen)
-
-        # Delicate diamond lattice flourish on far right
-        p.setPen(QPen(QColor(223, 185, 90, 28), 1.0))
-        step = max(24.0, h * 0.55)
-        start_x = w - step * 4.0
-        for i in range(5):
-            x = start_x + i * step
-            path = QPainterPath()
-            path.moveTo(x, h * 0.5 - step * 0.42)
-            path.lineTo(x + step * 0.42, h * 0.5)
-            path.lineTo(x, h * 0.5 + step * 0.42)
-            path.lineTo(x - step * 0.42, h * 0.5)
-            path.closeSubpath()
-            p.drawPath(path)
-
-        # Gilded gold bottom hairline
-        line_grad = QLinearGradient(0, h - 1, w, h - 1)
-        line_grad.setColorAt(0.0, QColor(223, 185, 90, 45))
-        line_grad.setColorAt(0.25, QColor(223, 185, 90, 175))
-        line_grad.setColorAt(0.75, QColor(103, 212, 255, 130))
-        line_grad.setColorAt(1.0, QColor(223, 185, 90, 45))
-        p.setPen(QPen(line_grad, 1.4))
-        p.drawLine(QPointF(0, h - 1), QPointF(w, h - 1))
-        p.end()
+def lerp_color(a: QColor, b: QColor, t: float) -> QColor:
+    t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+    return QColor(
+        int(a.red() + (b.red() - a.red()) * t),
+        int(a.green() + (b.green() - a.green()) * t),
+        int(a.blue() + (b.blue() - a.blue()) * t),
+        int(a.alpha() + (b.alpha() - a.alpha()) * t),
+    )
 
 
-class VelvetDivider(QWidget):
-    """Thin gilded horizontal divider with centered arcana diamond."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setFixedHeight(10)
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        w, cy = float(self.width()), self.height() * 0.5
-        grad = QLinearGradient(0, cy, w, cy)
-        grad.setColorAt(0.0, QColor(30, 48, 100, 0))
-        grad.setColorAt(0.35, QColor(223, 185, 90, 110))
-        grad.setColorAt(0.5, QColor(245, 217, 132, 180))
-        grad.setColorAt(0.65, QColor(223, 185, 90, 110))
-        grad.setColorAt(1.0, QColor(30, 48, 100, 0))
-        p.setPen(QPen(grad, 1.0))
-        p.drawLine(QPointF(4, cy), QPointF(w - 4, cy))
-        d = 3.2
-        cx = w * 0.5
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(GOLD))
-        p.drawPolygon(QPolygonF([
-            QPointF(cx, cy - d), QPointF(cx + d, cy), QPointF(cx, cy + d), QPointF(cx - d, cy),
-        ]))
-        p.end()
+def star_polygon(cx: float, cy: float, r_out: float, r_in: float, points: int = 4) -> QPolygonF:
+    """Crisp 4- or 5-point Persona Velvet Room star / sparkle polygon."""
+    pts = []
+    for i in range(points * 2):
+        r = r_out if i % 2 == 0 else r_in
+        a = math.pi * i / points - math.pi / 2.0
+        pts.append(QPointF(cx + r * math.cos(a), cy + r * math.sin(a)))
+    return QPolygonF(pts)
 
 
 def markdown_preview_html(body_html: str, scale: float = 1.0) -> str:
-    """Wrap rendered Markdown HTML in a crisp Modern Velvet Room document stylesheet."""
+    """Wrap rendered Markdown HTML in a Velvet Room royal-blue & gold document stylesheet."""
     fs = sp(14, scale, 11)
     h1 = sp(22, scale, 16)
     h2 = sp(18, scale, 14)
@@ -270,55 +188,67 @@ def markdown_preview_html(body_html: str, scale: float = 1.0) -> str:
         color: {TEXT_PRIMARY};
         font-family: "Arsenal", "Segoe UI", sans-serif;
         font-size: {fs}px;
-        line-height: 1.55;
-        margin: 8px 12px;
+        line-height: 1.58;
+        margin: 10px 14px;
       }}
-      h1 {{ color: {GOLD_BRIGHT}; font-size: {h1}px; border-bottom: 1px solid {BORDER_GOLD}; padding-bottom: 4px; }}
+      h1 {{
+        color: {GOLD_BRIGHT};
+        font-size: {h1}px;
+        border-bottom: 1.5px solid {BORDER_GOLD};
+        padding-bottom: 5px;
+      }}
       h2 {{ color: {CYAN_GLOW}; font-size: {h2}px; margin-top: 14px; }}
-      h3 {{ color: {TEXT_PRIMARY}; font-size: {h3}px; }}
+      h3 {{ color: #FFFFFF; font-size: {h3}px; }}
       a {{ color: {CYAN_GLOW}; text-decoration: none; }}
       blockquote {{
         border-left: 3px solid {GOLD};
         background-color: {BG_CARD};
-        padding: 6px 10px;
+        padding: 7px 11px;
         margin: 8px 0;
         color: {TEXT_SECONDARY};
       }}
       code {{
         background-color: {BG_SURFACE};
         color: {GOLD_BRIGHT};
-        padding: 1px 4px;
-        border-radius: 3px;
+        padding: 1px 5px;
+        border-radius: 4px;
         font-family: "Cascadia Code", "Consolas", monospace;
       }}
       pre {{
         background-color: {BG_RAIL};
         border: 1px solid {BORDER_SUBTLE};
-        padding: 8px 10px;
-        border-radius: 6px;
+        padding: 9px 12px;
+        border-radius: 7px;
         color: {TEXT_PRIMARY};
         font-family: "Cascadia Code", "Consolas", monospace;
       }}
-      li {{ margin-bottom: 3px; }}
+      li {{ margin-bottom: 4px; }}
       hr {{ border: none; border-top: 1px solid {BORDER_SUBTLE}; }}
     </style></head><body>{body_html}</body></html>
     """
 
 
 def app_qss(scale: float = 1.0) -> str:
-    """Global Modern Velvet Room QSS scaled cleanly from 75% to 150%."""
+    """Global Persona Velvet Room QSS scaled cleanly across 75%..150%."""
     fs_base = sp(13.5, scale, 10)
     fs_sm = sp(12, scale, 9)
     fs_xs = sp(11, scale, 9)
-    fs_hd = sp(18, scale, 14)
+    fs_hd = sp(20, scale, 15)
     fs_sec = sp(13, scale, 10)
     fs_btn = sp(13, scale, 10)
     pad_v = sp(6, scale, 4)
-    pad_h = sp(12, scale, 8)
+    pad_h = sp(11, scale, 7)
     rad = sp(7, scale, 4)
-    sb = sp(8, scale, 5)
+    sb = sp(7, scale, 5)
+    spin_w = sp(20, scale, 16)
     return f"""
-QMainWindow, QDialog {{
+QMainWindow {{
+    background-color: {BG_ABYSS};
+    color: {TEXT_PRIMARY};
+    font-family: "Arsenal", "Segoe UI", sans-serif;
+    font-size: {fs_base}px;
+}}
+QDialog {{
     background-color: {BG_ABYSS};
     color: {TEXT_PRIMARY};
     font-family: "Arsenal", "Segoe UI", sans-serif;
@@ -330,29 +260,31 @@ QWidget {{
     font-size: {fs_base}px;
 }}
 QWidget#railPanel {{
-    background-color: {BG_RAIL};
-    border-right: 1px solid {BORDER_SUBTLE};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #081540, stop:0.55 {BG_RAIL}, stop:1 #050D29);
+    border-right: 1.5px solid {BORDER_SUBTLE};
 }}
 QWidget#listPanel {{
-    background-color: {BG_PANEL};
-    border-right: 1px solid {BORDER_SUBTLE};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #0B1B4F, stop:1 #071238);
+    border-right: 1.5px solid {BORDER_SUBTLE};
 }}
 QWidget#detailPanel {{
-    background-color: {BG_PANEL};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0B1B4D, stop:0.6 {BG_PANEL}, stop:1 #061030);
 }}
-QWidget#velvetCard {{
-    background-color: {BG_CARD};
+QFrame#velvetCard {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #13286C, stop:1 #0C1B4C);
     border: 1px solid {BORDER_SUBTLE};
-    border-radius: {rad}px;
+    border-top: 1px solid #2A4CA6;
+    border-radius: {rad + 2}px;
 }}
-QWidget#velvetGoldCard {{
-    background-color: {BG_CARD};
-    border: 1px solid {BORDER_GOLD};
-    border-radius: {rad}px;
+QFrame#velvetGoldCard {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #152D78, stop:1 #0C1C50);
+    border: 1.2px solid {BORDER_GOLD};
+    border-top: 1.5px solid {GOLD};
+    border-radius: {rad + 2}px;
 }}
 QWidget#statusStrip {{
-    background-color: {BG_RAIL};
-    border-top: 1px solid {BORDER_SUBTLE};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #060F2E, stop:0.5 #091845, stop:1 #060F2E);
+    border-top: 1.5px solid {BORDER_SUBTLE};
 }}
 QScrollArea {{
     background-color: transparent;
@@ -361,30 +293,31 @@ QScrollArea {{
 QWidget#scrollViewport, QWidget#scrollBody {{
     background-color: transparent;
 }}
+QLabel {{
+    background: transparent;
+}}
 QLabel#brandTitle {{
-    color: {GOLD_BRIGHT};
-    font-family: "Barlow Condensed", "Arsenal", sans-serif;
-    font-size: {sp(20, scale, 15)}px;
-    font-weight: bold;
-    letter-spacing: 1.5px;
+    color: #FFFFFF;
+    font-family: "Anton", "Barlow Condensed", "Impact", sans-serif;
+    font-size: {sp(22, scale, 16)}px;
+    letter-spacing: 1.2px;
 }}
 QLabel#brandSubtitle {{
-    color: {TEXT_SECONDARY};
+    color: #D2E4FF;
     font-size: {fs_xs}px;
 }}
 QLabel#heading {{
-    color: {GOLD_BRIGHT};
-    font-family: "Barlow Condensed", "Arsenal", sans-serif;
+    color: #FFFFFF;
+    font-family: "Anton", "Barlow Condensed", "Impact", sans-serif;
     font-size: {fs_hd}px;
-    font-weight: bold;
-    letter-spacing: 0.8px;
+    letter-spacing: 0.7px;
 }}
 QLabel#sectionLabel {{
-    color: {GOLD};
-    font-family: "Barlow Condensed", "Arsenal", sans-serif;
+    color: {GOLD_BRIGHT};
+    font-family: "Barlow Condensed", "Anton", sans-serif;
     font-size: {fs_sec}px;
-    font-weight: bold;
-    letter-spacing: 1.1px;
+    font-weight: 800;
+    letter-spacing: 1.2px;
 }}
 QLabel#muted {{
     color: {TEXT_SECONDARY};
@@ -393,90 +326,138 @@ QLabel#muted {{
 QLabel#badgeGold {{
     background-color: {GOLD_BG};
     color: {GOLD_BRIGHT};
-    border: 1px solid {BORDER_GOLD};
+    border: 1px solid {GOLD};
     border-radius: {sp(4, scale, 3)}px;
-    padding: 2px {sp(7, scale, 4)}px;
+    padding: 2px {sp(8, scale, 5)}px;
     font-family: "Barlow Condensed", sans-serif;
     font-size: {fs_xs}px;
-    font-weight: bold;
+    font-weight: 800;
 }}
 QLabel#badgeMint {{
     background-color: {MINT_BG};
     color: {MINT};
-    border: 1px solid #1E6B52;
+    border: 1px solid #247E60;
     border-radius: {sp(4, scale, 3)}px;
-    padding: 2px {sp(7, scale, 4)}px;
+    padding: 2px {sp(8, scale, 5)}px;
     font-family: "Barlow Condensed", sans-serif;
     font-size: {fs_xs}px;
-    font-weight: bold;
+    font-weight: 800;
 }}
 QLabel#badgeCrimson {{
     background-color: {CRIMSON_BG};
     color: #FF8DA1;
-    border: 1px solid #8A2444;
+    border: 1px solid {CRIMSON};
     border-radius: {sp(4, scale, 3)}px;
-    padding: 2px {sp(7, scale, 4)}px;
+    padding: 2px {sp(8, scale, 5)}px;
     font-family: "Barlow Condensed", sans-serif;
     font-size: {fs_xs}px;
-    font-weight: bold;
+    font-weight: 800;
 }}
 QLabel#badgeCobalt {{
-    background-color: #13285E;
+    background-color: #102B78;
     color: {CYAN_GLOW};
-    border: 1px solid {BORDER_HI};
+    border: 1px solid {COBALT_HOVER};
     border-radius: {sp(4, scale, 3)}px;
-    padding: 2px {sp(7, scale, 4)}px;
+    padding: 2px {sp(8, scale, 5)}px;
     font-family: "Barlow Condensed", sans-serif;
     font-size: {fs_xs}px;
-    font-weight: bold;
+    font-weight: 800;
+}}
+QToolTip {{
+    background-color: #050D29;
+    color: #FFFFFF;
+    border: 1.5px solid {GOLD};
+    padding: 4px 8px;
+    font-family: "Arsenal", "Segoe UI", sans-serif;
+    font-size: {fs_sm}px;
 }}
 
-/* Inputs */
+/* Inputs — clean Persona Velvet styling with hidden ugly default spin/combo arrows */
 QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox, QDateTimeEdit {{
-    background-color: {BG_CARD};
+    background-color: #091742;
     color: {TEXT_PRIMARY};
-    border: 1px solid {BORDER_SUBTLE};
+    border: 1.5px solid {BORDER_SUBTLE};
     border-radius: {rad}px;
-    padding: {pad_v}px {sp(10, scale, 6)}px;
+    padding: {pad_v}px {pad_h}px;
     selection-background-color: {COBALT};
     selection-color: #FFFFFF;
 }}
+QLineEdit:hover, QPlainTextEdit:hover, QTextEdit:hover, QComboBox:hover, QSpinBox:hover, QDateTimeEdit:hover {{
+    border: 1.5px solid {BORDER_HI};
+}}
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDateTimeEdit:focus {{
-    border: 1px solid {CYAN_GLOW};
-    background-color: {BG_SURFACE};
+    border: 1.5px solid {CYAN_GLOW};
+    background-color: #0D205A;
 }}
 QLineEdit:disabled, QSpinBox:disabled, QDateTimeEdit:disabled, QComboBox:disabled {{
-    background-color: {BG_RAIL};
+    background-color: #061030;
     color: {TEXT_MUTED};
-    border: 1px solid #152145;
+    border: 1.2px solid #132559;
 }}
 QLineEdit#omnibox {{
-    background-color: #0B1536;
-    border: 1.5px solid {BORDER_HI};
-    border-radius: {sp(10, scale, 6)}px;
+    background-color: #061033;
+    border: 1.6px solid {BORDER_HI};
+    border-radius: {sp(9, scale, 6)}px;
     padding: {sp(7, scale, 5)}px {sp(14, scale, 9)}px;
     font-size: {sp(14, scale, 11)}px;
+    color: #FFFFFF;
 }}
 QLineEdit#omnibox:focus {{
-    border: 1.5px solid {GOLD};
-    background-color: #101E4A;
+    border: 1.8px solid {GOLD_BRIGHT};
+    background-color: #0B1B52;
+}}
+QSpinBox, QDateTimeEdit {{
+    padding-right: {spin_w + 6}px;
+}}
+QSpinBox::up-button, QDateTimeEdit::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: {spin_w}px;
+    background-color: #13286B;
+    border-left: 1px solid {BORDER_SUBTLE};
+    border-bottom: 1px solid #0E1F54;
+    border-top-right-radius: 6px;
+}}
+QSpinBox::down-button, QDateTimeEdit::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: {spin_w}px;
+    background-color: #13286B;
+    border-left: 1px solid {BORDER_SUBTLE};
+    border-bottom-right-radius: 6px;
+}}
+QSpinBox::up-button:hover, QDateTimeEdit::up-button:hover,
+QSpinBox::down-button:hover, QDateTimeEdit::down-button:hover {{
+    background-color: {COBALT};
+}}
+QSpinBox::up-arrow, QSpinBox::down-arrow,
+QDateTimeEdit::up-arrow, QDateTimeEdit::down-arrow,
+QComboBox::down-arrow {{
+    image: none;
+    border: none;
+    width: 0px;
+    height: 0px;
 }}
 QComboBox::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
     border: none;
-    width: {sp(22, scale, 16)}px;
+    width: 24px;
 }}
 QComboBox QAbstractItemView {{
-    background-color: {BG_CARD};
-    color: {TEXT_PRIMARY};
-    border: 1px solid {BORDER_HI};
-    selection-background-color: {BG_SELECTED};
+    background-color: #0A1847;
+    color: #FFFFFF;
+    border: 1.5px solid {GOLD};
+    selection-background-color: {COBALT};
+    selection-color: #FFFFFF;
+    outline: none;
 }}
 
-/* Buttons */
+/* Fallback styling for standard QPushButton (most buttons use VelvetFluidButton) */
 QPushButton {{
     background-color: {BG_CARD};
     color: {TEXT_PRIMARY};
-    border: 1px solid {BORDER_SUBTLE};
+    border: 1.2px solid {BORDER_SUBTLE};
     border-radius: {rad}px;
     padding: {pad_v}px {pad_h}px;
     font-family: "Barlow Condensed", "Arsenal", sans-serif;
@@ -486,81 +467,23 @@ QPushButton {{
 }}
 QPushButton:hover {{
     background-color: {BG_SURFACE};
-    border: 1px solid {COBALT_HOVER};
-}}
-QPushButton:pressed {{
-    background-color: {BG_SELECTED};
-}}
-QPushButton:disabled {{
-    color: {TEXT_MUTED};
-    background-color: {BG_RAIL};
-    border: 1px solid #152145;
-}}
-QPushButton#primaryBtn {{
-    background-color: {COBALT};
-    color: #FFFFFF;
-    border: 1px solid {CYAN_GLOW};
-}}
-QPushButton#primaryBtn:hover {{
-    background-color: {COBALT_HOVER};
-    border: 1px solid #FFFFFF;
-}}
-QPushButton#primaryBtn:pressed {{
-    background-color: {COBALT_DEEP};
-}}
-QPushButton#goldBtn {{
-    background-color: {GOLD_BG};
-    color: {GOLD_BRIGHT};
-    border: 1px solid {GOLD};
-}}
-QPushButton#goldBtn:hover {{
-    background-color: #362C14;
-    border: 1px solid {GOLD_BRIGHT};
-}}
-QPushButton#morganaBtn {{
-    background-color: {CRIMSON_BG};
-    color: #FFE4EA;
-    border: 1px solid #B8294B;
-}}
-QPushButton#morganaBtn:hover {{
-    background-color: #4A182D;
-    border: 1px solid {CRIMSON};
-}}
-QPushButton#navBtn {{
-    background-color: transparent;
-    border: 1px solid transparent;
-    border-radius: {sp(6, scale, 4)}px;
-    text-align: left;
-    padding: {sp(6, scale, 4)}px {sp(10, scale, 7)}px;
-    font-family: "Arsenal", "Segoe UI", sans-serif;
-    font-size: {fs_base}px;
-    font-weight: bold;
-    letter-spacing: 0px;
-}}
-QPushButton#navBtn:hover {{
-    background-color: {BG_CARD};
-    border: 1px solid {BORDER_SUBTLE};
-}}
-QPushButton#navBtn[active="true"] {{
-    background-color: {BG_SELECTED};
-    border: 1px solid {COBALT};
-    border-left: 3px solid {GOLD};
+    border: 1.2px solid {CYAN_GLOW};
 }}
 QPushButton#pillBtn {{
-    background-color: {BG_CARD};
-    border: 1px solid {BORDER_SUBTLE};
+    background-color: #0C1E55;
+    border: 1.2px solid {BORDER_SUBTLE};
     border-radius: {sp(11, scale, 8)}px;
-    padding: {sp(3, scale, 2)}px {sp(9, scale, 6)}px;
+    padding: {sp(4, scale, 2)}px {sp(9, scale, 6)}px;
     font-size: {fs_xs}px;
 }}
 QPushButton#pillBtn:hover {{
     background-color: {BG_SURFACE};
-    border: 1px solid {GOLD};
+    border: 1.2px solid {GOLD};
 }}
 QPushButton#pillBtn[active="true"] {{
     background-color: {GOLD_BG};
     color: {GOLD_BRIGHT};
-    border: 1px solid {GOLD};
+    border: 1.4px solid {GOLD_BRIGHT};
 }}
 
 /* Trees & Lists */
@@ -575,103 +498,88 @@ QTreeWidget::item, QListWidget::item {{
     margin: 1px 2px;
 }}
 QTreeWidget::item:hover, QListWidget::item:hover {{
-    background-color: {BG_CARD};
+    background-color: #13286B;
 }}
 QTreeWidget::item:selected, QListWidget::item:selected {{
     background-color: {BG_SELECTED};
-    border: 1px solid {COBALT};
+    border-left: 3px solid {GOLD_BRIGHT};
 }}
 QListWidget#vaultList::item {{
-    background-color: {BG_CARD};
-    border: 1px solid #182752;
-    border-radius: {rad}px;
-    padding: {sp(8, scale, 5)}px {sp(10, scale, 6)}px;
-    margin: {sp(3, scale, 2)}px {sp(4, scale, 2)}px;
-}}
-QListWidget#vaultList::item:hover {{
-    background-color: {BG_SURFACE};
-    border: 1px solid {BORDER_HI};
-}}
-QListWidget#vaultList::item:selected {{
-    background-color: {BG_SELECTED};
-    border: 1px solid {GOLD};
+    padding: 0px;
+    margin: 0px;
+    border: none;
+    background: transparent;
 }}
 
 /* Tabs */
 QTabWidget::pane {{
-    border: 1px solid {BORDER_SUBTLE};
-    background-color: {BG_PANEL};
+    border: 1.2px solid {BORDER_SUBTLE};
+    background-color: #091640;
     border-radius: {rad}px;
 }}
 QTabBar::tab {{
-    background-color: {BG_RAIL};
+    background-color: #071236;
     color: {TEXT_SECONDARY};
     border: 1px solid {BORDER_SUBTLE};
     border-bottom: none;
     padding: {sp(7, scale, 4)}px {sp(14, scale, 9)}px;
-    margin-right: 3px;
+    margin-right: 4px;
     border-top-left-radius: {sp(6, scale, 4)}px;
     border-top-right-radius: {sp(6, scale, 4)}px;
     font-family: "Barlow Condensed", sans-serif;
     font-size: {fs_btn}px;
-    font-weight: bold;
+    font-weight: 800;
+    letter-spacing: 0.5px;
 }}
 QTabBar::tab:selected {{
-    background-color: {BG_CARD};
-    color: {GOLD_BRIGHT};
-    border-top: 2px solid {GOLD};
+    background-color: #102463;
+    color: #FFFFFF;
+    border-top: 2.5px solid {GOLD_BRIGHT};
+    border-left: 1px solid {BORDER_HI};
+    border-right: 1px solid {BORDER_HI};
 }}
 QTabBar::tab:hover:!selected {{
-    background-color: {BG_CARD};
+    background-color: #0E2058;
 }}
 
-/* Progress & Checkboxes */
+/* Progress */
 QProgressBar {{
-    background-color: {BG_RAIL};
-    border: 1px solid {BORDER_SUBTLE};
+    background-color: #061030;
+    border: 1.2px solid {BORDER_SUBTLE};
     border-radius: {sp(5, scale, 3)}px;
     text-align: center;
-    color: {TEXT_PRIMARY};
-    height: {sp(16, scale, 12)}px;
+    color: #FFFFFF;
+    height: {sp(17, scale, 13)}px;
     font-size: {fs_xs}px;
+    font-weight: bold;
 }}
 QProgressBar::chunk {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {COBALT}, stop:1 {CYAN_GLOW});
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {COBALT}, stop:0.65 {CYAN_GLOW}, stop:1 {GOLD_BRIGHT});
     border-radius: {sp(4, scale, 2)}px;
-}}
-QCheckBox {{
-    spacing: {sp(7, scale, 5)}px;
-}}
-QCheckBox::indicator {{
-    width: {sp(15, scale, 12)}px;
-    height: {sp(15, scale, 12)}px;
-    border: 1.5px solid {BORDER_HI};
-    border-radius: 3px;
-    background-color: {BG_RAIL};
-}}
-QCheckBox::indicator:checked {{
-    background-color: {COBALT};
-    border: 1.5px solid {GOLD_BRIGHT};
 }}
 
 /* Menus & Splitters */
 QMenu {{
-    background-color: {BG_CARD};
-    color: {TEXT_PRIMARY};
-    border: 1px solid {BORDER_GOLD};
-    padding: 4px 0px;
+    background-color: #08153E;
+    color: #FFFFFF;
+    border: 1.6px solid #FFFFFF;
+    padding: 5px 0px;
+    font-family: "Barlow Condensed", "Arsenal", sans-serif;
+    font-size: {sp(14, scale, 11)}px;
+    font-weight: bold;
 }}
 QMenu::item {{
-    padding: {sp(6, scale, 4)}px {sp(22, scale, 14)}px {sp(6, scale, 4)}px {sp(14, scale, 9)}px;
+    padding: {sp(6, scale, 4)}px {sp(24, scale, 15)}px {sp(6, scale, 4)}px {sp(14, scale, 9)}px;
+    border-left: 4px solid transparent;
 }}
 QMenu::item:selected {{
-    background-color: {BG_SELECTED};
-    border-left: 3px solid {GOLD};
+    background-color: {COBALT};
+    border-left: 4px solid {GOLD_BRIGHT};
 }}
 QMenu::separator {{
-    height: 1px;
-    background-color: {BORDER_SUBTLE};
-    margin: 4px 8px;
+    height: 1.5px;
+    background-color: {GOLD};
+    margin: 4px 10px;
 }}
 QSplitter::handle {{
     background-color: {BORDER_SUBTLE};
@@ -683,15 +591,15 @@ QSplitter::handle {{
 QScrollBar:vertical {{
     background: transparent;
     width: {sb}px;
-    margin: 2px;
+    margin: 3px 1px;
 }}
 QScrollBar::handle:vertical {{
-    background: #283E7D;
+    background: #2748A3;
     border-radius: {max(2, sb // 2)}px;
-    min-height: 24px;
+    min-height: 26px;
 }}
 QScrollBar::handle:vertical:hover {{
-    background: {COBALT};
+    background: {CYAN_GLOW};
 }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
@@ -701,11 +609,11 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
 QScrollBar:horizontal {{
     background: transparent;
     height: {sb}px;
-    margin: 2px;
+    margin: 1px 3px;
 }}
 QScrollBar::handle:horizontal {{
-    background: #283E7D;
+    background: #2748A3;
     border-radius: {max(2, sb // 2)}px;
-    min-width: 24px;
+    min-width: 26px;
 }}
 """

@@ -1,4 +1,5 @@
 Bundled open-source fonts (licensed under the SIL Open Font License 1.1):
+- Anton (Vernon Adams) — ofl/anton
 - Arsenal (Andrij Shevchenko) — ofl/arsenal
 - Barlow Condensed (Jeremy Tribby) — ofl/barlowcondensed
 
