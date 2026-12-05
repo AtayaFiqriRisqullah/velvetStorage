@@ -453,6 +453,17 @@ class VelvetCoreTests(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_spring_physics_and_idle_stop(self) -> None:
+        from motion import Spring
+        s = Spring(0.0, stiffness=300.0)
+        s.target = 1.0
+        steps = 0
+        while s.step(1 / 60.0) and steps < 300:
+            steps += 1
+        self.assertTrue(s.at_rest)
+        self.assertAlmostEqual(s.value, 1.0, places=3)
+        self.assertLess(steps, 120)
+
     def test_offscreen_ui_dialogs_and_multiscale_render(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PyQt6.QtWidgets import QApplication
@@ -463,51 +474,68 @@ class VelvetCoreTests(unittest.TestCase):
         data_dir = self.base / "app_data"
         win = app_main.VelvetMainWindow(data_dir=data_dir)
         win.settings.set(minimize_to_tray=False, morgana_data_dir=str(self.base / "Morgana-Companion"))
-        # Index synchronously for deterministic UI snapshot
+        shot_dir = os.environ.get("VELVET_QA_SHOT_DIR", "")
+
+        # Capture Welcome Arcana Sanctuary page before mounting vault
+        win.show()
+        win.header._reveal.snap(1.0)
+        app.processEvents()
+        if shot_dir:
+            Path(shot_dir).mkdir(parents=True, exist_ok=True)
+            win.grab().save(str(Path(shot_dir) / "main_welcome_100.png"))
+
+        # Mount & index synchronously for deterministic UI snapshot
         win.settings.record_recent_vault(str(self.vault))
         indexer.scan_vault(self.vault, win.db)
         win.db.set_overlay("Semester_3/JarKom/Catatan OSPF & TCP.md", pinned=True, para_bucket="Area", tags=["uas", "jarkom"])
         win._refresh_all_views()
         win.open_vault_item("Semester_3/JarKom/Catatan OSPF & TCP.md")
-        win.show()
+        win.notify("Vault synced: 14 files indexed (1 ignored)", tone="velvet")
+        win._toast._show.snap(1.0)
+        win.celebrate(win.emblem, tone="velvet")
         app.processEvents()
 
-        # Verify multi-scale rendering (85%, 100%, 130%) and optional screenshot export for visual QA
-        shot_dir = os.environ.get("VELVET_QA_SHOT_DIR", "")
+        # Verify multi-scale rendering (85%, 100%, 130%)
         for sc in (85, 100, 130):
             win._apply_ui_scale(sc, persist=False)
+            win._toast._show.snap(1.0)
+            win._toast._reposition()
             app.processEvents()
             pix = win.grab()
             self.assertGreater(pix.width(), 600)
             self.assertGreater(pix.height(), 400)
             if shot_dir:
-                Path(shot_dir).mkdir(parents=True, exist_ok=True)
                 pix.save(str(Path(shot_dir) / f"main_{sc}.png"))
 
         # Test inspector page (PDF/Admin file)
         win._apply_ui_scale(100, persist=False)
+        win._toast.stop_all()
+        win._sparkles.stop_all()
         win.open_vault_item("Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf")
         app.processEvents()
         self.assertEqual(win.detail_stack.currentIndex(), 2)
         if shot_dir:
             win.grab().save(str(Path(shot_dir) / "main_inspector_100.png"))
 
-        # Open & close all dialogs cleanly (verifying zero crashes & clean layout)
-        for dlg_name, dlg in (
-            ("drive", ui_dialogs.DriveSyncDialog(win.settings, win.db, data_dir, 1.0, win)),
-            ("morgana", ui_dialogs.MorganaBridgeDialog(win.settings, win.bridge_server, win._current_item, 1.0, win)),
-            ("capture", ui_dialogs.QuickCaptureDialog(win.settings, win.db, "Semester_3/JarKom", 1.0, win)),
-            ("ask", ui_dialogs.AskVaultDialog(win.settings, win.db, 1.0, win)),
-            ("settings", ui_dialogs.SettingsDialog(win.settings, 1.0, win)),
+        # Open -> close -> reopen lifecycle test on frameless VelvetFluidDialogs
+        for dlg_name, factory in (
+            ("drive", lambda: ui_dialogs.DriveSyncDialog(win.settings, win.db, data_dir, 1.0, win)),
+            ("morgana", lambda: ui_dialogs.MorganaBridgeDialog(win.settings, win.bridge_server, win._current_item, 1.0, win)),
+            ("capture", lambda: ui_dialogs.QuickCaptureDialog(win.settings, win.db, "Semester_3/JarKom", 1.0, win)),
+            ("ask", lambda: ui_dialogs.AskVaultDialog(win.settings, win.db, 1.0, win)),
+            ("settings", lambda: ui_dialogs.SettingsDialog(win.settings, 1.0, win)),
         ):
-            dlg.show()
-            app.processEvents()
-            pix = dlg.grab()
-            self.assertGreater(pix.width(), 300)
-            if shot_dir and dlg_name in ("drive", "morgana"):
-                pix.save(str(Path(shot_dir) / f"dialog_{dlg_name}_100.png"))
-            dlg.close()
-            app.processEvents()
+            for cycle in range(2):
+                dlg = factory()
+                dlg.show()
+                dlg._open.snap(1.0)
+                app.processEvents()
+                pix = dlg.grab()
+                self.assertGreater(pix.width(), 300)
+                if shot_dir and cycle == 0 and dlg_name in ("drive", "morgana", "capture"):
+                    pix.save(str(Path(shot_dir) / f"dialog_{dlg_name}_100.png"))
+                dlg.close()
+                app.processEvents()
 
         win._quitting = True
         win.close()
