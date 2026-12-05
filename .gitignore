@@ -1,0 +1,28 @@
+# Python & build artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+*.zip
+*.tar.gz
+
+# Runtime user data & secrets (NEVER commit)
+credentials.json
+drive_token.json
+settings.json
+bridge_info.json
+velvet_index.db
+velvet_index.db-wal
+velvet_index.db-shm
+velvet.log
+*.corrupt-*
+
+# IDE / OS junk
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

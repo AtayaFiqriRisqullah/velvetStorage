@@ -1,0 +1,659 @@
+# -*- coding: utf-8 -*-
+"""Thread-safe SQLite + FTS5 Second Brain index and Google Drive sync ledger (Qt-free).
+
+Stores file metadata, extracted full text, Second Brain overlays (PARA bucket, tags,
+pins, quick notes), and per-file Google Drive sync state without cluttering the user's
+actual Windows folders.
+"""
+from __future__ import annotations
+
+import logging
+import re
+import sqlite3
+import threading
+from datetime import datetime
+from pathlib import Path
+
+log = logging.getLogger("velvet.db")
+
+PARA_BUCKETS: tuple[str, ...] = ("", "Project", "Area", "Resource", "Archive")
+MAX_SYNC_LOGS = 300
+_FTS_TOKEN_RE = re.compile(r"[0-9A-Za-z_\u00C0-\u024F]+")
+
+
+def now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def sanitize_fts_query(raw: str) -> str:
+    """Convert arbitrary user input into a safe FTS5 prefix-AND query string."""
+    tokens = _FTS_TOKEN_RE.findall((raw or "").strip())
+    if not tokens:
+        return ""
+    return " AND ".join(f'"{tok}"*' for tok in tokens[:12])
+
+
+def normalize_tags(tags: list[str] | str | None) -> str:
+    """Normalize a list or comma/space-separated tag string into canonical comma-separated tags."""
+    if tags is None:
+        return ""
+    if isinstance(tags, str):
+        parts = re.split(r"[,;\s]+", tags)
+    else:
+        parts = [str(t) for t in tags]
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        tok = re.sub(r"[^0-9A-Za-z_\-]", "", part.strip().lstrip("#")).lower()
+        if tok and tok not in seen:
+            seen.add(tok)
+            cleaned.append(tok)
+    return ",".join(cleaned[:16])
+
+
+class VaultDB:
+    """SQLite + FTS5 database for Velvet Storage."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=15.0)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("PRAGMA journal_mode=WAL;")
+            cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS files (
+                    rel_path       TEXT PRIMARY KEY,
+                    name           TEXT NOT NULL,
+                    ext            TEXT NOT NULL DEFAULT '',
+                    size           INTEGER NOT NULL DEFAULT 0,
+                    mtime          REAL NOT NULL DEFAULT 0,
+                    folder_rel     TEXT NOT NULL DEFAULT '',
+                    semester       TEXT NOT NULL DEFAULT '',
+                    semester_num   INTEGER NOT NULL DEFAULT 0,
+                    course         TEXT NOT NULL DEFAULT '',
+                    is_admin       INTEGER NOT NULL DEFAULT 0,
+                    doc_kind       TEXT NOT NULL DEFAULT 'file',
+                    extracted_text TEXT NOT NULL DEFAULT '',
+                    summary        TEXT NOT NULL DEFAULT '',
+                    indexed_at     TEXT NOT NULL DEFAULT ''
+                );
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_rel);")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_files_sem ON files(semester_num, course);")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_files_mtime ON files(mtime DESC);")
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS meta_overlay (
+                    rel_path    TEXT PRIMARY KEY,
+                    pinned      INTEGER NOT NULL DEFAULT 0,
+                    para_bucket TEXT NOT NULL DEFAULT '',
+                    tags        TEXT NOT NULL DEFAULT '',
+                    custom_note TEXT NOT NULL DEFAULT '',
+                    last_opened TEXT NOT NULL DEFAULT ''
+                );
+            """)
+
+            cur.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+                    rel_path UNINDEXED,
+                    name,
+                    folder_rel,
+                    semester,
+                    course,
+                    tags,
+                    extracted_text,
+                    summary,
+                    tokenize='unicode61'
+                );
+            """)
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS drive_sync_state (
+                    rel_path       TEXT PRIMARY KEY,
+                    drive_file_id  TEXT NOT NULL DEFAULT '',
+                    local_md5      TEXT NOT NULL DEFAULT '',
+                    drive_md5      TEXT NOT NULL DEFAULT '',
+                    local_mtime    REAL NOT NULL DEFAULT 0,
+                    drive_mtime    TEXT NOT NULL DEFAULT '',
+                    last_synced_at TEXT NOT NULL DEFAULT '',
+                    status         TEXT NOT NULL DEFAULT 'pending',
+                    error_msg      TEXT NOT NULL DEFAULT ''
+                );
+            """)
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS sync_log (
+                    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts        TEXT NOT NULL,
+                    level     TEXT NOT NULL DEFAULT 'info',
+                    action    TEXT NOT NULL DEFAULT '',
+                    rel_path  TEXT NOT NULL DEFAULT '',
+                    message   TEXT NOT NULL DEFAULT ''
+                );
+            """)
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+
+    # ------------------------------------------------------------------
+    # Incremental indexing & FTS sync
+    # ------------------------------------------------------------------
+    def get_mtime_size_map(self) -> dict[str, tuple[float, int]]:
+        """Return `{rel_path: (mtime, size)}` for fast incremental scans."""
+        with self._lock:
+            rows = self._conn.execute("SELECT rel_path, mtime, size FROM files").fetchall()
+            return {r["rel_path"]: (float(r["mtime"]), int(r["size"])) for r in rows}
+
+    def upsert_file(
+        self,
+        *,
+        rel_path: str,
+        name: str,
+        ext: str,
+        size: int,
+        mtime: float,
+        folder_rel: str,
+        semester: str,
+        semester_num: int,
+        course: str,
+        is_admin: bool,
+        doc_kind: str,
+        extracted_text: str,
+        summary: str | None = None,
+    ) -> None:
+        with self._lock:
+            existing_summary = ""
+            if summary is None:
+                row = self._conn.execute(
+                    "SELECT summary FROM files WHERE rel_path = ?", (rel_path,)
+                ).fetchone()
+                if row:
+                    existing_summary = row["summary"] or ""
+            else:
+                existing_summary = summary
+
+            ts = now_iso()
+            self._conn.execute(
+                """
+                INSERT INTO files (
+                    rel_path, name, ext, size, mtime, folder_rel,
+                    semester, semester_num, course, is_admin, doc_kind,
+                    extracted_text, summary, indexed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(rel_path) DO UPDATE SET
+                    name=excluded.name,
+                    ext=excluded.ext,
+                    size=excluded.size,
+                    mtime=excluded.mtime,
+                    folder_rel=excluded.folder_rel,
+                    semester=excluded.semester,
+                    semester_num=excluded.semester_num,
+                    course=excluded.course,
+                    is_admin=excluded.is_admin,
+                    doc_kind=excluded.doc_kind,
+                    extracted_text=excluded.extracted_text,
+                    summary=excluded.summary,
+                    indexed_at=excluded.indexed_at
+                """,
+                (
+                    rel_path, name, ext, int(size), float(mtime), folder_rel,
+                    semester, int(semester_num), course, 1 if is_admin else 0,
+                    doc_kind, extracted_text, existing_summary, ts,
+                ),
+            )
+            self._refresh_fts_row(rel_path)
+            self._conn.commit()
+
+    def _refresh_fts_row(self, rel_path: str) -> None:
+        row = self._conn.execute(
+            """
+            SELECT f.rel_path, f.name, f.folder_rel, f.semester, f.course,
+                   f.extracted_text, f.summary, COALESCE(m.tags, '') AS tags
+            FROM files f
+            LEFT JOIN meta_overlay m ON m.rel_path = f.rel_path
+            WHERE f.rel_path = ?
+            """,
+            (rel_path,),
+        ).fetchone()
+        self._conn.execute("DELETE FROM files_fts WHERE rel_path = ?", (rel_path,))
+        if row:
+            self._conn.execute(
+                """
+                INSERT INTO files_fts (
+                    rel_path, name, folder_rel, semester, course,
+                    tags, extracted_text, summary
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["rel_path"],
+                    row["name"],
+                    row["folder_rel"],
+                    row["semester"],
+                    row["course"],
+                    row["tags"],
+                    row["extracted_text"],
+                    row["summary"],
+                ),
+            )
+
+    def remove_missing_files(self, existing_rel_paths: set[str]) -> int:
+        """Delete stale index rows for files that no longer exist on disk."""
+        with self._lock:
+            rows = self._conn.execute("SELECT rel_path FROM files").fetchall()
+            stale = [r["rel_path"] for r in rows if r["rel_path"] not in existing_rel_paths]
+            if not stale:
+                return 0
+            for rp in stale:
+                self._conn.execute("DELETE FROM files WHERE rel_path = ?", (rp,))
+                self._conn.execute("DELETE FROM files_fts WHERE rel_path = ?", (rp,))
+            self._conn.commit()
+            return len(stale)
+
+    def clear_files(self) -> None:
+        """Reset indexed file rows (used when switching to a different vault root)."""
+        with self._lock:
+            self._conn.execute("DELETE FROM files")
+            self._conn.execute("DELETE FROM files_fts")
+            self._conn.commit()
+
+    def save_summary(self, rel_path: str, summary: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE files SET summary = ? WHERE rel_path = ?",
+                ((summary or "").strip(), rel_path),
+            )
+            self._refresh_fts_row(rel_path)
+            self._conn.commit()
+
+    # ------------------------------------------------------------------
+    # Second Brain overlay (pins, PARA, tags, custom notes)
+    # ------------------------------------------------------------------
+    def set_overlay(
+        self,
+        rel_path: str,
+        *,
+        pinned: bool | None = None,
+        para_bucket: str | None = None,
+        tags: list[str] | str | None = None,
+        custom_note: str | None = None,
+    ) -> dict:
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT pinned, para_bucket, tags, custom_note, last_opened FROM meta_overlay WHERE rel_path = ?",
+                (rel_path,),
+            ).fetchone()
+            cur_pinned = int(cur["pinned"]) if cur else 0
+            cur_para = cur["para_bucket"] if cur else ""
+            cur_tags = cur["tags"] if cur else ""
+            cur_note = cur["custom_note"] if cur else ""
+            cur_opened = cur["last_opened"] if cur else ""
+
+            new_pinned = (1 if pinned else 0) if pinned is not None else cur_pinned
+            new_para = (
+                para_bucket if (para_bucket is not None and para_bucket in PARA_BUCKETS)
+                else cur_para
+            )
+            new_tags = normalize_tags(tags) if tags is not None else cur_tags
+            new_note = custom_note.strip() if custom_note is not None else cur_note
+
+            self._conn.execute(
+                """
+                INSERT INTO meta_overlay (rel_path, pinned, para_bucket, tags, custom_note, last_opened)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(rel_path) DO UPDATE SET
+                    pinned=excluded.pinned,
+                    para_bucket=excluded.para_bucket,
+                    tags=excluded.tags,
+                    custom_note=excluded.custom_note
+                """,
+                (rel_path, new_pinned, new_para, new_tags, new_note, cur_opened),
+            )
+            self._refresh_fts_row(rel_path)
+            self._conn.commit()
+            return {
+                "rel_path": rel_path,
+                "pinned": bool(new_pinned),
+                "para_bucket": new_para,
+                "tags": [t for t in new_tags.split(",") if t],
+                "custom_note": new_note,
+                "last_opened": cur_opened,
+            }
+
+    def touch_opened(self, rel_path: str) -> None:
+        with self._lock:
+            ts = now_iso()
+            self._conn.execute(
+                """
+                INSERT INTO meta_overlay (rel_path, last_opened)
+                VALUES (?, ?)
+                ON CONFLICT(rel_path) DO UPDATE SET last_opened=excluded.last_opened
+                """,
+                (rel_path, ts),
+            )
+            self._conn.commit()
+
+    def rename_rel_path(self, old_rel: str, new_rel: str) -> None:
+        """Carry overlay & drive state over when a file is renamed or moved inside the vault."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE OR REPLACE meta_overlay SET rel_path = ? WHERE rel_path = ?",
+                (new_rel, old_rel),
+            )
+            self._conn.execute(
+                "UPDATE OR REPLACE drive_sync_state SET rel_path = ? WHERE rel_path = ?",
+                (new_rel, old_rel),
+            )
+            self._conn.commit()
+
+    # ------------------------------------------------------------------
+    # Queries & Full-Text Search
+    # ------------------------------------------------------------------
+    def _row_to_item(self, r: sqlite3.Row) -> dict:
+        tags_raw = r["tags"] or ""
+        return {
+            "rel_path": r["rel_path"],
+            "name": r["name"],
+            "ext": r["ext"],
+            "size": int(r["size"] or 0),
+            "mtime": float(r["mtime"] or 0.0),
+            "folder_rel": r["folder_rel"] or "",
+            "semester": r["semester"] or "",
+            "semester_num": int(r["semester_num"] or 0),
+            "course": r["course"] or "",
+            "is_admin": bool(r["is_admin"]),
+            "doc_kind": r["doc_kind"] or "file",
+            "extracted_text": r["extracted_text"] or "",
+            "summary": r["summary"] or "",
+            "pinned": bool(r["pinned"]),
+            "para_bucket": r["para_bucket"] or "",
+            "tags": [t for t in tags_raw.split(",") if t],
+            "custom_note": r["custom_note"] or "",
+            "last_opened": r["last_opened"] or "",
+            "sync_status": r["sync_status"] or "unsynced",
+            "drive_file_id": r["drive_file_id"] or "",
+            "snippet": r["snippet"] if "snippet" in r.keys() else "",
+        }
+
+    def get_file(self, rel_path: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT f.*,
+                       COALESCE(m.pinned, 0) AS pinned,
+                       COALESCE(m.para_bucket, '') AS para_bucket,
+                       COALESCE(m.tags, '') AS tags,
+                       COALESCE(m.custom_note, '') AS custom_note,
+                       COALESCE(m.last_opened, '') AS last_opened,
+                       COALESCE(d.status, 'unsynced') AS sync_status,
+                       COALESCE(d.drive_file_id, '') AS drive_file_id
+                FROM files f
+                LEFT JOIN meta_overlay m ON m.rel_path = f.rel_path
+                LEFT JOIN drive_sync_state d ON d.rel_path = f.rel_path
+                WHERE f.rel_path = ?
+                """,
+                (rel_path,),
+            ).fetchone()
+            return self._row_to_item(row) if row else None
+
+    def query_files(
+        self,
+        *,
+        search: str = "",
+        view: str = "all",
+        folder_prefix: str = "",
+        semester: str = "",
+        course: str = "",
+        para: str = "",
+        tag: str = "",
+        limit: int = 200,
+    ) -> list[dict]:
+        """Filter and rank vault items via SQLite + FTS5."""
+        limit = max(1, min(1000, int(limit)))
+        fts_q = sanitize_fts_query(search)
+
+        where: list[str] = []
+        params: list = []
+
+        if view == "pinned":
+            where.append("COALESCE(m.pinned, 0) = 1")
+        elif view == "notes":
+            where.append("f.doc_kind = 'note'")
+        elif view == "admin":
+            where.append("f.is_admin = 1")
+        elif view == "pdfs":
+            where.append("f.ext = '.pdf'")
+        elif view == "recent":
+            pass  # ordered by mtime DESC below
+
+        if folder_prefix:
+            pref = folder_prefix.strip("/")
+            where.append("(f.folder_rel = ? OR f.folder_rel LIKE ?)")
+            params.extend([pref, pref + "/%"])
+        if semester:
+            where.append("f.semester = ?")
+            params.append(semester)
+        if course:
+            where.append("f.course = ?")
+            params.append(course)
+        if para:
+            where.append("COALESCE(m.para_bucket, '') = ?")
+            params.append(para)
+        if tag:
+            clean_tag = tag.strip().lstrip("#").lower()
+            where.append("(',' || COALESCE(m.tags, '') || ',') LIKE ?")
+            params.append(f"%,{clean_tag},%")
+
+        with self._lock:
+            if fts_q:
+                where_sql = (" AND " + " AND ".join(where)) if where else ""
+                sql = f"""
+                    SELECT f.*,
+                           COALESCE(m.pinned, 0) AS pinned,
+                           COALESCE(m.para_bucket, '') AS para_bucket,
+                           COALESCE(m.tags, '') AS tags,
+                           COALESCE(m.custom_note, '') AS custom_note,
+                           COALESCE(m.last_opened, '') AS last_opened,
+                           COALESCE(d.status, 'unsynced') AS sync_status,
+                           COALESCE(d.drive_file_id, '') AS drive_file_id,
+                           snippet(files_fts, 6, '[', ']', '...', 18) AS snippet
+                    FROM files_fts
+                    JOIN files f ON f.rel_path = files_fts.rel_path
+                    LEFT JOIN meta_overlay m ON m.rel_path = f.rel_path
+                    LEFT JOIN drive_sync_state d ON d.rel_path = f.rel_path
+                    WHERE files_fts MATCH ? {where_sql}
+                    ORDER BY COALESCE(m.pinned, 0) DESC, bm25(files_fts, 0.0, 8.0, 2.0, 3.0, 4.0, 6.0, 1.0, 4.0), f.mtime DESC
+                    LIMIT ?
+                """
+                try:
+                    rows = self._conn.execute(sql, [fts_q, *params, limit]).fetchall()
+                    return [self._row_to_item(r) for r in rows]
+                except sqlite3.OperationalError as exc:
+                    log.debug("FTS fallback due to query error: %s", exc)
+                    # Safe LIKE fallback if FTS fails for any reason
+                    like_pat = f"%{search.strip()}%"
+                    where.append("(f.name LIKE ? OR f.rel_path LIKE ? OR f.extracted_text LIKE ?)")
+                    params.extend([like_pat, like_pat, like_pat])
+
+            where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+            order_sql = (
+                "ORDER BY f.mtime DESC"
+                if view == "recent"
+                else "ORDER BY COALESCE(m.pinned, 0) DESC, f.mtime DESC, f.name ASC"
+            )
+            sql = f"""
+                SELECT f.*,
+                       COALESCE(m.pinned, 0) AS pinned,
+                       COALESCE(m.para_bucket, '') AS para_bucket,
+                       COALESCE(m.tags, '') AS tags,
+                       COALESCE(m.custom_note, '') AS custom_note,
+                       COALESCE(m.last_opened, '') AS last_opened,
+                       COALESCE(d.status, 'unsynced') AS sync_status,
+                       COALESCE(d.drive_file_id, '') AS drive_file_id,
+                       '' AS snippet
+                FROM files f
+                LEFT JOIN meta_overlay m ON m.rel_path = f.rel_path
+                LEFT JOIN drive_sync_state d ON d.rel_path = f.rel_path
+                {where_sql}
+                {order_sql}
+                LIMIT ?
+            """
+            rows = self._conn.execute(sql, [*params, limit]).fetchall()
+            return [self._row_to_item(r) for r in rows]
+
+    def get_academic_tree(self) -> list[dict]:
+        """Return detected Semesters and their Courses with file counts."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT semester, semester_num, course, COUNT(*) AS cnt
+                FROM files
+                WHERE semester != ''
+                GROUP BY semester, semester_num, course
+                ORDER BY semester_num DESC, semester ASC, course ASC
+                """
+            ).fetchall()
+        by_sem: dict[tuple[int, str], dict] = {}
+        for r in rows:
+            key = (int(r["semester_num"]), r["semester"])
+            entry = by_sem.setdefault(
+                key,
+                {
+                    "semester": r["semester"],
+                    "semester_num": int(r["semester_num"]),
+                    "total_files": 0,
+                    "courses": [],
+                },
+            )
+            cnt = int(r["cnt"])
+            entry["total_files"] += cnt
+            if r["course"]:
+                entry["courses"].append({"name": r["course"], "count": cnt})
+        return [by_sem[k] for k in sorted(by_sem.keys(), key=lambda x: (-x[0], x[1]))]
+
+    def get_all_tags(self) -> list[tuple[str, int]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT tags FROM meta_overlay WHERE tags != ''"
+            ).fetchall()
+        counts: dict[str, int] = {}
+        for r in rows:
+            for t in (r["tags"] or "").split(","):
+                tok = t.strip()
+                if tok:
+                    counts[tok] = counts.get(tok, 0) + 1
+        return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
+    def stats_summary(self) -> dict:
+        with self._lock:
+            total = self._conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+            notes = self._conn.execute("SELECT COUNT(*) FROM files WHERE doc_kind='note'").fetchone()[0]
+            pdfs = self._conn.execute("SELECT COUNT(*) FROM files WHERE ext='.pdf'").fetchone()[0]
+            admin = self._conn.execute("SELECT COUNT(*) FROM files WHERE is_admin=1").fetchone()[0]
+            pinned = self._conn.execute(
+                "SELECT COUNT(*) FROM meta_overlay m JOIN files f ON f.rel_path=m.rel_path WHERE m.pinned=1"
+            ).fetchone()[0]
+            synced = self._conn.execute(
+                "SELECT COUNT(*) FROM drive_sync_state WHERE status='synced'"
+            ).fetchone()[0]
+            courses = self._conn.execute(
+                "SELECT COUNT(DISTINCT semester || '/' || course) FROM files WHERE course != ''"
+            ).fetchone()[0]
+        return {
+            "total_files": int(total),
+            "notes": int(notes),
+            "pdfs": int(pdfs),
+            "admin_docs": int(admin),
+            "pinned": int(pinned),
+            "synced": int(synced),
+            "courses": int(courses),
+        }
+
+    # ------------------------------------------------------------------
+    # Google Drive sync state ledger & bounded log
+    # ------------------------------------------------------------------
+    def all_drive_states(self) -> dict[str, dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM drive_sync_state").fetchall()
+            return {r["rel_path"]: dict(r) for r in rows}
+
+    def upsert_drive_state(
+        self,
+        *,
+        rel_path: str,
+        drive_file_id: str,
+        local_md5: str,
+        drive_md5: str,
+        local_mtime: float,
+        drive_mtime: str,
+        status: str = "synced",
+        error_msg: str = "",
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO drive_sync_state (
+                    rel_path, drive_file_id, local_md5, drive_md5,
+                    local_mtime, drive_mtime, last_synced_at, status, error_msg
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(rel_path) DO UPDATE SET
+                    drive_file_id=excluded.drive_file_id,
+                    local_md5=excluded.local_md5,
+                    drive_md5=excluded.drive_md5,
+                    local_mtime=excluded.local_mtime,
+                    drive_mtime=excluded.drive_mtime,
+                    last_synced_at=excluded.last_synced_at,
+                    status=excluded.status,
+                    error_msg=excluded.error_msg
+                """,
+                (
+                    rel_path, drive_file_id, local_md5, drive_md5,
+                    float(local_mtime), drive_mtime, now_iso(), status, error_msg[:300],
+                ),
+            )
+            self._conn.commit()
+
+    def delete_drive_state(self, rel_path: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM drive_sync_state WHERE rel_path = ?", (rel_path,))
+            self._conn.commit()
+
+    def clear_drive_states(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM drive_sync_state")
+            self._conn.commit()
+
+    def append_sync_log(self, level: str, action: str, rel_path: str, message: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO sync_log (ts, level, action, rel_path, message) VALUES (?, ?, ?, ?, ?)",
+                (now_iso(), level[:16], action[:32], rel_path[:260], message[:400]),
+            )
+            self._conn.execute(
+                """
+                DELETE FROM sync_log WHERE id NOT IN (
+                    SELECT id FROM sync_log ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (MAX_SYNC_LOGS,),
+            )
+            self._conn.commit()
+
+    def recent_sync_logs(self, limit: int = 80) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, level, action, rel_path, message FROM sync_log ORDER BY id DESC LIMIT ?",
+                (max(1, min(MAX_SYNC_LOGS, int(limit))),),
+            ).fetchall()
+            return [dict(r) for r in rows]
