@@ -123,19 +123,102 @@ def detect_academic_metadata(rel_posix: str) -> tuple[str, int, str, bool]:
     return semester, semester_num, course, is_admin
 
 
+ARCHIVE_EXTENSIONS: frozenset[str] = frozenset({".zip", ".rar", ".7z", ".tar", ".gz"})
+SLIDE_EXTENSIONS: frozenset[str] = frozenset({".ppt", ".pptx", ".key"})
+SPREADSHEET_EXTENSIONS: frozenset[str] = frozenset({".xlsx", ".xls", ".csv", ".tsv", ".ods"})
+DOCUMENT_EXTENSIONS: frozenset[str] = frozenset({".doc", ".docx", ".odt", ".rtf"})
+MEDIA_EXTENSIONS: frozenset[str] = IMAGE_EXTENSIONS | frozenset({".svg", ".mp4", ".mkv", ".mov", ".mp3", ".wav"})
+
+SMART_CATEGORIES: tuple[str, ...] = (
+    "Academic & Courses",
+    "Admin & Essentials",
+    "Notes & Study",
+    "Slides & PDFs",
+    "Spreadsheets & Docs",
+    "Code & Projects",
+    "Media & Assets",
+    "Archives & Other",
+)
+
+MESSY_FOLDER_NAMES: frozenset[str] = frozenset({
+    "malas mode",
+    "misc",
+    "other",
+    "others",
+    "unsorted",
+    "temp",
+    "tmp",
+    "new folder",
+    "new folder (2)",
+    "downloads",
+    "download",
+    "random",
+    "lainnya",
+    "campur",
+    "sementara",
+    "inbox",
+    "dump",
+    "berantakan",
+})
+
+
 def classify_doc_kind(ext: str) -> str:
     e = (ext or "").lower()
     if e in NOTE_EXTENSIONS:
         return "note"
     if e == ".pdf":
         return "pdf"
-    if e in OFFICE_EXTENSIONS:
+    if e in OFFICE_EXTENSIONS or e in SLIDE_EXTENSIONS or e in SPREADSHEET_EXTENSIONS or e in DOCUMENT_EXTENSIONS:
         return "office"
     if e in IMAGE_EXTENSIONS:
         return "image"
     if e in TEXT_EXTENSIONS:
         return "code"
     return "file"
+
+
+def is_messy_location(folder_rel: str, semester: str, course: str, is_admin: bool) -> bool:
+    """Return True if a file sits in vault root or a dump folder (`malas mode`, `misc`, etc.) without clean home."""
+    clean_f = (folder_rel or "").strip("/")
+    if not clean_f:
+        return True
+    parts = [p.strip().lower() for p in clean_f.split("/") if p.strip()]
+    if any(p in MESSY_FOLDER_NAMES for p in parts):
+        return True
+    if semester and not course and not is_admin:
+        return True
+    if is_admin and parts[0] not in ("admin & essentials", "00_admin", "admin", "beasiswa jardine") and not parts[0].startswith("beasiswa"):
+        return True
+    return False
+
+
+def classify_smart_category(
+    rel_posix: str,
+    ext: str,
+    *,
+    semester: str = "",
+    course: str = "",
+    is_admin: bool = False,
+) -> str:
+    """Assign a human-friendly Smart Category to any file for effortless grouped exploration."""
+    e = (ext or "").lower()
+    if is_admin:
+        return "Admin & Essentials"
+    if course and course.strip().lower() not in MESSY_FOLDER_NAMES:
+        return "Academic & Courses"
+    if e in NOTE_EXTENSIONS:
+        return "Notes & Study"
+    if e == ".pdf" or e in SLIDE_EXTENSIONS:
+        return "Slides & PDFs"
+    if e in SPREADSHEET_EXTENSIONS or e in DOCUMENT_EXTENSIONS or e in OFFICE_EXTENSIONS:
+        return "Spreadsheets & Docs"
+    if e in TEXT_EXTENSIONS:
+        return "Code & Projects"
+    if e in MEDIA_EXTENSIONS:
+        return "Media & Assets"
+    if semester:
+        return "Academic & Courses"
+    return "Archives & Other"
 
 
 def extract_file_text(path: Path) -> str:
@@ -343,6 +426,10 @@ def scan_vault(
             ext = fpath.suffix.lower()
             semester, sem_num, course, is_admin = detect_academic_metadata(rel_posix)
             doc_kind = classify_doc_kind(ext)
+            smart_cat = classify_smart_category(
+                rel_posix, ext, semester=semester, course=course, is_admin=is_admin
+            )
+            messy = is_messy_location(rel_dir_posix, semester, course, is_admin)
             extracted = extract_file_text(fpath)
 
             db.upsert_file(
@@ -358,6 +445,8 @@ def scan_vault(
                 is_admin=is_admin,
                 doc_kind=doc_kind,
                 extracted_text=extracted,
+                smart_category=smart_cat,
+                is_messy=messy,
             )
             report.indexed += 1
             if progress_cb and (report.indexed % 10 == 0 or report.indexed == 1):

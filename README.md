@@ -6,8 +6,14 @@ Modern **Persona Velvet Room**-inspired **Second Brain & Academic Knowledge Vaul
 
 ## Features
 
+- **Smart Auto-Sorting & 1-Click Undo (`Ctrl+Shift+S`)**
+  - **Zero-Touch Smart Grouping**: Automatically classifies messy folders (such as root dumps or `malas mode`) into clean scannable sections (`Needs Sorting`, `Admin & Essentials`, `Academic & Courses`, `Notes & Study`, `Slides & PDFs`, `Code & Projects`, etc.) immediately on scan.
+  - **Safe Physical Auto-Sort with Preview & 1-Click Undo**: Match loose files against your existing `Semester X/<Course>/` folders using both filenames and extracted text (e.g., routing `Latihan_Routing_OSPF.pdf` → `Semester_3/JarKom` and `KTP/KRS/CV` → `Admin & Essentials/...`), choose from 4 strategies (`Smart College & Second Brain`, `By File Type`, `By PARA Method`, `Tidy Current Folder Only`), customize any target folder, preserve SQLite pins/tags/PARA/Drive states across moves, and **Undo** any sort batch in 1 click (`sort_history.json`).
+  - **Auto-Route on Drag-Drop & Import**: Newly dropped or imported files automatically route into their detected course or admin folder (toggleable in Settings or Auto-Sort dialog).
+- **High-Density File Explorer UX**
+  - Compact single-row KPI stat strip, full-height **4-Tab Sidebar (`Courses` | `Folders` | `Smart` | `Tags`)**, interactive **Breadcrumb Bar (`←` `↑` path trail)**, clickable **Subfolder Tiles**, **Wide Explorer** toggle, 1-click **Type Filter Chips** (`All`, `PDF`, `Docs`, `Notes`, `Code`, `Img`, `Loose`), **Group By / Sort By** selectors, **Compact vs. Cards** density switch, and **Multi-Select Bulk Move / Auto-Sort** bar.
 - **In-Place Windows Vault Mounting (Zero Forced Migration)**
-  - Point Velvet Storage straight at `D:\Kuliah` (or any folder on Windows) without moving or renaming your existing files.
+  - Point Velvet Storage straight at `D:\Kuliah` (or any folder on Windows) without moving or renaming your existing files unless you choose to Auto-Sort.
   - Auto-detects **Semesters** (`Semester 1`, `Semester 2`, `Semester_3`, `Sem 4`…) with Persona-style Roman numeral badges (`I`, `II`, `III`…) and nested **Course folders** (`AI`, `Basis Data`, `DAA`, `GrafKom`, `JarKom`, `OS`, `Metnum`, `rpkps`, etc.).
   - Auto-surfaces **Admin & Essentials** documents (`KRS`, `KUTS`, `KTP`, `CV/Resume`, `Jadwal`, `Beasiswa`, `RPKPS`, `Surat`) in a dedicated smart view.
   - Smart guardrails automatically skip executables (`*.exe`, `*.dll`), Office temp locks (`~$*`), `.git`, `node_modules`, and oversized binaries (e.g. >100 MB) from indexing & sync while gracefully handling 0-byte or unreadable PDFs.
@@ -60,7 +66,7 @@ Run `build_exe.bat` (or `pyinstaller --noconfirm --clean VelvetStorage.spec`) to
 4. Go to **Clients → Create Client → Desktop app**, download the OAuth JSON file.
 5. Inside **Velvet Storage**, click **Drive → Select credentials.json…**, then click **Sign In / Switch Account** to pick which Google account you want to use, and click **Choose Drive Folder…** to pick or create your sync folder.
 
-`credentials.json`, `drive_token.json`, `settings.json`, `bridge_info.json`, and `velvet_index.db` are all git-ignored and stored strictly locally.
+`credentials.json`, `drive_token.json`, `settings.json`, `bridge_info.json`, `sort_history.json`, and `velvet_index.db` are all git-ignored and stored strictly locally.
 
 ---
 
@@ -70,14 +76,15 @@ Run `build_exe.bat` (or `pyinstaller --noconfirm --clean VelvetStorage.spec`) to
 |---|---|
 | `app_paths.py` | PyInstaller paths, Windows Explorer/default app openers & Windows autostart |
 | `settings_store.py` | Atomic JSON configuration store with validation & safe defaults (Qt-free) |
-| `vault_db.py` | Thread-safe SQLite + FTS5 index, PARA/tags/pins overlay & Drive sync ledger (Qt-free) |
-| `indexer.py` | Academic Semester/Course/Admin detector & PDF/DOCX/PPTX/XLSX/MD extractor (Qt-free) |
+| `vault_db.py` | Thread-safe SQLite + FTS5 index, PARA/tags/pins overlay, Smart Categories & Drive ledger (Qt-free) |
+| `indexer.py` | Academic Semester/Course/Admin/Messy detector & PDF/DOCX/PPTX/XLSX/MD extractor (Qt-free) |
+| `auto_organizer.py` | Smart Auto-Sorter, Course/Admin matcher, Auto-Route suggester & 1-click Undo journal (Qt-free) |
 | `drive_sync.py` | Google Drive OAuth2 account selector, folder picker & MD5 auto-sync engine (Qt-free) |
 | `ai_service.py` | Opt-in Gemini / OpenAI-compatible RAG Vault Q&A & document distiller (Qt-free) |
 | `morgana_bridge.py` | Direct Morgana Companion JSON bridge + loopback HTTP API server (Qt-free) |
 | `audio_manager.py` | Low-latency RAM-PCM warm `QAudioSink` engine for Persona 3 Reload UI sound effects |
 | `motion.py` | Critically-damped `Spring` physics & 0%-CPU-at-rest `FrameTicker` |
 | `theme.py` | Persona 3 Reload oceanic/cyan/white/crimson palette, bundled fonts & scaled QSS |
-| `velvet_widgets.py` | P3R `QPainter` widgets: Date/Moon HUD, camp-menu cursor, underwater caustics, glass shards & dialogs |
-| `ui_dialogs.py` | Drive Sync, Drive Folder Picker, Morgana Link, Quick Capture, AI Q&A & Settings/Audio dialogs |
-| `main.py` | 3-pane Velvet Storage desktop window, Markdown editor, inspector, tray & background workers |
+| `velvet_widgets.py` | P3R `QPainter` widgets: Date/Moon HUD, Breadcrumb Bar, Grouped/Compact File Delegate & dialogs |
+| `ui_dialogs.py` | Auto-Sort Organizer, Quick Move, Drive Sync, Morgana Link, Quick Capture, AI Q&A & Settings dialogs |
+| `main.py` | 3-pane Velvet Storage desktop window, Smart Explorer, Markdown editor, inspector & background workers |

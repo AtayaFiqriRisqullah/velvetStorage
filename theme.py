@@ -328,6 +328,11 @@ QWidget#statusStrip {{
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #03102E, stop:0.5 #08235C, stop:1 #03102E);
     border-top: 1.5px solid {P3R_CYAN};
 }}
+QFrame#breadcrumbStrip {{
+    background-color: #061844;
+    border: 1px solid {BORDER_SUBTLE};
+    border-radius: {rad}px;
+}}
 QScrollArea {{
     background-color: transparent;
     border: none;

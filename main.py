@@ -18,6 +18,7 @@ from pathlib import Path
 from PyQt6.QtCore import QObject, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QIcon, QKeySequence, QPixmap, QShortcut, QTextDocument
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QDialog,
     QFileDialog,
@@ -48,6 +49,7 @@ from PyQt6.QtWidgets import (
 import ai_service
 import app_paths
 import audio_manager
+import auto_organizer
 import drive_sync
 import morgana_bridge
 from indexer import (
@@ -55,6 +57,7 @@ from indexer import (
     NOTE_EXTENSIONS,
     ScanReport,
     create_markdown_note,
+    extract_file_text,
     import_external_file,
     list_vault_folders,
     resolve_safe_vault_path,
@@ -72,16 +75,20 @@ from theme import (
 )
 from ui_dialogs import (
     AskVaultDialog,
+    AutoSortDialog,
     DriveSyncDialog,
     MorganaBridgeDialog,
+    MoveFilesDialog,
     QuickCaptureDialog,
     SettingsDialog,
 )
 from vault_db import PARA_BUCKETS, VaultDB
 from velvet_widgets import (
+    P3RBreadcrumbBar,
     P3RDateMoonHud,
     ROLE_ITEM_DICT,
     ROLE_REL_PATH,
+    ROLE_ROW_KIND,
     VelvetButterflyEmblem,
     VelvetComboBox,
     VelvetDivider,
@@ -130,7 +137,7 @@ class _MainSignals(QObject):
 
 
 class VelvetMainWindow(QMainWindow):
-    """Main 3-pane Persona 3 Reload Second Brain desktop window."""
+    """Main 3-pane Persona 3 Reload Second Brain desktop window with Smart Explorer & Auto-Sort."""
 
     def __init__(self, data_dir: Path | None = None) -> None:
         super().__init__()
@@ -154,13 +161,17 @@ class VelvetMainWindow(QMainWindow):
         self._signals.bridge_capture.connect(self._on_bridge_capture)
         self._signals.bridge_open.connect(self._on_bridge_open)
 
-        # Navigation & selection state
+        # Navigation, Explorer & Auto-Sort state
         self._active_view = "all"
         self._active_folder = ""
         self._active_semester = ""
         self._active_course = ""
         self._active_para = ""
         self._active_tag = ""
+        self._active_kind = ""        # "" | "pdf" | "office" | "note" | "code" | "image" | "loose"
+        self._active_category = ""    # Smart Category filter
+        self._nav_history: list[dict] = []
+        self._wide_mode = False
         self._current_item: dict | None = None
         self._pending_open_rel = ""
         self._note_dirty = False
@@ -266,7 +277,7 @@ class VelvetMainWindow(QMainWindow):
         self.header = VelvetHeaderBanner()
         h_lay = QHBoxLayout(self.header)
         h_lay.setContentsMargins(14, 8, 12, 8)
-        h_lay.setSpacing(8)
+        h_lay.setSpacing(7)
 
         self.emblem = VelvetButterflyEmblem(38)
         self.emblem.setToolTip("Velvet Storage — Persona 3 Reload Edition")
@@ -292,17 +303,22 @@ class VelvetMainWindow(QMainWindow):
 
         self.omnibox = QLineEdit()
         self.omnibox.setObjectName("omnibox")
-        self.omnibox.setMinimumWidth(sp(150, self.ui_scale, 120))
+        self.omnibox.setMinimumWidth(sp(145, self.ui_scale, 110))
         self.omnibox.setClearButtonEnabled(True)
         self.omnibox.setPlaceholderText("Search notes, PDFs, KRS, JarKom, tags... (Ctrl+K)")
         self.omnibox.textChanged.connect(lambda: self._search_debounce.start())
         h_lay.addWidget(self.omnibox, 1)
 
+        self.btn_autosort = self._fbtn("Auto-Sort", variant="gold", icon="sort", display=True)
+        self.btn_autosort.setToolTip("Smart Auto-Sort messy files with preview & 1-click Undo (Ctrl+Shift+S)")
+        self.btn_autosort.clicked.connect(lambda: self._open_auto_sort_dialog())
         self.btn_new_note = self._fbtn("Note", variant="primary", icon="plus", display=True)
         self.btn_new_note.clicked.connect(self._create_note_prompt)
-        self.btn_capture = self._fbtn("Capture", variant="gold", icon="capture", display=True)
+        self.btn_capture = self._fbtn("", variant="soft", icon="capture")
+        self.btn_capture.setToolTip("Quick Capture Note (Ctrl+Shift+V)")
         self.btn_capture.clicked.connect(self._open_quick_capture)
-        self.btn_ask_ai = self._fbtn("Ask AI", variant="soft", icon="sparkle", display=True)
+        self.btn_ask_ai = self._fbtn("AI", variant="soft", icon="sparkle", display=True)
+        self.btn_ask_ai.setToolTip("Ask Velvet Compendium AI (RAG)")
         self.btn_ask_ai.clicked.connect(self._open_ask_vault)
         self.btn_drive = self._fbtn("Drive", variant="soft", icon="cloud", display=True)
         self.btn_drive.setToolTip("Google Drive Auto-Sync")
@@ -313,7 +329,15 @@ class VelvetMainWindow(QMainWindow):
         self.btn_settings.setToolTip("Settings & Audio SFX")
         self.btn_settings.clicked.connect(self._open_settings)
 
-        for b in (self.btn_new_note, self.btn_capture, self.btn_ask_ai, self.btn_drive, self.btn_morgana, self.btn_settings):
+        for b in (
+            self.btn_autosort,
+            self.btn_new_note,
+            self.btn_capture,
+            self.btn_ask_ai,
+            self.btn_drive,
+            self.btn_morgana,
+            self.btn_settings,
+        ):
             h_lay.addWidget(b)
 
         # Iconic Persona 3 Reload top-right Date / Time-of-Day / Moon Phase HUD!
@@ -327,22 +351,13 @@ class VelvetMainWindow(QMainWindow):
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
 
-        # PANE 1: Left Persona 3 Reload Camp-Menu Navigation Rail
+        # PANE 1: Left Persona 3 Reload Camp-Menu + Full-Height Tabbed Explorer Tree
         self.rail = QWidget()
         self.rail.setObjectName("railPanel")
-        self.rail.setMinimumWidth(220)
-        rail_outer = QVBoxLayout(self.rail)
-        rail_outer.setContentsMargins(0, 0, 0, 0)
-
-        rail_scroll = QScrollArea()
-        rail_scroll.setWidgetResizable(True)
-        rail_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        rail_scroll.viewport().setObjectName("scrollViewport")
-        rail_body = QWidget()
-        rail_body.setObjectName("scrollBody")
-        r_lay = QVBoxLayout(rail_body)
-        r_lay.setContentsMargins(10, 10, 10, 10)
-        r_lay.setSpacing(5)
+        self.rail.setMinimumWidth(230)
+        r_lay = QVBoxLayout(self.rail)
+        r_lay.setContentsMargins(10, 10, 10, 8)
+        r_lay.setSpacing(6)
 
         sec_views = QLabel("CAMP MENU // VIEWS")
         sec_views.setObjectName("sectionLabel")
@@ -351,10 +366,9 @@ class VelvetMainWindow(QMainWindow):
         self._nav_buttons: dict[str, VelvetNavButton] = {}
         for idx, (key, label, icon) in enumerate((
             ("all", "All Vault", "folder"),
-            ("pinned", "Pinned Favorites", "pin"),
-            ("notes", "Markdown Notes", "quiz"),
+            ("loose", "Needs Sorting", "sort"),
             ("admin", "Admin & Essentials", "sparkle"),
-            ("pdfs", "PDFs & Slides", "open"),
+            ("pinned", "Pinned Favorites", "pin"),
             ("recent", "Recently Modified", "refresh"),
         )):
             btn = VelvetNavButton(label, icon=icon, scale=self.ui_scale, color_index=idx)
@@ -363,12 +377,12 @@ class VelvetMainWindow(QMainWindow):
             self._nav_buttons[key] = btn
 
         r_lay.addWidget(VelvetDivider())
-        sec_para = QLabel("PARA METHOD")
+        sec_para = QLabel("PARA FILTER")
         sec_para.setObjectName("sectionLabel")
         r_lay.addWidget(sec_para)
 
         para_grid = QGridLayout()
-        para_grid.setSpacing(5)
+        para_grid.setSpacing(4)
         self._para_buttons: dict[str, QPushButton] = {}
         for idx, p_name in enumerate(("Project", "Area", "Resource", "Archive")):
             pb = QPushButton(p_name)
@@ -380,104 +394,226 @@ class VelvetMainWindow(QMainWindow):
         r_lay.addLayout(para_grid)
 
         r_lay.addWidget(VelvetDivider())
-        sec_acad = QLabel("SEMESTERS & COURSES")
-        sec_acad.setObjectName("sectionLabel")
-        r_lay.addWidget(sec_acad)
+
+        # Full-height 4-Pill Segmented Navigator (zero overflow or Qt scroll arrows at 85%-130%!)
+        tab_bar = QHBoxLayout()
+        tab_bar.setSpacing(3)
+        self._nav_tab_btns: list[QPushButton] = []
+        for t_idx, t_lbl in enumerate(("Courses", "Folders", "Smart", "Tags")):
+            tb = QPushButton(t_lbl)
+            tb.setObjectName("pillBtn")
+            tb.setCursor(Qt.CursorShape.PointingHandCursor)
+            tb.clicked.connect(lambda _=False, ti=t_idx: self._select_sidebar_tab(ti))
+            tab_bar.addWidget(tb, 1)
+            self._nav_tab_btns.append(tb)
+        r_lay.addLayout(tab_bar)
+
+        self.nav_stack = QStackedWidget()
 
         self.academic_tree = QTreeWidget()
         self.academic_tree.setHeaderHidden(True)
-        self.academic_tree.setMinimumHeight(140)
         self.academic_tree.itemClicked.connect(self._on_academic_clicked)
-        r_lay.addWidget(self.academic_tree)
-
-        r_lay.addWidget(VelvetDivider())
-        sec_dirs = QLabel("FOLDERS")
-        sec_dirs.setObjectName("sectionLabel")
-        r_lay.addWidget(sec_dirs)
+        self.nav_stack.addWidget(self.academic_tree)
 
         self.folder_tree = QTreeWidget()
         self.folder_tree.setHeaderHidden(True)
-        self.folder_tree.setMinimumHeight(140)
         self.folder_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.folder_tree.customContextMenuRequested.connect(self._folder_context_menu)
         self.folder_tree.itemClicked.connect(self._on_folder_clicked)
-        r_lay.addWidget(self.folder_tree)
+        self.nav_stack.addWidget(self.folder_tree)
 
-        r_lay.addWidget(VelvetDivider())
-        sec_tags = QLabel("TAGS")
-        sec_tags.setObjectName("sectionLabel")
-        r_lay.addWidget(sec_tags)
+        self.category_list = QListWidget()
+        self.category_list.itemClicked.connect(self._on_category_clicked)
+        self.nav_stack.addWidget(self.category_list)
 
         self.tags_list = QListWidget()
-        self.tags_list.setMaximumHeight(92)
         self.tags_list.itemClicked.connect(self._on_tag_clicked)
-        r_lay.addWidget(self.tags_list)
-        r_lay.addStretch()
+        self.nav_stack.addWidget(self.tags_list)
 
-        rail_scroll.setWidget(rail_body)
-        rail_outer.addWidget(rail_scroll)
+        r_lay.addWidget(self.nav_stack, 1)
+        self._select_sidebar_tab(0, quiet=True)
         self.splitter.addWidget(self.rail)
 
-        # PANE 2: Center P3R KPI Strip + High-Contrast Persona 3 Reload File Cards
+        # PANE 2: Center High-Density Smart Explorer (Compact Stat Bar + Breadcrumbs + Chips + Grouped List)
         self.list_panel = QWidget()
         self.list_panel.setObjectName("listPanel")
-        self.list_panel.setMinimumWidth(340)
+        self.list_panel.setMinimumWidth(380)
         l_lay = QVBoxLayout(self.list_panel)
-        l_lay.setContentsMargins(10, 10, 10, 8)
-        l_lay.setSpacing(7)
+        l_lay.setContentsMargins(10, 8, 10, 8)
+        l_lay.setSpacing(6)
 
-        # Interactive Persona 3 Reload Angled Glass KPI Cards (2x2 compact grid)
-        kpi_grid = QGridLayout()
-        kpi_grid.setSpacing(6)
-        self.kpi_files = VelvetKpiCard("VAULT FILES", "#16CFFB", "#0A2E75", "ALL", scale=self.ui_scale)
+        # Row 1: Sleek Single-Row Compact P3R Stat Strip (~36px high -> frees ~100px for files!)
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(5)
+        self.kpi_files = VelvetKpiCard("FILES", "#16CFFB", "#0A2E75", "ALL", scale=self.ui_scale, compact=True)
         self.kpi_files.clicked.connect(self._clear_filters)
-        self.kpi_courses = VelvetKpiCard("COURSES", "#77FEFC", "#093268", "ACADEMIC", scale=self.ui_scale)
-        self.kpi_courses.clicked.connect(lambda: self._select_view("notes"))
-        self.kpi_admin = VelvetKpiCard("ADMIN DOCS", "#FFFFFF", "#0E3685", "FILTER", scale=self.ui_scale)
+        self.kpi_loose = VelvetKpiCard("LOOSE", "#FF3A62", "#3A0E24", "SORT", scale=self.ui_scale, compact=True)
+        self.kpi_loose.clicked.connect(lambda: self._select_view("loose"))
+        self.kpi_admin = VelvetKpiCard("ADMIN", "#FFFFFF", "#0E3685", "ADMIN", scale=self.ui_scale, compact=True)
         self.kpi_admin.clicked.connect(lambda: self._select_view("admin"))
-        self.kpi_synced = VelvetKpiCard("DRIVE SYNC", "#4CF0C4", "#083440", "SYNC", scale=self.ui_scale)
+        self.kpi_synced = VelvetKpiCard("SYNC", "#4CF0C4", "#083440", "DRIVE", scale=self.ui_scale, compact=True)
         self.kpi_synced.clicked.connect(self._open_drive_dialog)
-        self._kpi_cards.extend([self.kpi_files, self.kpi_courses, self.kpi_admin, self.kpi_synced])
-        kpi_grid.addWidget(self.kpi_files, 0, 0)
-        kpi_grid.addWidget(self.kpi_courses, 0, 1)
-        kpi_grid.addWidget(self.kpi_admin, 1, 0)
-        kpi_grid.addWidget(self.kpi_synced, 1, 1)
-        l_lay.addLayout(kpi_grid)
+        self._kpi_cards.extend([self.kpi_files, self.kpi_loose, self.kpi_admin, self.kpi_synced])
+        for kc in self._kpi_cards:
+            kpi_row.addWidget(kc, 1)
+        l_lay.addLayout(kpi_row)
 
-        lh_row = QHBoxLayout()
-        self.lbl_list_title = QLabel("ALL VAULT")
-        self.lbl_list_title.setObjectName("heading")
+        # Row 2: Clickable Breadcrumb Trail + Item Count + Wide Explorer Toggle
+        bc_row = QHBoxLayout()
+        bc_row.setSpacing(5)
+        self.breadcrumb = P3RBreadcrumbBar(scale=self.ui_scale)
+        self.breadcrumb.folder_clicked.connect(self._navigate_to_folder)
+        self.breadcrumb.back_clicked.connect(self._navigate_back)
+        self.breadcrumb.up_clicked.connect(self._navigate_up)
+        bc_row.addWidget(self.breadcrumb, 1)
         self.lbl_list_count = QLabel("0 items")
         self.lbl_list_count.setObjectName("badgeCobalt")
-        lh_row.addWidget(self.lbl_list_title, 1)
-        lh_row.addWidget(self.lbl_list_count)
-        l_lay.addLayout(lh_row)
+        bc_row.addWidget(self.lbl_list_count)
+        self.btn_wide = self._fbtn("", variant="soft", icon="wide", px=11)
+        self.btn_wide.setToolTip("Toggle Wide Explorer (hide/show right preview pane)")
+        self.btn_wide.clicked.connect(self._toggle_wide_explorer)
+        bc_row.addWidget(self.btn_wide)
+        l_lay.addLayout(bc_row)
 
-        la_row = QHBoxLayout()
-        la_row.setSpacing(5)
-        btn_add_dir = self._fbtn("Folder", variant="soft", icon="plus", px=11)
-        btn_add_dir.clicked.connect(self._create_subfolder_prompt)
-        btn_import = self._fbtn("Import", variant="soft", icon="import", px=11)
-        btn_import.clicked.connect(self._import_files_prompt)
-        self.btn_scan = self._fbtn("Scan", variant="soft", icon="refresh", px=11)
-        self.btn_scan.clicked.connect(lambda: self._trigger_scan(force=False, announce=True))
-        btn_clear_f = self._fbtn("Reset", variant="soft", icon="reset", px=11)
+        # Row 3: 1-Click Quick Type Filter Chips + Reset Filters
+        chip_row = QHBoxLayout()
+        chip_row.setSpacing(4)
+        self._kind_buttons: dict[str, QPushButton] = {}
+        for k_key, k_lbl in (
+            ("", "All"),
+            ("pdf", "PDF"),
+            ("office", "Docs"),
+            ("note", "Notes"),
+            ("code", "Code"),
+            ("image", "Img"),
+            ("loose", "Loose"),
+        ):
+            kb = QPushButton(k_lbl)
+            kb.setObjectName("pillBtn")
+            kb.setCursor(Qt.CursorShape.PointingHandCursor)
+            kb.clicked.connect(lambda _=False, kk=k_key: self._select_kind_filter(kk))
+            chip_row.addWidget(kb)
+            self._kind_buttons[k_key] = kb
+        chip_row.addStretch(1)
+        btn_clear_f = self._fbtn("", variant="soft", icon="reset", px=10)
+        btn_clear_f.setToolTip("Reset All Filters")
         btn_clear_f.clicked.connect(self._clear_filters)
-        for b in (btn_add_dir, btn_import, self.btn_scan, btn_clear_f):
-            la_row.addWidget(b)
-        l_lay.addLayout(la_row)
+        chip_row.addWidget(btn_clear_f)
+        l_lay.addLayout(chip_row)
 
+        # Row 4: Group By + Sort By + Density Toggle + Quick Actions (spacious & unclipped at 85-130%!)
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(5)
+
+        self.cmb_group = VelvetComboBox()
+        self.cmb_group.setToolTip("Auto-group files visually (Smart, Course, Folder, Type, Flat)")
+        for g_key, g_lbl in (
+            ("smart", "Smart"),
+            ("course", "Course"),
+            ("folder", "Folder"),
+            ("type", "Type"),
+            ("none", "Flat"),
+        ):
+            self.cmb_group.addItem(g_lbl, g_key)
+        g_idx = self.cmb_group.findData(self.settings["explorer_group_by"])
+        if g_idx >= 0:
+            self.cmb_group.setCurrentIndex(g_idx)
+        self.cmb_group.currentIndexChanged.connect(self._on_group_changed)
+        ctrl_row.addWidget(self.cmb_group, 1)
+
+        self.cmb_sort = VelvetComboBox()
+        self.cmb_sort.setToolTip("Sort file order (Newest, A-Z, Z-A, Type, Largest, Oldest)")
+        for s_key, s_lbl in (
+            ("newest", "Newest"),
+            ("name_asc", "A → Z"),
+            ("name_desc", "Z → A"),
+            ("type", "Type"),
+            ("size_desc", "Largest"),
+            ("oldest", "Oldest"),
+        ):
+            self.cmb_sort.addItem(s_lbl, s_key)
+        s_idx = self.cmb_sort.findData(self.settings["explorer_sort_by"])
+        if s_idx >= 0:
+            self.cmb_sort.setCurrentIndex(s_idx)
+        self.cmb_sort.currentIndexChanged.connect(self._on_sort_changed)
+        ctrl_row.addWidget(self.cmb_sort, 1)
+
+        self.btn_density = self._fbtn("Compact", variant="soft", icon="compact", px=10)
+        self.btn_density.setToolTip("Switch between high-density Compact rows and full Detail Cards")
+        self.btn_density.clicked.connect(self._toggle_density)
+        ctrl_row.addWidget(self.btn_density)
+
+        btn_add_dir = self._fbtn("", variant="soft", icon="plus", px=11)
+        btn_add_dir.setToolTip("Create New Subfolder")
+        btn_add_dir.clicked.connect(self._create_subfolder_prompt)
+        btn_import = self._fbtn("", variant="soft", icon="import", px=11)
+        btn_import.setToolTip("Import Files into Vault (Auto-Routes if enabled)")
+        btn_import.clicked.connect(self._import_files_prompt)
+        self.btn_scan = self._fbtn("", variant="soft", icon="refresh", px=11)
+        self.btn_scan.setToolTip("Re-scan Local Vault Folder")
+        self.btn_scan.clicked.connect(lambda: self._trigger_scan(force=False, announce=True))
+        for b in (btn_add_dir, btn_import, self.btn_scan):
+            ctrl_row.addWidget(b)
+        l_lay.addLayout(ctrl_row)
+
+        # Row 5: Smart Messy-Files Tidy Banner (appears automatically when loose files need sorting!)
+        self.tidy_banner = QFrame()
+        self.tidy_banner.setObjectName("velvetGoldCard")
+        tb_lay = QHBoxLayout(self.tidy_banner)
+        tb_lay.setContentsMargins(10, 5, 8, 5)
+        tb_lay.setSpacing(6)
+        self.lbl_tidy_msg = QLabel("Loose files detected — organize in 1 click!")
+        self.lbl_tidy_msg.setObjectName("muted")
+        self.lbl_tidy_msg.setWordWrap(False)
+        self.btn_tidy_go = self._fbtn("Auto-Sort", variant="primary", icon="sort", px=11)
+        self.btn_tidy_go.clicked.connect(lambda: self._open_auto_sort_dialog())
+        self.btn_tidy_undo = self._fbtn("Undo", variant="soft", icon="undo", px=11)
+        self.btn_tidy_undo.setVisible(False)
+        self.btn_tidy_undo.clicked.connect(self._undo_last_sort_quick)
+        tb_lay.addWidget(self.lbl_tidy_msg, 1)
+        tb_lay.addWidget(self.btn_tidy_undo)
+        tb_lay.addWidget(self.btn_tidy_go)
+        self.tidy_banner.setVisible(False)
+        l_lay.addWidget(self.tidy_banner)
+
+        # Row 6: Grouped & Multi-Selectable Explorer List (Subfolders + Section Headers + Files)
         self.file_list = QListWidget()
         self.file_list.setObjectName("vaultList")
         self.file_list.setMouseTracking(True)
+        self.file_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._card_delegate = VelvetFileCardDelegate(self.file_list, scale=self.ui_scale)
+        is_compact = self.settings["explorer_view_mode"] == "compact"
+        self._card_delegate = VelvetFileCardDelegate(self.file_list, scale=self.ui_scale, compact=is_compact)
         self.file_list.setItemDelegate(self._card_delegate)
         self.file_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.file_list.customContextMenuRequested.connect(self._file_context_menu)
         self.file_list.currentItemChanged.connect(self._on_file_selected)
-        self.file_list.itemDoubleClicked.connect(self._open_selected_external)
+        self.file_list.itemSelectionChanged.connect(self._on_selection_changed)
+        self.file_list.itemClicked.connect(self._on_list_item_clicked)
+        self.file_list.itemDoubleClicked.connect(self._on_list_item_double_clicked)
         l_lay.addWidget(self.file_list, 1)
+
+        # Row 7: Contextual Multi-Select Bulk Action Bar (hidden until 2+ files selected!)
+        self.bulk_bar = QFrame()
+        self.bulk_bar.setObjectName("velvetGoldCard")
+        bk_lay = QHBoxLayout(self.bulk_bar)
+        bk_lay.setContentsMargins(10, 5, 8, 5)
+        bk_lay.setSpacing(6)
+        self.lbl_bulk_cnt = QLabel("0 selected")
+        self.lbl_bulk_cnt.setObjectName("sectionLabel")
+        btn_bulk_sort = self._fbtn("Auto-Sort Selected", variant="primary", icon="sort", px=11)
+        btn_bulk_sort.clicked.connect(self._auto_sort_selected)
+        btn_bulk_move = self._fbtn("Move to Folder...", variant="gold", icon="move", px=11)
+        btn_bulk_move.clicked.connect(self._move_selected_files)
+        btn_bulk_clear = self._fbtn("Clear", variant="soft", px=11)
+        btn_bulk_clear.clicked.connect(self.file_list.clearSelection)
+        bk_lay.addWidget(self.lbl_bulk_cnt, 1)
+        bk_lay.addWidget(btn_bulk_sort)
+        bk_lay.addWidget(btn_bulk_move)
+        bk_lay.addWidget(btn_bulk_clear)
+        self.bulk_bar.setVisible(False)
+        l_lay.addWidget(self.bulk_bar)
+
         self.splitter.addWidget(self.list_panel)
 
         # PANE 3: Right Workspace (P3R Underwater Welcome / Markdown Editor / Document Inspector)
@@ -494,7 +630,7 @@ class VelvetMainWindow(QMainWindow):
         d_lay.addWidget(self.detail_stack, 1)
         self.splitter.addWidget(self.detail_panel)
 
-        self.splitter.setSizes([255, 420, 625])
+        self.splitter.setSizes([250, 480, 570])
         root_lay.addWidget(self.splitter, 1)
 
         # --- Bottom Persona 3 Reload Context & Status Strip ---
@@ -539,6 +675,7 @@ class VelvetMainWindow(QMainWindow):
             self._scale_btns[sc] = sb
 
         root_lay.addWidget(self.status_strip)
+        self._sync_density_label()
 
     def _build_welcome_page(self) -> None:
         page = VelvetWelcomeCanvas()
@@ -630,13 +767,16 @@ class VelvetMainWindow(QMainWindow):
         btn_open.clicked.connect(self._open_selected_external)
         btn_exp = self._fbtn("Explorer", variant="soft", icon="folder", px=11)
         btn_exp.clicked.connect(self._reveal_selected_explorer)
+        btn_move = self._fbtn("Move", variant="soft", icon="move", px=11)
+        btn_move.setToolTip("Move this note to another folder")
+        btn_move.clicked.connect(lambda: self._move_selected_files([self._current_item["rel_path"]] if self._current_item else []))
         btn_sum = self._fbtn("AI Summarize", variant="gold", icon="sparkle", px=11)
         btn_sum.clicked.connect(lambda: self._distill_current("summary"))
         btn_quiz = self._fbtn("AI Quiz", variant="soft", icon="quiz", px=11)
         btn_quiz.clicked.connect(lambda: self._distill_current("quiz"))
         btn_morg = self._fbtn("Send to Morgana", variant="morgana", icon="morgana", px=11)
         btn_morg.clicked.connect(lambda: self._open_morgana_dialog(self._current_item))
-        for b in (btn_open, btn_exp, btn_sum, btn_quiz, btn_morg):
+        for b in (btn_open, btn_exp, btn_move, btn_sum, btn_quiz, btn_morg):
             act.addWidget(b)
         act.addStretch()
         lay.addLayout(act)
@@ -697,13 +837,16 @@ class VelvetMainWindow(QMainWindow):
         btn_open.clicked.connect(self._open_selected_external)
         btn_exp = self._fbtn("Explorer", variant="soft", icon="folder", px=11)
         btn_exp.clicked.connect(self._reveal_selected_explorer)
+        btn_move = self._fbtn("Move", variant="soft", icon="move", px=11)
+        btn_move.setToolTip("Move this file to another folder")
+        btn_move.clicked.connect(lambda: self._move_selected_files([self._current_item["rel_path"]] if self._current_item else []))
         btn_sum = self._fbtn("AI Summarize", variant="gold", icon="sparkle", px=11)
         btn_sum.clicked.connect(lambda: self._distill_current("summary"))
         btn_quiz = self._fbtn("AI Quiz", variant="soft", icon="quiz", px=11)
         btn_quiz.clicked.connect(lambda: self._distill_current("quiz"))
         btn_morg = self._fbtn("Send to Morgana", variant="morgana", icon="morgana", px=11)
         btn_morg.clicked.connect(lambda: self._open_morgana_dialog(self._current_item))
-        for b in (btn_open, btn_exp, btn_sum, btn_quiz, btn_morg):
+        for b in (btn_open, btn_exp, btn_move, btn_sum, btn_quiz, btn_morg):
             act.addWidget(b)
         act.addStretch()
         lay.addLayout(act)
@@ -726,7 +869,10 @@ class VelvetMainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+K"), self, activated=self._focus_search)
         QShortcut(QKeySequence("Ctrl+N"), self, activated=self._create_note_prompt)
         QShortcut(QKeySequence("Ctrl+Shift+V"), self, activated=self._open_quick_capture)
+        QShortcut(QKeySequence("Ctrl+Shift+S"), self, activated=lambda: self._open_auto_sort_dialog())
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self._save_active_note)
+        QShortcut(QKeySequence("Alt+Left"), self, activated=self._navigate_back)
+        QShortcut(QKeySequence("Alt+Up"), self, activated=self._navigate_up)
 
     def _setup_tray(self) -> None:
         self.tray: QSystemTrayIcon | None = None
@@ -808,9 +954,11 @@ class VelvetMainWindow(QMainWindow):
             app.setStyleSheet(app_qss(self.ui_scale))
         self.emblem.set_emblem_size(sp(38, self.ui_scale, 28))
         self.p3r_hud.set_scale(self.ui_scale)
+        self.breadcrumb.set_scale(self.ui_scale)
         self.lbl_vault_sub.setMaximumWidth(sp(175, self.ui_scale, 130))
-        self.omnibox.setMinimumWidth(sp(150, self.ui_scale, 120))
-        self.rail.setMinimumWidth(sp(238, self.ui_scale, 200))
+        self.omnibox.setMinimumWidth(sp(145, self.ui_scale, 110))
+        self.rail.setMinimumWidth(sp(230, self.ui_scale, 196))
+        self.list_panel.setMinimumWidth(sp(370, self.ui_scale, 300))
         self.header.set_banner_width(sp(218, self.ui_scale, 182))
         self.note_editor.setFont(velvet_mono_font(13, self.ui_scale))
         self._card_delegate.set_scale(self.ui_scale)
@@ -833,7 +981,7 @@ class VelvetMainWindow(QMainWindow):
             self.notify(f"UI scale set to {pct}%", tone="velvet", ms=1600)
 
     # ------------------------------------------------------------------
-    # Vault Selection, Scanning & Drag-Drop
+    # Vault Selection, Scanning & Smart Drag-Drop
     # ------------------------------------------------------------------
     def _choose_vault_folder(self) -> None:
         start_dir = self.settings["vault_path"] or str(Path.home())
@@ -851,6 +999,7 @@ class VelvetMainWindow(QMainWindow):
             self.db.clear_files()
         self.settings.record_recent_vault(str(target))
         self._current_item = None
+        self._nav_history.clear()
         self._clear_filters()
         self._restart_bridge()
         self.header.pulse_shimmer()
@@ -906,25 +1055,58 @@ class VelvetMainWindow(QMainWindow):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
 
-    def dropEvent(self, event) -> None:  # noqa: N802
+    def _import_files_with_routing(self, paths: list[Path]) -> None:
         vault = self.settings["vault_path"]
         if not vault or not Path(vault).is_dir():
             return
-        dest_folder = self._target_folder_for_creation()
+        vault_root = Path(vault)
+        auto_route = (
+            bool(self.settings["auto_route_imports"])
+            and not self._active_folder
+            and not self._active_course
+        )
+        fallback_dest = self._target_folder_for_creation()
         imported = 0
-        for url in event.mimeData().urls():
-            local = Path(url.toLocalFile())
-            if local.is_file():
-                created, err = import_external_file(Path(vault), local, dest_folder)
-                if created and not err:
-                    imported += 1
+        routed_targets: list[str] = []
+
+        for local in paths:
+            if not local.is_file():
+                continue
+            dest_folder = fallback_dest
+            if auto_route:
+                snippet = ""
+                try:
+                    snippet = extract_file_text(local, max_chars=2500)
+                except Exception:
+                    snippet = ""
+                dest_folder, _reason = auto_organizer.suggest_folder_for_file(
+                    vault_root,
+                    self.db,
+                    local.name,
+                    snippet,
+                    ignore_patterns=self.settings["ignore_patterns"],
+                    fallback_folder=self.settings["notes_inbox_folder"] or "Velvet Notes",
+                )
+            created, err = import_external_file(vault_root, local, dest_folder)
+            if created and not err:
+                imported += 1
+                if dest_folder not in routed_targets:
+                    routed_targets.append(dest_folder)
+
         if imported:
-            self.notify(f"Imported {imported} file(s) into {dest_folder}", tone="ok")
+            dest_preview = ", ".join(routed_targets[:2]) + ("..." if len(routed_targets) > 2 else "")
+            verb = "Auto-routed" if auto_route else "Imported"
+            self.notify(f"{verb} {imported} file(s) -> {dest_preview}", tone="ok")
             self.celebrate(self.file_list, tone="velvet")
             self._trigger_scan(force=False)
 
+    def dropEvent(self, event) -> None:  # noqa: N802
+        local_files = [Path(u.toLocalFile()) for u in event.mimeData().urls() if u.toLocalFile()]
+        if local_files:
+            self._import_files_with_routing(local_files)
+
     # ------------------------------------------------------------------
-    # Refreshing Sidebar, KPI Cards, List & Status Strip
+    # Refreshing Sidebar, KPI Strip, Smart Explorer List & Status Strip
     # ------------------------------------------------------------------
     def _refresh_all_views(self) -> None:
         vault = self.settings["vault_path"]
@@ -946,25 +1128,34 @@ class VelvetMainWindow(QMainWindow):
         stats = self.db.stats_summary()
         counts = {
             "all": stats["total_files"],
-            "pinned": stats["pinned"],
-            "notes": stats["notes"],
+            "loose": stats["loose"],
             "admin": stats["admin_docs"],
-            "pdfs": stats["pdfs"],
+            "pinned": stats["pinned"],
             "recent": None,
         }
         for key, btn in self._nav_buttons.items():
-            btn.set_count(counts[key])
+            btn.set_count(counts.get(key))
             is_act = (
                 self._active_view == key
                 and not self._active_folder
                 and not self._active_semester
                 and not self._active_course
+                and not self._active_category
             )
             btn.set_active(is_act)
 
-        # Update interactive KPI strip
+        # Update sleek single-row KPI stat strip
         self.kpi_files.set_value(str(stats["total_files"]), f"{stats['notes']} notes · {stats['pdfs']} PDFs")
-        self.kpi_courses.set_value(str(stats["courses"]), "Detected courses")
+        self.kpi_files.set_active(
+            self._active_view == "all"
+            and not self._active_folder
+            and not self._active_semester
+            and not self._active_course
+            and not self._active_category
+            and not self._active_kind
+        )
+        self.kpi_loose.set_value(str(stats["loose"]), "Loose / messy files")
+        self.kpi_loose.set_active(self._active_view == "loose" or self._active_kind == "loose")
         self.kpi_admin.set_value(str(stats["admin_docs"]), "KRS / KTP / CV / Docs")
         self.kpi_admin.set_active(self._active_view == "admin")
         drive_sub = (
@@ -974,11 +1165,54 @@ class VelvetMainWindow(QMainWindow):
         )
         self.kpi_synced.set_value(str(stats["synced"]), drive_sub)
 
+        # Highlight Auto-Sort button when messy files exist
+        if stats["loose"] > 0:
+            self.btn_autosort.setText(f"Sort ({stats['loose']})")
+            self.btn_autosort.setToolTip(
+                f"{stats['loose']} loose/messy file(s) detected — preview & Auto-Sort with 1-click Undo (Ctrl+Shift+S)"
+            )
+        else:
+            self.btn_autosort.setText("Auto-Sort")
+            self.btn_autosort.setToolTip("Smart Auto-Sort organizer with preview & 1-click Undo (Ctrl+Shift+S)")
+
+        # Update contextual Messy-Files Tidy Banner
+        vault_path_str = self.settings["vault_path"]
+        vault_ready = bool(vault_path_str and Path(vault_path_str).is_dir())
+        undo_cnt, _undo_ts = auto_organizer.undo_stack_info(
+            self.data_dir / "sort_history.json",
+            Path(vault_path_str) if vault_ready else None,
+        )
+        if vault_ready and stats["loose"] > 0:
+            self.lbl_tidy_msg.setText(
+                f"{stats['loose']} loose file{'s' if stats['loose'] != 1 else ''} — organize in 1 click!"
+            )
+            self.btn_tidy_go.setVisible(True)
+            self.btn_tidy_undo.setVisible(undo_cnt > 0)
+            self.btn_tidy_undo.setText(f"Undo ({undo_cnt})" if undo_cnt else "Undo")
+            self.tidy_banner.setVisible(True)
+        elif vault_ready and undo_cnt > 0:
+            self.lbl_tidy_msg.setText(
+                f"Vault tidy! Last sort moved {undo_cnt} file(s) — Undo anytime."
+            )
+            self.btn_tidy_go.setVisible(False)
+            self.btn_tidy_undo.setVisible(True)
+            self.btn_tidy_undo.setText(f"Undo ({undo_cnt})")
+            self.tidy_banner.setVisible(True)
+        else:
+            self.tidy_banner.setVisible(False)
+
+        # Sync PARA & Type Filter Chips active states
         for p_name, pb in self._para_buttons.items():
             pb.setProperty("active", "true" if self._active_para == p_name else "false")
             pb.style().unpolish(pb)
             pb.style().polish(pb)
 
+        for k_key, kb in self._kind_buttons.items():
+            kb.setProperty("active", "true" if self._active_kind == k_key else "false")
+            kb.style().unpolish(kb)
+            kb.style().polish(kb)
+
+        # Tab 1: Academic Semesters & Courses
         self.academic_tree.clear()
         for sem in self.db.get_academic_tree():
             roman = to_roman(sem["semester_num"])
@@ -992,6 +1226,7 @@ class VelvetMainWindow(QMainWindow):
             self.academic_tree.addTopLevelItem(sem_item)
             sem_item.setExpanded(True)
 
+        # Tab 2: Disk Folders Tree
         self.folder_tree.clear()
         vault = self.settings["vault_path"]
         if vault and Path(vault).is_dir():
@@ -1011,59 +1246,286 @@ class VelvetMainWindow(QMainWindow):
                         self.folder_tree.addTopLevelItem(node)
                 nodes[rel_f] = node
 
+        # Tab 3: Auto-Classified Smart Categories
+        self.category_list.clear()
+        for cat, cnt in self.db.get_smart_categories():
+            marker = "▸ " if cat == self._active_category else ""
+            li = QListWidgetItem(f"{marker}{cat}  ({cnt})")
+            li.setData(Qt.ItemDataRole.UserRole, cat)
+            self.category_list.addItem(li)
+
+        # Tab 4: Tags
         self.tags_list.clear()
         for tag, cnt in self.db.get_all_tags():
-            li = QListWidgetItem(f"#{tag}  ({cnt})")
+            marker = "▸ " if tag == self._active_tag else ""
+            li = QListWidgetItem(f"{marker}#{tag}  ({cnt})")
             li.setData(Qt.ItemDataRole.UserRole, tag)
             self.tags_list.addItem(li)
 
+    def _direct_subfolders_merged(self, parent_folder: str) -> list[tuple[str, str, int]]:
+        """Merge indexed subfolder counts with any empty subfolders on disk."""
+        by_rel: dict[str, tuple[str, int]] = {
+            rel: (name, cnt) for rel, name, cnt in self.db.get_direct_subfolders(parent_folder)
+        }
+        vault = self.settings["vault_path"]
+        if vault and Path(vault).is_dir():
+            prefix = parent_folder.strip("/")
+            for rel_f in list_vault_folders(Path(vault), self.settings["ignore_patterns"]):
+                if prefix:
+                    if not rel_f.startswith(prefix + "/"):
+                        continue
+                    rem = rel_f[len(prefix) + 1:]
+                    if "/" in rem:
+                        continue
+                    child_name = rem
+                else:
+                    if "/" in rel_f:
+                        continue
+                    child_name = rel_f
+                if rel_f not in by_rel:
+                    by_rel[rel_f] = (child_name, 0)
+        return sorted(
+            [(rel, nm, cnt) for rel, (nm, cnt) in by_rel.items()],
+            key=lambda x: x[1].lower(),
+        )
+
+    def _group_items_for_display(self, items: list[dict], group_by: str) -> list[tuple[str, list[dict], bool]]:
+        """Organize flat query results into clean scannable P3R sections."""
+        if not items:
+            return []
+        if group_by == "smart":
+            if self._active_view == "loose" or self._active_kind == "loose":
+                buckets: dict[str, list[dict]] = {}
+                for it in items:
+                    cat = it.get("smart_category") or "Other Files"
+                    buckets.setdefault(cat, []).append(it)
+                ordered = sorted(buckets.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+                return [(f"Loose · {cat}", lst, True) for cat, lst in ordered]
+
+            pinned_list: list[dict] = []
+            loose_list: list[dict] = []
+            by_cat: dict[str, list[dict]] = {}
+            for it in items:
+                if it.get("pinned") and self._active_view != "pinned":
+                    pinned_list.append(it)
+                elif it.get("is_messy") and self._active_view == "all" and not self._active_category:
+                    loose_list.append(it)
+                else:
+                    cat = it.get("smart_category") or "Archives & Other"
+                    by_cat.setdefault(cat, []).append(it)
+
+            out: list[tuple[str, list[dict], bool]] = []
+            if pinned_list:
+                out.append(("★ Pinned Favorites", pinned_list, False))
+            if loose_list:
+                out.append(("Needs Sorting · Loose Files", loose_list, True))
+            cat_order = (
+                "Admin & Essentials",
+                "Academic & Courses",
+                "Notes & Study",
+                "Slides & PDFs",
+                "Spreadsheets & Docs",
+                "Code & Projects",
+                "Media & Assets",
+                "Archives & Other",
+            )
+            seen: set[str] = set()
+            for cname in cat_order:
+                if cname in by_cat:
+                    out.append((cname, by_cat[cname], False))
+                    seen.add(cname)
+            for cname, lst in sorted(by_cat.items()):
+                if cname not in seen:
+                    out.append((cname, lst, False))
+            return out
+
+        if group_by == "course":
+            buckets: dict[str, list[dict]] = {}
+            warn_keys: set[str] = set()
+            for it in items:
+                if it.get("course"):
+                    key = f"{it['semester']} · {it['course']}" if it.get("semester") else it["course"]
+                elif it.get("semester"):
+                    key = f"{it['semester']} · General / Loose"
+                    if it.get("is_messy"):
+                        warn_keys.add(key)
+                elif it.get("is_admin"):
+                    key = "Admin & Essentials"
+                else:
+                    key = "Unassigned / Loose Files"
+                    warn_keys.add(key)
+                buckets.setdefault(key, []).append(it)
+            return [
+                (k, buckets[k], k in warn_keys)
+                for k in sorted(buckets.keys(), key=lambda s: (1 if s in warn_keys else 0, s.lower()))
+            ]
+
+        if group_by == "folder":
+            buckets = {}
+            warn_keys = set()
+            for it in items:
+                key = it.get("folder_rel") or "(Vault Root)"
+                buckets.setdefault(key, []).append(it)
+                if it.get("is_messy"):
+                    warn_keys.add(key)
+            return [(k, buckets[k], k in warn_keys) for k in sorted(buckets.keys(), key=str.lower)]
+
+        if group_by == "type":
+            kind_labels = {
+                "pdf": "PDF Documents",
+                "note": "Markdown Notes",
+                "office": "Office Docs & Slides",
+                "code": "Code & Scripts",
+                "image": "Images & Media",
+                "file": "Other Files",
+            }
+            buckets = {}
+            for it in items:
+                lbl = kind_labels.get(it.get("doc_kind") or "file", "Other Files")
+                buckets.setdefault(lbl, []).append(it)
+            return [(k, buckets[k], False) for k in sorted(buckets.keys())]
+
+        return [("", items, False)]
+
     def _refresh_file_list(self) -> None:
         query = self.omnibox.text().strip()
+        group_by = str(self.cmb_group.currentData() or "smart")
+        sort_by = str(self.cmb_sort.currentData() or "newest")
+
+        # Determine if we should show direct clickable subfolder tiles like a modern explorer
+        pure_folder_browse = (
+            bool(self._active_folder)
+            and not query
+            and not self._active_kind
+            and not self._active_category
+            and not self._active_tag
+            and not self._active_para
+        )
+        root_folder_browse = (
+            group_by == "folder"
+            and not self._active_folder
+            and self._active_view == "all"
+            and not query
+            and not self._active_semester
+            and not self._active_course
+            and not self._active_category
+            and not self._active_tag
+            and not self._active_para
+            and not self._active_kind
+        )
+        show_subfolders = pure_folder_browse or root_folder_browse
+
         items = self.db.query_files(
             search=query,
             view=self._active_view,
             folder_prefix=self._active_folder,
+            folder_exact=show_subfolders,
             semester=self._active_semester,
             course=self._active_course,
             para=self._active_para,
             tag=self._active_tag,
-            limit=300,
+            doc_kind=self._active_kind,
+            smart_category=self._active_category,
+            sort_by=sort_by,
+            limit=500,
         )
+
+        # Update interactive Breadcrumb bar
+        vault = self.settings["vault_path"]
+        root_lbl = Path(vault).name.upper() if (vault and Path(vault).name) else "VAULT"
+        view_names = {
+            "loose": "Needs Sorting",
+            "admin": "Admin & Essentials",
+            "pinned": "Pinned Favorites",
+            "recent": "Recently Modified",
+        }
+        ctx_parts: list[str] = []
         if query:
-            hdr = f"SEARCH: {query.upper()}"
+            ctx_parts.append(f"SEARCH: {query}")
         elif self._active_course:
-            hdr = f"{self._active_semester} / {self._active_course}"
+            ctx_parts.append(f"{self._active_semester} · {self._active_course}")
         elif self._active_semester:
-            hdr = self._active_semester
-        elif self._active_folder:
-            hdr = self._active_folder
-        elif self._active_tag:
-            hdr = f"TAG #{self._active_tag}"
-        elif self._active_para:
-            hdr = f"PARA: {self._active_para}"
+            ctx_parts.append(self._active_semester)
+        elif self._active_category:
+            ctx_parts.append(self._active_category)
+        elif self._active_view in view_names:
+            ctx_parts.append(view_names[self._active_view])
+        if self._active_para:
+            ctx_parts.append(f"PARA: {self._active_para}")
+        if self._active_tag:
+            ctx_parts.append(f"#{self._active_tag}")
+        if self._active_kind:
+            ctx_parts.append(self._active_kind.upper())
+
+        self.breadcrumb.set_path(
+            self._active_folder,
+            root_label=root_lbl,
+            context_label=" · ".join(ctx_parts),
+        )
+        self.breadcrumb.set_nav_enabled(
+            can_back=bool(self._nav_history),
+            can_up=bool(self._active_folder),
+        )
+
+        subfolders = self._direct_subfolders_merged(self._active_folder) if show_subfolders else []
+        if subfolders:
+            self.lbl_list_count.setText(f"{len(subfolders)} dir · {len(items)} file{'s' if len(items) != 1 else ''}")
         else:
-            hdr = self._active_view.replace("_", " ").upper()
-        self.lbl_list_title.setText(hdr)
-        self.lbl_list_count.setText(f"{len(items)} item{'s' if len(items) != 1 else ''}")
+            self.lbl_list_count.setText(f"{len(items)} item{'s' if len(items) != 1 else ''}")
 
         cur_rel = self._current_item["rel_path"] if self._current_item else ""
         self.file_list.blockSignals(True)
         self.file_list.clear()
         select_row = -1
-        for idx, it in enumerate(items):
+
+        def _add_group_row(title: str, count: int, warn: bool = False) -> None:
+            hdr = QListWidgetItem(title)
+            hdr.setFlags(Qt.ItemFlag.NoItemFlags)
+            hdr.setData(ROLE_ROW_KIND, "group")
+            hdr.setData(ROLE_ITEM_DICT, {"title": title, "count": count, "warn": warn})
+            self.file_list.addItem(hdr)
+
+        def _add_file_row(it: dict) -> None:
+            nonlocal select_row
             enriched = dict(it)
             enriched["_size_str"] = _fmt_size(it["size"])
             enriched["_date_str"] = _fmt_mtime(it["mtime"])
             enriched["_roman"] = to_roman(it["semester_num"])
             li = QListWidgetItem(it["name"])
+            li.setData(ROLE_ROW_KIND, "file")
             li.setData(ROLE_REL_PATH, it["rel_path"])
             li.setData(ROLE_ITEM_DICT, enriched)
             self.file_list.addItem(li)
             if it["rel_path"] == cur_rel:
-                select_row = idx
+                select_row = self.file_list.count() - 1
+
+        if subfolders:
+            _add_group_row("Folders", len(subfolders), warn=False)
+            for child_rel, child_name, cnt in subfolders:
+                fi = QListWidgetItem(child_name)
+                fi.setData(ROLE_ROW_KIND, "folder")
+                fi.setData(ROLE_REL_PATH, child_rel)
+                fi.setData(ROLE_ITEM_DICT, {"name": child_name, "rel_folder": child_rel, "count": cnt})
+                self.file_list.addItem(fi)
+
+        use_flat = bool(query) or group_by == "none" or (show_subfolders and len(items) <= 4)
+        if use_flat:
+            if subfolders and items:
+                _add_group_row("Files in This Folder", len(items), warn=any(i.get("is_messy") for i in items))
+            for it in items:
+                _add_file_row(it)
+        else:
+            groups = self._group_items_for_display(items, group_by)
+            for g_title, g_items, g_warn in groups:
+                if g_title:
+                    _add_group_row(g_title, len(g_items), warn=g_warn)
+                for it in g_items:
+                    _add_file_row(it)
+
         if select_row >= 0:
             self.file_list.setCurrentRow(select_row)
         self.file_list.blockSignals(False)
+        self._on_selection_changed()
 
     def _toggle_sfx_quick(self) -> None:
         new_state = not bool(self.settings["sound_enabled"])
@@ -1077,9 +1539,10 @@ class VelvetMainWindow(QMainWindow):
     def _refresh_status_strip(self) -> None:
         stats = self.db.stats_summary()
         vault_hint = f"  ·  {self.settings['vault_path']}" if self.settings["vault_path"] else ""
+        loose_hint = f"  ·  {stats['loose']} loose" if stats["loose"] else ""
         self.lbl_stats.setText(
-            f"{stats['total_files']} files  ·  {stats['courses']} courses  ·  "
-            f"{stats['notes']} notes  ·  {stats['synced']} Drive synced{vault_hint}"
+            f"{stats['total_files']} files  ·  {stats['courses']} courses{loose_hint}  ·  "
+            f"{stats['synced']} Drive synced{vault_hint}"
         )
 
         sfx_on = bool(self.settings["sound_enabled"])
@@ -1126,17 +1589,88 @@ class VelvetMainWindow(QMainWindow):
         self.btn_status_morgana.style().polish(self.btn_status_morgana)
 
     # ------------------------------------------------------------------
-    # Sidebar & Filter Interactions
+    # Sidebar, Breadcrumb, Filter & Explorer Controls
     # ------------------------------------------------------------------
+    def _snapshot_nav_state(self) -> dict:
+        return {
+            "view": self._active_view,
+            "folder": self._active_folder,
+            "semester": self._active_semester,
+            "course": self._active_course,
+            "para": self._active_para,
+            "tag": self._active_tag,
+            "kind": self._active_kind,
+            "category": self._active_category,
+        }
+
+    def _push_nav_history(self) -> None:
+        snap = self._snapshot_nav_state()
+        if not self._nav_history or self._nav_history[-1] != snap:
+            self._nav_history.append(snap)
+            if len(self._nav_history) > 30:
+                self._nav_history = self._nav_history[-30:]
+
+    def _navigate_back(self) -> None:
+        if not self._nav_history:
+            return
+        prev = self._nav_history.pop()
+        self._active_view = prev["view"]
+        self._active_folder = prev["folder"]
+        self._active_semester = prev["semester"]
+        self._active_course = prev["course"]
+        self._active_para = prev["para"]
+        self._active_tag = prev["tag"]
+        self._active_kind = prev["kind"]
+        self._active_category = prev["category"]
+        self._refresh_sidebar()
+        self._refresh_file_list()
+
+    def _navigate_up(self) -> None:
+        if not self._active_folder:
+            return
+        parent = self._active_folder.rsplit("/", 1)[0] if "/" in self._active_folder else ""
+        self._navigate_to_folder(parent)
+
+    def _navigate_to_folder(self, rel_folder: str) -> None:
+        clean = (rel_folder or "").strip("/")
+        if clean == self._active_folder and self._active_view == "all" and not self._active_semester and not self._active_course and not self._active_category:
+            return
+        self._push_nav_history()
+        self._active_view = "all"
+        self._active_semester = ""
+        self._active_course = ""
+        self._active_category = ""
+        self._active_folder = clean
+        self._refresh_sidebar()
+        self._refresh_file_list()
+
+    def _select_sidebar_tab(self, idx: int, *, quiet: bool = False) -> None:
+        idx = max(0, min(self.nav_stack.count() - 1, int(idx)))
+        if not quiet:
+            audio_manager.play_sfx("select")
+        self.nav_stack.setCurrentIndex(idx)
+        for i, btn in enumerate(self._nav_tab_btns):
+            btn.setProperty("active", "true" if i == idx else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
     def _focus_search(self) -> None:
         self.omnibox.setFocus()
         self.omnibox.selectAll()
 
     def _select_view(self, view: str) -> None:
+        self._push_nav_history()
         self._active_view = view
         self._active_folder = ""
         self._active_semester = ""
         self._active_course = ""
+        self._active_category = ""
+        self._refresh_sidebar()
+        self._refresh_file_list()
+
+    def _select_kind_filter(self, kind: str) -> None:
+        audio_manager.play_sfx("select")
+        self._active_kind = "" if (kind and self._active_kind == kind) else kind
         self._refresh_sidebar()
         self._refresh_file_list()
 
@@ -1151,9 +1685,11 @@ class VelvetMainWindow(QMainWindow):
         if not data:
             return
         audio_manager.play_sfx("select")
+        self._push_nav_history()
         kind, sem, course = data
         self._active_view = "all"
         self._active_folder = ""
+        self._active_category = ""
         self._active_semester = sem
         self._active_course = course if kind == "course" else ""
         self._refresh_sidebar()
@@ -1164,10 +1700,19 @@ class VelvetMainWindow(QMainWindow):
         if rel_f is None:
             return
         audio_manager.play_sfx("select")
+        self._navigate_to_folder(str(rel_f))
+
+    def _on_category_clicked(self, item: QListWidgetItem) -> None:
+        cat = item.data(Qt.ItemDataRole.UserRole)
+        if not cat:
+            return
+        audio_manager.play_sfx("select")
+        self._push_nav_history()
         self._active_view = "all"
+        self._active_folder = ""
         self._active_semester = ""
         self._active_course = ""
-        self._active_folder = str(rel_f)
+        self._active_category = "" if self._active_category == cat else str(cat)
         self._refresh_sidebar()
         self._refresh_file_list()
 
@@ -1177,7 +1722,41 @@ class VelvetMainWindow(QMainWindow):
             return
         audio_manager.play_sfx("select")
         self._active_tag = "" if self._active_tag == tag else str(tag)
+        self._refresh_sidebar()
         self._refresh_file_list()
+
+    def _on_group_changed(self) -> None:
+        val = str(self.cmb_group.currentData() or "smart")
+        self.settings.set(explorer_group_by=val)
+        self._refresh_file_list()
+
+    def _on_sort_changed(self) -> None:
+        val = str(self.cmb_sort.currentData() or "newest")
+        self.settings.set(explorer_sort_by=val)
+        self._refresh_file_list()
+
+    def _sync_density_label(self) -> None:
+        is_compact = self.settings["explorer_view_mode"] == "compact"
+        self.btn_density.setText("Compact" if is_compact else "Cards")
+        self.btn_density.set_active(not is_compact, active_variant="gold")
+
+    def _toggle_density(self) -> None:
+        cur = self.settings["explorer_view_mode"]
+        nxt = "cards" if cur == "compact" else "compact"
+        self.settings.set(explorer_view_mode=nxt)
+        self._card_delegate.set_compact(nxt == "compact")
+        self._sync_density_label()
+        self.file_list.doItemsLayout()
+        self.file_list.viewport().update()
+
+    def _toggle_wide_explorer(self) -> None:
+        self._wide_mode = not self._wide_mode
+        self.detail_panel.setVisible(not self._wide_mode)
+        self.btn_wide.set_active(self._wide_mode, active_variant="gold")
+        if self._wide_mode:
+            self.notify("Wide Explorer ON — full width file browsing", tone="velvet", ms=1500)
+        else:
+            self.splitter.setSizes([250, 480, 570])
 
     def _clear_filters(self) -> None:
         self._active_view = "all"
@@ -1186,16 +1765,50 @@ class VelvetMainWindow(QMainWindow):
         self._active_course = ""
         self._active_para = ""
         self._active_tag = ""
+        self._active_kind = ""
+        self._active_category = ""
         self.omnibox.clear()
         self._refresh_sidebar()
         self._refresh_file_list()
 
     # ------------------------------------------------------------------
-    # Selecting, Editing & Inspecting Items
+    # Selecting, Multi-Select, Auto-Sort, Editing & Inspecting Items
     # ------------------------------------------------------------------
+    def _selected_file_paths(self) -> list[str]:
+        out: list[str] = []
+        for it in self.file_list.selectedItems():
+            if it.data(ROLE_ROW_KIND) == "file":
+                rp = str(it.data(ROLE_REL_PATH) or "")
+                if rp:
+                    out.append(rp)
+        return out
+
+    def _on_selection_changed(self) -> None:
+        paths = self._selected_file_paths()
+        if len(paths) >= 2:
+            self.lbl_bulk_cnt.setText(f"{len(paths)} files selected")
+            self.bulk_bar.setVisible(True)
+        else:
+            self.bulk_bar.setVisible(False)
+
+    def _on_list_item_clicked(self, item: QListWidgetItem) -> None:
+        if not item:
+            return
+        if item.data(ROLE_ROW_KIND) == "folder":
+            target = str(item.data(ROLE_REL_PATH) or "")
+            audio_manager.play_sfx("select")
+            QTimer.singleShot(0, lambda t=target: self._navigate_to_folder(t))
+
+    def _on_list_item_double_clicked(self, item: QListWidgetItem) -> None:
+        if not item:
+            return
+        kind = item.data(ROLE_ROW_KIND)
+        if kind == "file":
+            self._open_selected_external()
+
     def _on_file_selected(self, current: QListWidgetItem | None, _prev) -> None:
         self._save_active_note()
-        if not current:
+        if not current or current.data(ROLE_ROW_KIND) != "file":
             return
         rel = current.data(ROLE_REL_PATH)
         if not rel:
@@ -1203,7 +1816,7 @@ class VelvetMainWindow(QMainWindow):
         audio_manager.play_sfx("select")
         self.open_vault_item(str(rel))
 
-    def open_vault_item(self, rel_path: str) -> None:
+    def open_vault_item(self, rel_path: str, *, reveal_panel: bool = False) -> None:
         item = self.db.get_file(rel_path)
         if not item:
             return
@@ -1213,14 +1826,19 @@ class VelvetMainWindow(QMainWindow):
 
         # Keep center file_list highlight synced with currently opened item
         cur = self.file_list.currentItem()
-        if cur is None or cur.data(ROLE_REL_PATH) != rel_path:
+        if cur is None or cur.data(ROLE_ROW_KIND) != "file" or cur.data(ROLE_REL_PATH) != rel_path:
             self.file_list.blockSignals(True)
             for row in range(self.file_list.count()):
                 li = self.file_list.item(row)
-                if li is not None and li.data(ROLE_REL_PATH) == rel_path:
+                if li is not None and li.data(ROLE_ROW_KIND) == "file" and li.data(ROLE_REL_PATH) == rel_path:
                     self.file_list.setCurrentRow(row)
                     break
             self.file_list.blockSignals(False)
+
+        if reveal_panel and self._wide_mode:
+            self._wide_mode = False
+            self.detail_panel.setVisible(True)
+            self.btn_wide.set_active(False)
 
         vault = self.settings["vault_path"]
         abs_path = resolve_safe_vault_path(Path(vault), rel_path) if vault else None
@@ -1306,6 +1924,8 @@ class VelvetMainWindow(QMainWindow):
                 is_admin=self._current_item["is_admin"],
                 doc_kind="note",
                 extracted_text=text,
+                smart_category=self._current_item.get("smart_category", ""),
+                is_messy=bool(self._current_item.get("is_messy", False)),
             )
             self._note_dirty = False
             self.note_save_lbl.setText(f"Saved · {len(text.split())} words")
@@ -1413,8 +2033,100 @@ class VelvetMainWindow(QMainWindow):
         self._refresh_file_list()
 
     # ------------------------------------------------------------------
-    # File Operations
+    # Smart Auto-Sort, Undo & File Operations
     # ------------------------------------------------------------------
+    def _open_auto_sort_dialog(
+        self,
+        *,
+        scope_folder: str | None = None,
+        only_rel_paths: list[str] | None = None,
+    ) -> None:
+        vault = self.settings["vault_path"]
+        if not vault or not Path(vault).is_dir():
+            self._choose_vault_folder()
+            return
+        self._save_active_note()
+        dlg = AutoSortDialog(
+            self.settings,
+            self.db,
+            self.data_dir,
+            scope_folder=self._active_folder if scope_folder is None else scope_folder,
+            only_rel_paths=only_rel_paths,
+            ui_scale=self.ui_scale,
+            parent=self,
+        )
+        dlg.sort_applied.connect(self._on_sort_applied)
+        dlg.exec()
+        self._refresh_sidebar()
+
+    def _on_sort_applied(self, rep: auto_organizer.SortExecutionReport) -> None:
+        vault = self.settings["vault_path"]
+        if self._current_item and vault:
+            cur_abs = resolve_safe_vault_path(Path(vault), self._current_item["rel_path"])
+            if not cur_abs or not cur_abs.is_file():
+                self._current_item = None
+                self.detail_stack.setCurrentIndex(0)
+        self.celebrate(self.btn_autosort, tone="velvet")
+        self.header.pulse_shimmer()
+        self.notify(rep.message or f"Organized {rep.moved} file(s) cleanly!", tone="ok", quiet=True)
+        self._trigger_scan(force=False, announce=False)
+
+    def _undo_last_sort_quick(self) -> None:
+        vault = self.settings["vault_path"]
+        if not vault or not Path(vault).is_dir():
+            return
+        self._save_active_note()
+        rep = auto_organizer.undo_last_sort(Path(vault), self.db, self.data_dir / "sort_history.json")
+        if rep.ok and rep.moved > 0:
+            audio_manager.play_sfx("sync_done")
+            self._on_sort_applied(rep)
+        else:
+            self.notify(rep.message or "No Auto-Sort batch to undo.", tone="warn")
+
+    def _auto_sort_selected(self) -> None:
+        paths = self._selected_file_paths()
+        if paths:
+            self._open_auto_sort_dialog(only_rel_paths=paths)
+
+    def _move_selected_files(self, explicit_paths: list[str] | None = None) -> None:
+        vault = self.settings["vault_path"]
+        if not vault or not Path(vault).is_dir():
+            return
+        paths = list(explicit_paths) if explicit_paths is not None else self._selected_file_paths()
+        if not paths and self._current_item:
+            paths = [self._current_item["rel_path"]]
+        if not paths:
+            return
+        self._save_active_note()
+        dlg = MoveFilesDialog(self.settings, self.db, paths, self.ui_scale, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        dest_dir = dlg.target_folder.strip("/")
+        proposals: list[auto_organizer.MoveProposal] = []
+        for rp in paths:
+            fname = rp.rsplit("/", 1)[-1]
+            dst_rel = f"{dest_dir}/{fname}" if dest_dir else fname
+            proposals.append(auto_organizer.MoveProposal(
+                src_rel=rp,
+                dst_rel=dst_rel,
+                category="Manual Move",
+                reason=f"Moved to {dest_dir or 'Vault Root'}",
+                confidence=100,
+                selected=True,
+            ))
+        rep = auto_organizer.apply_sort_plan(
+            Path(vault),
+            self.db,
+            proposals,
+            self.data_dir / "sort_history.json",
+            strategy="manual_move",
+        )
+        if rep.moved > 0:
+            audio_manager.play_sfx("sync_done")
+            self._on_sort_applied(rep)
+        else:
+            self.notify(rep.message or "No files were moved.", tone="warn")
+
     def _target_folder_for_creation(self) -> str:
         if self._active_folder:
             return self._active_folder
@@ -1466,6 +2178,7 @@ class VelvetMainWindow(QMainWindow):
         try:
             dest.mkdir(parents=True, exist_ok=True)
             self._refresh_sidebar()
+            self._refresh_file_list()
             self.notify(f"Created folder '{clean}'", tone="velvet")
         except OSError as exc:
             self.notify(f"Create folder failed: {exc}", tone="err")
@@ -1478,11 +2191,7 @@ class VelvetMainWindow(QMainWindow):
         files, _ = QFileDialog.getOpenFileNames(self, "Import Files into Vault")
         if not files:
             return
-        dest = self._target_folder_for_creation()
-        for f in files:
-            import_external_file(Path(vault), Path(f), dest)
-        self.notify(f"Imported {len(files)} file(s) into {dest}", tone="ok")
-        self._trigger_scan(force=False)
+        self._import_files_with_routing([Path(f) for f in files])
 
     def _open_selected_external(self) -> None:
         if not self._current_item or not self.settings["vault_path"]:
@@ -1506,22 +2215,50 @@ class VelvetMainWindow(QMainWindow):
         li = self.file_list.itemAt(pos)
         if not li:
             return
+        row_kind = li.data(ROLE_ROW_KIND)
+        if row_kind == "group":
+            return
+        if row_kind == "folder":
+            rel_f = str(li.data(ROLE_REL_PATH) or "")
+            if not rel_f or not self.settings["vault_path"]:
+                return
+            menu = QMenu(self)
+            menu.addAction("Open Folder", lambda: self._navigate_to_folder(rel_f))
+            menu.addAction("Auto-Sort This Folder...", lambda: self._open_auto_sort_dialog(scope_folder=rel_f))
+            menu.addAction(
+                "Show Folder in Explorer",
+                lambda: app_paths.reveal_in_explorer(Path(self.settings["vault_path"]) / rel_f),
+            )
+            menu.exec(self.file_list.mapToGlobal(pos))
+            return
+
         rel = str(li.data(ROLE_REL_PATH) or "")
         item = self.db.get_file(rel)
         if not item:
             return
-        self.open_vault_item(rel)
+        selected_paths = self._selected_file_paths()
+        multi = len(selected_paths) >= 2 and rel in selected_paths
+        if not multi:
+            self.open_vault_item(rel)
 
         menu = QMenu(self)
-        menu.addAction("Open in Default Windows App", self._open_selected_external)
-        menu.addAction("Show in Windows Explorer", self._reveal_selected_explorer)
-        menu.addSeparator()
-        menu.addAction("Unpin Favorite" if item["pinned"] else "Pin Favorite", self._toggle_current_pin)
-        menu.addAction("AI Summarize -> .md", lambda: self._distill_current("summary"))
-        menu.addAction("Send Study Task to Morgana...", lambda: self._open_morgana_dialog(item))
-        menu.addSeparator()
-        menu.addAction("Rename File...", lambda: self._rename_file(item))
-        menu.addAction("Delete File...", lambda: self._delete_file(item))
+        if multi:
+            menu.addAction(f"Auto-Sort {len(selected_paths)} Selected Files...", lambda: self._open_auto_sort_dialog(only_rel_paths=selected_paths))
+            menu.addAction(f"Move {len(selected_paths)} Selected Files...", lambda: self._move_selected_files(selected_paths))
+            menu.addSeparator()
+        else:
+            menu.addAction("Open in Default Windows App", self._open_selected_external)
+            menu.addAction("Show in Windows Explorer", self._reveal_selected_explorer)
+            menu.addSeparator()
+            menu.addAction("Auto-Sort This File...", lambda: self._open_auto_sort_dialog(only_rel_paths=[rel]))
+            menu.addAction("Move to Folder...", lambda: self._move_selected_files([rel]))
+            menu.addSeparator()
+            menu.addAction("Unpin Favorite" if item["pinned"] else "Pin Favorite", self._toggle_current_pin)
+            menu.addAction("AI Summarize -> .md", lambda: self._distill_current("summary"))
+            menu.addAction("Send Study Task to Morgana...", lambda: self._open_morgana_dialog(item))
+            menu.addSeparator()
+            menu.addAction("Rename File...", lambda: self._rename_file(item))
+            menu.addAction("Delete File...", lambda: self._delete_file(item))
         menu.exec(self.file_list.mapToGlobal(pos))
 
     def _folder_context_menu(self, pos) -> None:
@@ -1530,6 +2267,8 @@ class VelvetMainWindow(QMainWindow):
             return
         rel_f = str(node.data(0, Qt.ItemDataRole.UserRole) or "")
         menu = QMenu(self)
+        menu.addAction("Auto-Sort This Folder...", lambda: self._open_auto_sort_dialog(scope_folder=rel_f))
+        menu.addSeparator()
         menu.addAction("New Note in This Folder...", lambda: (setattr(self, "_active_folder", rel_f), self._create_note_prompt()))
         menu.addAction("New Subfolder...", lambda: (setattr(self, "_active_folder", rel_f), self._create_subfolder_prompt()))
         menu.addAction("Show Folder in Explorer", lambda: app_paths.reveal_in_explorer(Path(self.settings["vault_path"]) / rel_f))
@@ -1672,7 +2411,7 @@ class VelvetMainWindow(QMainWindow):
 
     def _open_ask_vault(self) -> None:
         dlg = AskVaultDialog(self.settings, self.db, self.ui_scale, self)
-        dlg.open_file_requested.connect(self.open_vault_item)
+        dlg.open_file_requested.connect(lambda rel: self.open_vault_item(rel, reveal_panel=True))
         dlg.exec()
 
     def _open_drive_dialog(self) -> None:
@@ -1796,7 +2535,7 @@ class VelvetMainWindow(QMainWindow):
 
     def _on_bridge_open(self, rel: str) -> None:
         self._restore_from_tray()
-        self.open_vault_item(rel)
+        self.open_vault_item(rel, reveal_panel=True)
 
 
 def main() -> int:

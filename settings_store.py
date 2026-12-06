@@ -35,6 +35,9 @@ DEFAULT_IGNORE_PATTERNS: list[str] = [
 UI_SCALE_PRESETS: tuple[int, ...] = (85, 100, 115, 130)
 SYNC_MODES: tuple[str, ...] = ("two_way", "upload_only")
 AI_PROVIDERS: tuple[str, ...] = ("gemini", "openai")
+EXPLORER_VIEW_MODES: tuple[str, ...] = ("compact", "cards")
+EXPLORER_GROUP_MODES: tuple[str, ...] = ("smart", "course", "folder", "type", "none")
+EXPLORER_SORT_MODES: tuple[str, ...] = ("newest", "name_asc", "name_desc", "type", "size_desc", "oldest")
 GEMINI_MODELS: tuple[str, ...] = (
     "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
@@ -75,6 +78,12 @@ SETTINGS_DEFAULTS: dict = {
     "ai_model": "gemini-2.5-flash",
     "ai_endpoint": "http://localhost:11434/v1/chat/completions",
 
+    # Smart Explorer & Auto-Sorting UX
+    "explorer_view_mode": "compact",         # "compact" | "cards"
+    "explorer_group_by": "smart",            # "smart" | "course" | "folder" | "type" | "none"
+    "explorer_sort_by": "newest",            # "newest" | "name_asc" | "name_desc" | "type" | "size_desc" | "oldest"
+    "auto_route_imports": True,              # Auto-sort dropped/imported files into detected folder
+
     # UI, Audio SFX & Windows Behavior
     "ui_scale": 100,                         # 75..150%
     "sound_enabled": True,                   # Persona 3 Reload UI sound effects
@@ -98,6 +107,7 @@ _BOOL_KEYS: tuple[str, ...] = (
     "morgana_bridge_enabled",
     "morgana_auto_reward_xp",
     "ai_enabled",
+    "auto_route_imports",
     "sound_enabled",
     "minimize_to_tray",
     "start_with_windows",
@@ -198,6 +208,15 @@ class SettingsStore:
                     self.data[key] = value.strip().lower()
             elif key == "ai_provider":
                 if isinstance(value, str) and value.strip().lower() in AI_PROVIDERS:
+                    self.data[key] = value.strip().lower()
+            elif key == "explorer_view_mode":
+                if isinstance(value, str) and value.strip().lower() in EXPLORER_VIEW_MODES:
+                    self.data[key] = value.strip().lower()
+            elif key == "explorer_group_by":
+                if isinstance(value, str) and value.strip().lower() in EXPLORER_GROUP_MODES:
+                    self.data[key] = value.strip().lower()
+            elif key == "explorer_sort_by":
+                if isinstance(value, str) and value.strip().lower() in EXPLORER_SORT_MODES:
                     self.data[key] = value.strip().lower()
             elif key == "ignore_patterns":
                 if isinstance(value, (list, tuple)):

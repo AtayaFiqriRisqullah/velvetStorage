@@ -43,6 +43,7 @@ from PyQt6.QtWidgets import (
 import ai_service
 import app_paths
 import audio_manager
+import auto_organizer
 import drive_sync
 import morgana_bridge
 from indexer import create_markdown_note, list_vault_folders
@@ -1324,6 +1325,10 @@ class SettingsDialog(VelvetFluidDialog):
         self.spin_sfx_vol.setEnabled(bool(self.settings["sound_enabled"]))
         gf.addRow(self.chk_sfx)
 
+        self.chk_auto_route = VelvetCheckBox("Auto-route newly dropped & imported files into the right course/category folder", scale=sc)
+        self.chk_auto_route.setChecked(bool(self.settings["auto_route_imports"]))
+        gf.addRow(self.chk_auto_route)
+
         self.chk_tray = VelvetCheckBox("Minimize to Windows system tray (keeps Drive Sync & Morgana Bridge alive)", scale=sc)
         self.chk_tray.setChecked(bool(self.settings["minimize_to_tray"]))
         gf.addRow(self.chk_tray)
@@ -1432,6 +1437,7 @@ class SettingsDialog(VelvetFluidDialog):
             ui_scale=int(self.cmb_scale.currentData() or 100),
             sound_enabled=snd_on,
             sfx_volume=snd_vol,
+            auto_route_imports=self.chk_auto_route.isChecked(),
             minimize_to_tray=self.chk_tray.isChecked(),
             start_with_windows=want_auto,
             morgana_auto_reward_xp=self.chk_xp.isChecked(),
@@ -1444,4 +1450,327 @@ class SettingsDialog(VelvetFluidDialog):
         audio_manager.set_sound_enabled(snd_on)
         audio_manager.set_sfx_volume(snd_vol)
         self.settings_saved.emit()
+        self.accept()
+
+
+# ===========================================================================
+# 7. Smart Auto-Sort Organizer Dialog (Preview + Checkboxes + 1-Click Undo!)
+# ===========================================================================
+class AutoSortDialog(VelvetFluidDialog):
+    """Analyze messy/loose vault files, preview smart move proposals, apply cleanly & undo anytime."""
+
+    sort_applied = pyqtSignal(object)
+
+    def __init__(
+        self,
+        settings: SettingsStore,
+        db: VaultDB,
+        data_dir: Path,
+        *,
+        scope_folder: str = "",
+        only_rel_paths: list[str] | None = None,
+        ui_scale: float = 1.0,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__("AUTO-SORT ORGANIZER", QSize(780, 640), ui_scale, parent, accent_badge="SAFE + UNDO")
+        self.settings = settings
+        self.db = db
+        self.data_dir = Path(data_dir)
+        self.scope_folder = scope_folder
+        self.only_rel_paths = only_rel_paths
+        self._proposals: list[auto_organizer.MoveProposal] = []
+        self._build_ui()
+        self._regenerate_plan()
+
+    def _history_path(self) -> Path:
+        return self.data_dir / "sort_history.json"
+
+    def _build_ui(self) -> None:
+        sc = self.ui_scale
+        top_card = _card("velvetGoldCard")
+        tl = QVBoxLayout(top_card)
+        tl.setContentsMargins(sp(12, sc), sp(10, sc), sp(12, sc), sp(10, sc))
+        tl.setSpacing(sp(7, sc))
+
+        row1 = QHBoxLayout()
+        lbl_s = QLabel("Sort Strategy:")
+        lbl_s.setObjectName("sectionLabel")
+        self.cmb_strategy = VelvetComboBox()
+        for key, label in auto_organizer.SORT_STRATEGIES:
+            self.cmb_strategy.addItem(label, key)
+        if self.scope_folder and not self.only_rel_paths:
+            # Keep Smart College as default, user can switch to Tidy Current Folder in 1 click
+            self.cmb_strategy.setCurrentIndex(0)
+        self.cmb_strategy.currentIndexChanged.connect(self._regenerate_plan)
+        row1.addWidget(lbl_s)
+        row1.addWidget(self.cmb_strategy, 1)
+        tl.addLayout(row1)
+
+        self.lbl_summary = QLabel("Scanning messy files...")
+        self.lbl_summary.setObjectName("muted")
+        self.lbl_summary.setWordWrap(True)
+        tl.addWidget(self.lbl_summary)
+        self.body.addWidget(top_card)
+
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(6)
+        self.edit_filter = QLineEdit()
+        self.edit_filter.setPlaceholderText("Filter proposed moves by filename or destination...")
+        self.edit_filter.textChanged.connect(self._render_proposals)
+        btn_all = VelvetFluidButton("Select All", variant="soft", px=11, scale=sc)
+        btn_all.clicked.connect(lambda: self._set_all_checked(True))
+        btn_none = VelvetFluidButton("None", variant="soft", px=11, scale=sc)
+        btn_none.clicked.connect(lambda: self._set_all_checked(False))
+        btn_edit = VelvetFluidButton("Edit Target...", variant="soft", icon="folder", px=11, scale=sc)
+        btn_edit.clicked.connect(self._edit_selected_target)
+        ctrl.addWidget(self.edit_filter, 1)
+        ctrl.addWidget(btn_all)
+        ctrl.addWidget(btn_none)
+        ctrl.addWidget(btn_edit)
+        self.body.addLayout(ctrl)
+
+        self.prop_list = QListWidget()
+        self.prop_list.itemChanged.connect(self._on_item_check_changed)
+        self.body.addWidget(self.prop_list, 1)
+
+        self.chk_auto_route = VelvetCheckBox(
+            "Also auto-route newly dropped & imported files into the right folder automatically",
+            scale=sc,
+        )
+        self.chk_auto_route.setChecked(bool(self.settings["auto_route_imports"]))
+        self.chk_auto_route.toggled.connect(lambda v: self.settings.set(auto_route_imports=bool(v)))
+        self.body.addWidget(self.chk_auto_route)
+
+        foot = QHBoxLayout()
+        self.btn_undo = VelvetFluidButton("Undo Last Sort", variant="gold", icon="undo", scale=sc)
+        self.btn_undo.clicked.connect(self._undo_last)
+        foot.addWidget(self.btn_undo)
+        foot.addStretch()
+        btn_cancel = VelvetFluidButton("Close", variant="soft", scale=sc)
+        btn_cancel.clicked.connect(self.reject)
+        self.btn_apply = VelvetFluidButton("Apply Auto-Sort", variant="primary", icon="sort", scale=sc)
+        self.btn_apply.clicked.connect(self._apply_sort)
+        foot.addWidget(btn_cancel)
+        foot.addWidget(self.btn_apply)
+        self.body.addLayout(foot)
+        self._refresh_undo_button()
+
+    def _refresh_undo_button(self) -> None:
+        vault = self.settings["vault_path"]
+        cnt, ts = auto_organizer.undo_stack_info(
+            self._history_path(),
+            Path(vault) if vault and Path(vault).is_dir() else None,
+        )
+        if cnt > 0:
+            self.btn_undo.setEnabled(True)
+            self.btn_undo.setText(f"Undo Last Sort ({cnt})")
+            self.btn_undo.setToolTip(f"Restore {cnt} file(s) moved at {ts}")
+        else:
+            self.btn_undo.setEnabled(False)
+            self.btn_undo.setText("Undo Last Sort")
+            self.btn_undo.setToolTip("No previous Auto-Sort history yet")
+
+    def _regenerate_plan(self) -> None:
+        vault = self.settings["vault_path"]
+        if not vault or not Path(vault).is_dir():
+            self._proposals = []
+            self._render_proposals()
+            return
+        strat = str(self.cmb_strategy.currentData() or "smart_college")
+        self._proposals = auto_organizer.build_sort_plan(
+            Path(vault),
+            self.db,
+            strategy=strat,
+            scope_folder=self.scope_folder,
+            only_rel_paths=self.only_rel_paths,
+            ignore_patterns=self.settings["ignore_patterns"],
+        )
+        self._render_proposals()
+
+    def _render_proposals(self) -> None:
+        needle = self.edit_filter.text().strip().lower()
+        self.prop_list.blockSignals(True)
+        self.prop_list.clear()
+        dest_folders: set[str] = set()
+        selected_cnt = 0
+
+        for idx, pr in enumerate(self._proposals):
+            if pr.selected:
+                selected_cnt += 1
+                dest_folders.add(pr.dst_rel.rsplit("/", 1)[0] if "/" in pr.dst_rel else "")
+            if needle and needle not in pr.src_rel.lower() and needle not in pr.dst_rel.lower() and needle not in pr.reason.lower():
+                continue
+            src_dir = pr.src_rel.rsplit("/", 1)[0] if "/" in pr.src_rel else "(Vault Root)"
+            dst_dir = pr.dst_rel.rsplit("/", 1)[0] if "/" in pr.dst_rel else "(Vault Root)"
+            fname = pr.src_rel.rsplit("/", 1)[-1]
+            li = QListWidgetItem(
+                f"{fname}   [{pr.category} · {pr.confidence}%]\n"
+                f"   {src_dir}  →  {dst_dir}   ({pr.reason})"
+            )
+            li.setFlags(li.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            li.setCheckState(Qt.CheckState.Checked if pr.selected else Qt.CheckState.Unchecked)
+            li.setData(Qt.ItemDataRole.UserRole, idx)
+            self.prop_list.addItem(li)
+
+        self.prop_list.blockSignals(False)
+        if not self._proposals:
+            self.lbl_summary.setText(
+                "All files in this scope are already neatly organized! Try another strategy if you want to reorganize existing folders."
+            )
+            self.btn_apply.setEnabled(False)
+            self.btn_apply.setText("Nothing to Sort")
+        else:
+            self.lbl_summary.setText(
+                f"Ready to tidy {selected_cnt} / {len(self._proposals)} file(s) into {len(dest_folders)} clean folder(s). "
+                "Existing pins, tags, PARA, and Drive links are preserved automatically — and every move can be undone in 1 click."
+            )
+            self.btn_apply.setEnabled(selected_cnt > 0)
+            self.btn_apply.setText(f"Apply Auto-Sort ({selected_cnt})")
+
+    def _on_item_check_changed(self, item: QListWidgetItem) -> None:
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(idx, int) and 0 <= idx < len(self._proposals):
+            self._proposals[idx].selected = item.checkState() == Qt.CheckState.Checked
+            sel = sum(1 for p in self._proposals if p.selected)
+            self.btn_apply.setEnabled(sel > 0)
+            self.btn_apply.setText(f"Apply Auto-Sort ({sel})")
+
+    def _set_all_checked(self, checked: bool) -> None:
+        for p in self._proposals:
+            p.selected = checked
+        self._render_proposals()
+
+    def _edit_selected_target(self) -> None:
+        cur = self.prop_list.currentItem()
+        if not cur:
+            self.notify("Click a proposed move row first to edit its target folder.", tone="warn")
+            return
+        idx = cur.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(idx, int) or not (0 <= idx < len(self._proposals)):
+            return
+        pr = self._proposals[idx]
+        cur_dir = pr.dst_rel.rsplit("/", 1)[0] if "/" in pr.dst_rel else ""
+        fname = pr.src_rel.rsplit("/", 1)[-1]
+        new_dir, ok = QInputDialog.getText(
+            self, "Edit Target Folder", f"Destination folder inside vault for '{fname}':", text=cur_dir
+        )
+        if not ok:
+            return
+        clean = new_dir.replace("\\", "/").strip("/")
+        cand_rel = f"{clean}/{fname}" if clean else fname
+        vault = self.settings["vault_path"]
+        if vault and auto_organizer.resolve_safe_vault_path(Path(vault), cand_rel) is None:
+            self.notify("Destination must stay inside your vault folder.", tone="err")
+            return
+        pr.dst_rel = cand_rel
+        pr.reason = "Custom destination"
+        pr.selected = True
+        self._render_proposals()
+
+    def _apply_sort(self) -> None:
+        vault = self.settings["vault_path"]
+        if not vault or not Path(vault).is_dir():
+            return
+        strat = str(self.cmb_strategy.currentData() or "smart_college")
+        rep = auto_organizer.apply_sort_plan(
+            Path(vault), self.db, self._proposals, self._history_path(), strategy=strat
+        )
+        self._refresh_undo_button()
+        if rep.moved > 0:
+            audio_manager.play_sfx("sync_done")
+            self.sort_applied.emit(rep)
+            self.accept()
+        else:
+            self.notify(rep.message or "No files moved.", tone="warn")
+
+    def _undo_last(self) -> None:
+        vault = self.settings["vault_path"]
+        if not vault or not Path(vault).is_dir():
+            return
+        rep = auto_organizer.undo_last_sort(Path(vault), self.db, self._history_path())
+        self._refresh_undo_button()
+        if rep.ok and rep.moved > 0:
+            audio_manager.play_sfx("sync_done")
+            self.sort_applied.emit(rep)
+            self.notify(rep.message, tone="ok", quiet=True)
+            self._regenerate_plan()
+        else:
+            self.notify(rep.message, tone="warn")
+
+
+# ===========================================================================
+# 8. Quick Move Files Dialog (Single or Multi-Select Bulk Move!)
+# ===========================================================================
+class MoveFilesDialog(VelvetFluidDialog):
+    """Move 1 or more selected vault files into any existing or newly typed folder."""
+
+    def __init__(
+        self,
+        settings: SettingsStore,
+        db: VaultDB,
+        rel_paths: list[str],
+        ui_scale: float = 1.0,
+        parent: QWidget | None = None,
+    ) -> None:
+        title = f"MOVE {len(rel_paths)} FILE{'S' if len(rel_paths) != 1 else ''}"
+        super().__init__(title, QSize(540, 420), ui_scale, parent, accent_badge="EXPLORER")
+        self.settings = settings
+        self.db = db
+        self.rel_paths = list(rel_paths)
+        self.target_folder = ""
+        sc = self.ui_scale
+
+        vault = Path(settings["vault_path"]) if settings["vault_path"] else None
+        suggested = ""
+        suggested_reason = ""
+        if vault and vault.is_dir() and rel_paths:
+            first = db.get_file(rel_paths[0])
+            if first:
+                suggested, suggested_reason = auto_organizer.suggest_folder_for_file(
+                    vault, db, first["name"], first.get("extracted_text") or "",
+                    ignore_patterns=settings["ignore_patterns"],
+                    fallback_folder=settings["notes_inbox_folder"] or "Velvet Notes",
+                )
+
+        lbl = QLabel(
+            f"Choose or type a target folder inside your vault for {len(rel_paths)} selected item(s)."
+            + (f"\nSmart suggestion: {suggested} ({suggested_reason})" if suggested else "")
+        )
+        lbl.setObjectName("muted")
+        lbl.setWordWrap(True)
+        self.body.addWidget(lbl)
+
+        self.edit_dest = QLineEdit(suggested)
+        self.edit_dest.setPlaceholderText("e.g. Semester_3/JarKom  or  Admin & Essentials")
+        self.body.addWidget(self.edit_dest)
+
+        self.folder_list = QListWidget()
+        folders: list[str] = []
+        if suggested:
+            folders.append(suggested)
+        if vault and vault.is_dir():
+            for f in list_vault_folders(vault, settings["ignore_patterns"]):
+                if f not in folders:
+                    folders.append(f)
+        for f in folders:
+            prefix = "★ " if f == suggested else "[DIR] "
+            li = QListWidgetItem(f"{prefix}{f}")
+            li.setData(Qt.ItemDataRole.UserRole, f)
+            self.folder_list.addItem(li)
+        self.folder_list.itemClicked.connect(lambda it: self.edit_dest.setText(str(it.data(Qt.ItemDataRole.UserRole) or "")))
+        self.folder_list.itemDoubleClicked.connect(lambda it: (self.edit_dest.setText(str(it.data(Qt.ItemDataRole.UserRole) or "")), self._confirm()))
+        self.body.addWidget(self.folder_list, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch()
+        btn_cancel = VelvetFluidButton("Cancel", variant="soft", scale=sc)
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok = VelvetFluidButton("Move Here", variant="primary", icon="move", scale=sc)
+        btn_ok.clicked.connect(self._confirm)
+        foot.addWidget(btn_cancel)
+        foot.addWidget(btn_ok)
+        self.body.addLayout(foot)
+
+    def _confirm(self) -> None:
+        self.target_folder = self.edit_dest.text().replace("\\", "/").strip("/")
         self.accept()

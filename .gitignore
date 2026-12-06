@@ -14,6 +14,7 @@ credentials.json
 drive_token.json
 settings.json
 bridge_info.json
+sort_history.json
 velvet_index.db
 velvet_index.db-wal
 velvet_index.db-shm

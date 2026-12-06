@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import ai_service
+import auto_organizer
 import drive_sync
 import indexer
 import morgana_bridge
@@ -237,6 +238,16 @@ class VelvetCoreTests(unittest.TestCase):
         (root / "PDFmd.exe").write_bytes(b"MZ" + b"\x00" * 512)    # executable MUST be ignored!
         _make_docx(root / "Beasiswa Jardine/Surat Rekomendasi.docx", "Surat rekomendasi beasiswa Jardine UGM")
         _make_xlsx(root / "nilai rapot sma.xlsx", ["Matematika", "Fisika", "Nilai Rata-rata 95"])
+        # Messy dump files inside `malas mode` and root to test Smart Auto-Sorter!
+        (root / "Semester_3/malas mode/Latihan_Routing_OSPF.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        (root / "Semester_3/malas mode/catatan_deadlock.md").write_text(
+            "# Deadlock Cepat\nMutual exclusion dan Coffman deadlock pada sistem operasi.\n",
+            encoding="utf-8",
+        )
+        (root / "catatan_acak_kuliah.md").write_text(
+            "# Catatan Cepat\nIde proyek dan pengingat tugas minggu ini.\n",
+            encoding="utf-8",
+        )
 
     def test_settings_store_corrupt_recovery_and_validation(self) -> None:
         cfg_path = self.base / "settings.json"
@@ -496,11 +507,105 @@ class VelvetCoreTests(unittest.TestCase):
         self.assertEqual(p3r_time_period(datetime(2026, 12, 5, 16, 0)), "AFTER SCHOOL")
         self.assertEqual(p3r_time_period(datetime(2026, 12, 5, 20, 0)), "EVENING")
 
+    def test_smart_auto_organizer_plan_apply_overlay_and_undo(self) -> None:
+        rep = indexer.scan_vault(self.vault, self.db)
+        self.assertEqual(rep.error, "")
+
+        # Verify messy/loose detection, smart categories, direct subfolders & sort orders
+        stats = self.db.stats_summary()
+        self.assertGreaterEqual(stats["loose"], 6)
+        loose_items = self.db.query_files(view="loose")
+        loose_names = {i["name"] for i in loose_items}
+        self.assertIn("Latihan_Routing_OSPF.pdf", loose_names)
+        self.assertIn("catatan_deadlock.md", loose_names)
+        self.assertIn("KTP Ataya Fiqri Risqullah.pdf", loose_names)
+        self.assertNotIn("Catatan OSPF & TCP.md", loose_names)
+
+        cats = dict(self.db.get_smart_categories())
+        self.assertIn("Admin & Essentials", cats)
+        self.assertIn("Academic & Courses", cats)
+
+        sem3_subs = dict((name, cnt) for _rel, name, cnt in self.db.get_direct_subfolders("Semester_3"))
+        self.assertIn("JarKom", sem3_subs)
+        self.assertIn("malas mode", sem3_subs)
+
+        for sort_mode in ("newest", "oldest", "name_asc", "name_desc", "size_desc", "type"):
+            res_sorted = self.db.query_files(sort_by=sort_mode)
+            self.assertGreater(len(res_sorted), 10)
+
+        # Smart folder suggestions for incoming dropped/imported files
+        f_admin, _ = auto_organizer.suggest_folder_for_file(self.vault, self.db, "KRS_Semester_4.pdf")
+        self.assertEqual(f_admin, "Admin & Essentials/Akademik & Ujian")
+        f_jarkom, _ = auto_organizer.suggest_folder_for_file(self.vault, self.db, "Tugas_OSPF_Subnetting.pdf")
+        self.assertEqual(f_jarkom, "Semester_3/JarKom")
+        f_basdat, _ = auto_organizer.suggest_folder_for_file(
+            self.vault, self.db, "catatan_kuliah_hari_ini.md", "Materi normalisasi BCNF dan SQL transaksi"
+        )
+        self.assertEqual(f_basdat, "Semester_3/Basis Data")
+
+        # Pin & tag a messy file BEFORE auto-sorting to verify overlay preservation!
+        deadlock_src = "Semester_3/malas mode/catatan_deadlock.md"
+        self.db.set_overlay(deadlock_src, pinned=True, para_bucket="Area", tags=["penting", "uas"])
+
+        proposals = auto_organizer.build_sort_plan(self.vault, self.db, strategy="smart_college")
+        by_src = {p.src_rel: p for p in proposals}
+        # Clean course notes must NOT be disturbed
+        self.assertNotIn("Semester_3/JarKom/Catatan OSPF & TCP.md", by_src)
+        # Messy files must route to exact semantic destinations!
+        self.assertEqual(by_src["KTP Ataya Fiqri Risqullah.pdf"].dst_rel, "Admin & Essentials/Identitas & CV/KTP Ataya Fiqri Risqullah.pdf")
+        self.assertEqual(
+            by_src["Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf"].dst_rel,
+            "Admin & Essentials/Akademik & Ujian/Kartu Rencana Studi Semester Gasal 2026.pdf",
+        )
+        self.assertEqual(by_src["Semester_3/malas mode/Latihan_Routing_OSPF.pdf"].dst_rel, "Semester_3/JarKom/Latihan_Routing_OSPF.pdf")
+        self.assertEqual(by_src[deadlock_src].dst_rel, "Semester_3/OS/catatan_deadlock.md")
+
+        # Apply sort plan safely & verify disk + preserved SQLite overlay
+        history_path = self.base / "sort_history.json"
+        exec_rep = auto_organizer.apply_sort_plan(self.vault, self.db, proposals, history_path, strategy="smart_college")
+        self.assertTrue(exec_rep.ok)
+        self.assertEqual(exec_rep.moved, len(proposals))
+        self.assertTrue((self.vault / "Semester_3/JarKom/Latihan_Routing_OSPF.pdf").is_file())
+        self.assertTrue((self.vault / "Semester_3/OS/catatan_deadlock.md").is_file())
+        self.assertFalse((self.vault / deadlock_src).exists())
+
+        indexer.scan_vault(self.vault, self.db)
+        moved_item = self.db.get_file("Semester_3/OS/catatan_deadlock.md")
+        self.assertIsNotNone(moved_item)
+        self.assertTrue(moved_item["pinned"])
+        self.assertEqual(moved_item["para_bucket"], "Area")
+        self.assertIn("penting", moved_item["tags"])
+        self.assertFalse(moved_item["is_messy"])
+
+        undo_cnt, undo_ts = auto_organizer.undo_stack_info(history_path)
+        self.assertEqual(undo_cnt, len(proposals))
+        self.assertTrue(bool(undo_ts))
+
+        # 1-Click Undo restores EVERY file + SQLite overlay & prunes empty created folders!
+        undo_rep = auto_organizer.undo_last_sort(self.vault, self.db, history_path)
+        self.assertTrue(undo_rep.ok)
+        self.assertEqual(undo_rep.moved, len(proposals))
+        self.assertTrue((self.vault / deadlock_src).is_file())
+        self.assertTrue((self.vault / "KTP Ataya Fiqri Risqullah.pdf").is_file())
+        self.assertFalse((self.vault / "Admin & Essentials").exists())
+
+        indexer.scan_vault(self.vault, self.db)
+        restored_item = self.db.get_file(deadlock_src)
+        self.assertIsNotNone(restored_item)
+        self.assertTrue(restored_item["pinned"])
+        self.assertIn("penting", restored_item["tags"])
+        self.assertEqual(auto_organizer.undo_stack_info(history_path)[0], 0)
+
+        # Path traversal guard on move_single_vault_file
+        _, move_err = auto_organizer.move_single_vault_file(self.vault, self.db, deadlock_src, "../../outside_vault")
+        self.assertTrue(bool(move_err))
+
     def test_offscreen_ui_dialogs_and_multiscale_render(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PyQt6.QtWidgets import QApplication
         import main as app_main
         import ui_dialogs
+        from velvet_widgets import ROLE_ROW_KIND
 
         app = QApplication.instance() or QApplication([])
         data_dir = self.base / "app_data"
@@ -522,12 +627,21 @@ class VelvetCoreTests(unittest.TestCase):
         win.db.set_overlay("Semester_3/JarKom/Catatan OSPF & TCP.md", pinned=True, para_bucket="Area", tags=["uas", "jarkom"])
         win._refresh_all_views()
         win.open_vault_item("Semester_3/JarKom/Catatan OSPF & TCP.md")
-        win.notify("Vault synced: 14 files indexed (1 ignored)", tone="velvet")
+        self.assertTrue(win.tidy_banner.isVisible())
+        # Verify Smart Group headers are rendered & clicking non-file rows never crashes
+        group_rows = [
+            win.file_list.item(i) for i in range(win.file_list.count())
+            if win.file_list.item(i).data(ROLE_ROW_KIND) == "group"
+        ]
+        self.assertGreaterEqual(len(group_rows), 2)
+        win._on_file_selected(group_rows[0], None)
+
+        win.notify("Smart Explorer ready: 9 loose files detected — click Auto-Sort!", tone="velvet")
         win._toast._show.snap(1.0)
         win.celebrate(win.emblem, tone="velvet")
         app.processEvents()
 
-        # Verify multi-scale rendering (85%, 100%, 130%)
+        # Verify multi-scale rendering (85%, 100%, 130%) in Compact Smart-Grouped Explorer
         for sc in (85, 100, 130):
             win._apply_ui_scale(sc, persist=False)
             win._toast._show.snap(1.0)
@@ -539,18 +653,49 @@ class VelvetCoreTests(unittest.TestCase):
             if shot_dir:
                 pix.save(str(Path(shot_dir) / f"p3r_main_{sc}.png"))
 
-        # Test inspector page (PDF/Admin file)
+        # Exercise Folder Breadcrumb Navigation + Clickable Subfolder Tiles
         win._apply_ui_scale(100, persist=False)
         win._toast.stop_all()
         win._sparkles.stop_all()
+        win._navigate_to_folder("Semester_3")
+        app.processEvents()
+        folder_rows = [
+            win.file_list.item(i) for i in range(win.file_list.count())
+            if win.file_list.item(i).data(ROLE_ROW_KIND) == "folder"
+        ]
+        self.assertGreaterEqual(len(folder_rows), 4)
+        if shot_dir:
+            win.grab().save(str(Path(shot_dir) / "p3r_folder_browse_100.png"))
+
+        # Test Back / Up, Type Chips, Needs Sorting + Cards mode & Wide Explorer toggle
+        win._navigate_back()
+        self.assertEqual(win._active_folder, "")
+        win._select_kind_filter("pdf")
+        self.assertEqual(win._active_kind, "pdf")
+        win._select_kind_filter("")
+        win._select_view("loose")
+        win._toggle_density()  # Compact -> Cards
+        app.processEvents()
+        if shot_dir:
+            win.grab().save(str(Path(shot_dir) / "p3r_loose_cards_100.png"))
+        win._toggle_density()  # Back to Compact
+        win._toggle_wide_explorer()
+        self.assertFalse(win.detail_panel.isVisible())
+        win._toggle_wide_explorer()
+        self.assertTrue(win.detail_panel.isVisible())
+        win._clear_filters()
+
+        # Test inspector page (PDF/Admin file)
         win.open_vault_item("Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf")
         app.processEvents()
         self.assertEqual(win.detail_stack.currentIndex(), 2)
         if shot_dir:
             win.grab().save(str(Path(shot_dir) / "p3r_inspector_100.png"))
 
-        # Open -> close -> reopen lifecycle test on frameless P3R VelvetFluidDialogs
+        # Open -> close -> reopen lifecycle test on ALL frameless P3R VelvetFluidDialogs
         for dlg_name, factory in (
+            ("autosort", lambda: ui_dialogs.AutoSortDialog(win.settings, win.db, data_dir, ui_scale=1.0, parent=win)),
+            ("move", lambda: ui_dialogs.MoveFilesDialog(win.settings, win.db, ["Semester_3/malas mode/Latihan_Routing_OSPF.pdf"], 1.0, win)),
             ("drive", lambda: ui_dialogs.DriveSyncDialog(win.settings, win.db, data_dir, 1.0, win)),
             ("morgana", lambda: ui_dialogs.MorganaBridgeDialog(win.settings, win.bridge_server, win._current_item, 1.0, win)),
             ("capture", lambda: ui_dialogs.QuickCaptureDialog(win.settings, win.db, "Semester_3/JarKom", 1.0, win)),
@@ -564,7 +709,7 @@ class VelvetCoreTests(unittest.TestCase):
                 app.processEvents()
                 pix = dlg.grab()
                 self.assertGreater(pix.width(), 300)
-                if shot_dir and cycle == 0 and dlg_name in ("drive", "morgana", "settings"):
+                if shot_dir and cycle == 0 and dlg_name in ("autosort", "move", "drive", "morgana", "settings"):
                     pix.save(str(Path(shot_dir) / f"p3r_dialog_{dlg_name}_100.png"))
                 dlg.close()
                 app.processEvents()

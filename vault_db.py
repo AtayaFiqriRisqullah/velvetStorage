@@ -82,12 +82,21 @@ class VaultDB:
                     doc_kind       TEXT NOT NULL DEFAULT 'file',
                     extracted_text TEXT NOT NULL DEFAULT '',
                     summary        TEXT NOT NULL DEFAULT '',
-                    indexed_at     TEXT NOT NULL DEFAULT ''
+                    indexed_at     TEXT NOT NULL DEFAULT '',
+                    smart_category TEXT NOT NULL DEFAULT '',
+                    is_messy       INTEGER NOT NULL DEFAULT 0
                 );
             """)
+            # Safe schema upgrade for existing SQLite vaults
+            existing_cols = {r["name"] for r in cur.execute("PRAGMA table_info(files)").fetchall()}
+            if "smart_category" not in existing_cols:
+                cur.execute("ALTER TABLE files ADD COLUMN smart_category TEXT NOT NULL DEFAULT ''")
+            if "is_messy" not in existing_cols:
+                cur.execute("ALTER TABLE files ADD COLUMN is_messy INTEGER NOT NULL DEFAULT 0")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_rel);")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_files_sem ON files(semester_num, course);")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_files_mtime ON files(mtime DESC);")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_files_smart ON files(smart_category, is_messy);")
 
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS meta_overlay (
@@ -172,6 +181,8 @@ class VaultDB:
         doc_kind: str,
         extracted_text: str,
         summary: str | None = None,
+        smart_category: str = "",
+        is_messy: bool = False,
     ) -> None:
         with self._lock:
             existing_summary = ""
@@ -190,8 +201,8 @@ class VaultDB:
                 INSERT INTO files (
                     rel_path, name, ext, size, mtime, folder_rel,
                     semester, semester_num, course, is_admin, doc_kind,
-                    extracted_text, summary, indexed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    extracted_text, summary, indexed_at, smart_category, is_messy
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(rel_path) DO UPDATE SET
                     name=excluded.name,
                     ext=excluded.ext,
@@ -205,12 +216,15 @@ class VaultDB:
                     doc_kind=excluded.doc_kind,
                     extracted_text=excluded.extracted_text,
                     summary=excluded.summary,
-                    indexed_at=excluded.indexed_at
+                    indexed_at=excluded.indexed_at,
+                    smart_category=excluded.smart_category,
+                    is_messy=excluded.is_messy
                 """,
                 (
                     rel_path, name, ext, int(size), float(mtime), folder_rel,
                     semester, int(semester_num), course, 1 if is_admin else 0,
                     doc_kind, extracted_text, existing_summary, ts,
+                    smart_category or "", 1 if is_messy else 0,
                 ),
             )
             self._refresh_fts_row(rel_path)
@@ -361,6 +375,7 @@ class VaultDB:
     # Queries & Full-Text Search
     # ------------------------------------------------------------------
     def _row_to_item(self, r: sqlite3.Row) -> dict:
+        keys = r.keys()
         tags_raw = r["tags"] or ""
         return {
             "rel_path": r["rel_path"],
@@ -374,6 +389,8 @@ class VaultDB:
             "course": r["course"] or "",
             "is_admin": bool(r["is_admin"]),
             "doc_kind": r["doc_kind"] or "file",
+            "smart_category": (r["smart_category"] or "") if "smart_category" in keys else "",
+            "is_messy": bool(r["is_messy"]) if "is_messy" in keys else False,
             "extracted_text": r["extracted_text"] or "",
             "summary": r["summary"] or "",
             "pinned": bool(r["pinned"]),
@@ -383,7 +400,7 @@ class VaultDB:
             "last_opened": r["last_opened"] or "",
             "sync_status": r["sync_status"] or "unsynced",
             "drive_file_id": r["drive_file_id"] or "",
-            "snippet": r["snippet"] if "snippet" in r.keys() else "",
+            "snippet": r["snippet"] if "snippet" in keys else "",
         }
 
     def get_file(self, rel_path: str) -> dict | None:
@@ -413,14 +430,18 @@ class VaultDB:
         search: str = "",
         view: str = "all",
         folder_prefix: str = "",
+        folder_exact: bool = False,
         semester: str = "",
         course: str = "",
         para: str = "",
         tag: str = "",
-        limit: int = 200,
+        doc_kind: str = "",
+        smart_category: str = "",
+        sort_by: str = "newest",
+        limit: int = 300,
     ) -> list[dict]:
-        """Filter and rank vault items via SQLite + FTS5."""
-        limit = max(1, min(1000, int(limit)))
+        """Filter, sort, and rank vault items via SQLite + FTS5."""
+        limit = max(1, min(2000, int(limit)))
         fts_q = sanitize_fts_query(search)
 
         where: list[str] = []
@@ -434,10 +455,15 @@ class VaultDB:
             where.append("f.is_admin = 1")
         elif view == "pdfs":
             where.append("f.ext = '.pdf'")
+        elif view == "loose":
+            where.append("f.is_messy = 1")
         elif view == "recent":
             pass  # ordered by mtime DESC below
 
-        if folder_prefix:
+        if folder_exact:
+            where.append("f.folder_rel = ?")
+            params.append(folder_prefix.strip("/"))
+        elif folder_prefix:
             pref = folder_prefix.strip("/")
             where.append("(f.folder_rel = ? OR f.folder_rel LIKE ?)")
             params.extend([pref, pref + "/%"])
@@ -454,6 +480,24 @@ class VaultDB:
             clean_tag = tag.strip().lstrip("#").lower()
             where.append("(',' || COALESCE(m.tags, '') || ',') LIKE ?")
             params.append(f"%,{clean_tag},%")
+        if doc_kind:
+            if doc_kind == "loose":
+                where.append("f.is_messy = 1")
+            else:
+                where.append("f.doc_kind = ?")
+                params.append(doc_kind)
+        if smart_category:
+            where.append("f.smart_category = ?")
+            params.append(smart_category)
+
+        sort_clauses = {
+            "newest": "ORDER BY COALESCE(m.pinned, 0) DESC, f.mtime DESC, f.name COLLATE NOCASE ASC",
+            "oldest": "ORDER BY COALESCE(m.pinned, 0) DESC, f.mtime ASC, f.name COLLATE NOCASE ASC",
+            "name_asc": "ORDER BY COALESCE(m.pinned, 0) DESC, f.name COLLATE NOCASE ASC",
+            "name_desc": "ORDER BY COALESCE(m.pinned, 0) DESC, f.name COLLATE NOCASE DESC",
+            "size_desc": "ORDER BY COALESCE(m.pinned, 0) DESC, f.size DESC, f.name COLLATE NOCASE ASC",
+            "type": "ORDER BY COALESCE(m.pinned, 0) DESC, f.doc_kind ASC, f.ext ASC, f.name COLLATE NOCASE ASC",
+        }
 
         with self._lock:
             if fts_q:
@@ -481,7 +525,6 @@ class VaultDB:
                     return [self._row_to_item(r) for r in rows]
                 except sqlite3.OperationalError as exc:
                     log.debug("FTS fallback due to query error: %s", exc)
-                    # Safe LIKE fallback if FTS fails for any reason
                     like_pat = f"%{search.strip()}%"
                     where.append("(f.name LIKE ? OR f.rel_path LIKE ? OR f.extracted_text LIKE ?)")
                     params.extend([like_pat, like_pat, like_pat])
@@ -490,7 +533,7 @@ class VaultDB:
             order_sql = (
                 "ORDER BY f.mtime DESC"
                 if view == "recent"
-                else "ORDER BY COALESCE(m.pinned, 0) DESC, f.mtime DESC, f.name ASC"
+                else sort_clauses.get(sort_by, sort_clauses["newest"])
             )
             sql = f"""
                 SELECT f.*,
@@ -542,6 +585,49 @@ class VaultDB:
                 entry["courses"].append({"name": r["course"], "count": cnt})
         return [by_sem[k] for k in sorted(by_sem.keys(), key=lambda x: (-x[0], x[1]))]
 
+    def get_smart_categories(self) -> list[tuple[str, int]]:
+        """Return auto-classified Smart Categories and their file counts."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT smart_category, COUNT(*) AS cnt
+                FROM files
+                WHERE smart_category != ''
+                GROUP BY smart_category
+                ORDER BY cnt DESC, smart_category ASC
+                """
+            ).fetchall()
+        return [(str(r["smart_category"]), int(r["cnt"])) for r in rows]
+
+    def get_direct_subfolders(self, parent_folder: str = "") -> list[tuple[str, str, int]]:
+        """Return immediate child folders under `parent_folder` with recursive indexed file counts.
+
+        Returns `[(child_rel_path, child_name, total_files_inside), ...]`.
+        """
+        prefix = parent_folder.strip("/")
+        with self._lock:
+            rows = self._conn.execute("SELECT folder_rel, COUNT(*) AS cnt FROM files GROUP BY folder_rel").fetchall()
+        counts: dict[str, int] = {}
+        for r in rows:
+            f = (r["folder_rel"] or "").strip("/")
+            cnt = int(r["cnt"])
+            if not f:
+                continue
+            if prefix:
+                if not f.startswith(prefix + "/"):
+                    continue
+                rem = f[len(prefix) + 1:]
+                child_name = rem.split("/", 1)[0]
+                child_rel = f"{prefix}/{child_name}"
+            else:
+                child_name = f.split("/", 1)[0]
+                child_rel = child_name
+            counts[child_rel] = counts.get(child_rel, 0) + cnt
+        return sorted(
+            [(rel, rel.rsplit("/", 1)[-1], c) for rel, c in counts.items()],
+            key=lambda x: x[1].lower(),
+        )
+
     def get_all_tags(self) -> list[tuple[str, int]]:
         with self._lock:
             rows = self._conn.execute(
@@ -561,6 +647,7 @@ class VaultDB:
             notes = self._conn.execute("SELECT COUNT(*) FROM files WHERE doc_kind='note'").fetchone()[0]
             pdfs = self._conn.execute("SELECT COUNT(*) FROM files WHERE ext='.pdf'").fetchone()[0]
             admin = self._conn.execute("SELECT COUNT(*) FROM files WHERE is_admin=1").fetchone()[0]
+            loose = self._conn.execute("SELECT COUNT(*) FROM files WHERE is_messy=1").fetchone()[0]
             pinned = self._conn.execute(
                 "SELECT COUNT(*) FROM meta_overlay m JOIN files f ON f.rel_path=m.rel_path WHERE m.pinned=1"
             ).fetchone()[0]
@@ -575,6 +662,7 @@ class VaultDB:
             "notes": int(notes),
             "pdfs": int(pdfs),
             "admin_docs": int(admin),
+            "loose": int(loose),
             "pinned": int(pinned),
             "synced": int(synced),
             "courses": int(courses),

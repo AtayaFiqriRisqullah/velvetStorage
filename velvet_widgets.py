@@ -99,6 +99,7 @@ from theme import (
 # Custom item data roles for VelvetFileCardDelegate
 ROLE_REL_PATH = Qt.ItemDataRole.UserRole.value
 ROLE_ITEM_DICT = ROLE_REL_PATH + 1
+ROLE_ROW_KIND = ROLE_REL_PATH + 2   # "file" | "group" | "folder"
 
 # Signature 3 Persona 3 Reload Pause-Menu Cyan Tones
 P3R_MENU_CYANS: tuple[QColor, ...] = (C_CYAN, C_SKY, C_ICE)
@@ -304,6 +305,31 @@ def draw_velvet_icon(p: QPainter, kind: str, rect: QRectF, color: QColor) -> Non
             QPointF(cx - r * 0.85, cy + r * 0.32),
         ]))
         p.drawArc(QRectF(cx + r * 0.05, cy - r * 0.45, r * 0.65, r * 0.9), -45 * 16, 90 * 16)
+    elif kind == "sort":
+        p.drawLine(QPointF(cx - r * 0.85, cy - r * 0.55), QPointF(cx + r * 0.85, cy - r * 0.55))
+        p.drawLine(QPointF(cx - r * 0.55, cy), QPointF(cx + r * 0.55, cy))
+        p.drawLine(QPointF(cx - r * 0.25, cy + r * 0.55), QPointF(cx + r * 0.25, cy + r * 0.55))
+    elif kind == "back":
+        p.drawLine(QPointF(cx + r * 0.72, cy), QPointF(cx - r * 0.68, cy))
+        p.drawPolyline(QPolygonF([
+            QPointF(cx - r * 0.16, cy - r * 0.56),
+            QPointF(cx - r * 0.72, cy),
+            QPointF(cx - r * 0.16, cy + r * 0.56),
+        ]))
+    elif kind == "wide":
+        p.drawLine(QPointF(cx - r * 0.82, cy), QPointF(cx + r * 0.82, cy))
+        p.drawPolyline(QPolygonF([QPointF(cx - r * 0.40, cy - r * 0.45), QPointF(cx - r * 0.85, cy), QPointF(cx - r * 0.40, cy + r * 0.45)]))
+        p.drawPolyline(QPolygonF([QPointF(cx + r * 0.40, cy - r * 0.45), QPointF(cx + r * 0.85, cy), QPointF(cx + r * 0.40, cy + r * 0.45)]))
+    elif kind == "move":
+        p.drawRoundedRect(QRectF(cx - r * 0.85, cy - r * 0.55, r * 1.15, r * 1.15), 1.4, 1.4)
+        p.drawLine(QPointF(cx + r * 0.05, cy), QPointF(cx + r * 0.88, cy))
+        p.drawPolyline(QPolygonF([QPointF(cx + r * 0.50, cy - r * 0.40), QPointF(cx + r * 0.88, cy), QPointF(cx + r * 0.50, cy + r * 0.40)]))
+    elif kind == "undo":
+        p.drawArc(QRectF(cx - r * 0.65, cy - r * 0.42, r * 1.4, r * 1.2), -20 * 16, 200 * 16)
+        p.drawPolyline(QPolygonF([QPointF(cx - r * 0.82, cy - r * 0.45), QPointF(cx - r * 0.62, cy + r * 0.15), QPointF(cx - r * 0.08, cy - r * 0.12)]))
+    elif kind == "compact":
+        for dy in (-0.52, 0.0, 0.52):
+            p.drawLine(QPointF(cx - r * 0.82, cy + r * dy), QPointF(cx + r * 0.82, cy + r * dy))
     p.restore()
 
 
@@ -1339,7 +1365,7 @@ class VelvetDateTimeEdit(QDateTimeEdit):
 # 8. VelvetKpiCard (Interactive Persona 3 Reload Angled Glass-Shard KPI Block)
 # ---------------------------------------------------------------------------
 class VelvetKpiCard(QFrame):
-    """Interactive Persona 3 Reload angled glass-shard KPI card with caustic sheen & SFX."""
+    """Interactive Persona 3 Reload angled glass-shard KPI card (full or sleek single-row compact mode)."""
 
     clicked = pyqtSignal()
 
@@ -1350,6 +1376,7 @@ class VelvetKpiCard(QFrame):
         tint_hex: str,
         hint: str = "",
         scale: float = 1.0,
+        compact: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1358,6 +1385,7 @@ class VelvetKpiCard(QFrame):
         self._accent_hex = accent_hex
         self._tint = QColor(tint_hex)
         self._hint = hint
+        self._compact = bool(compact)
         self._active = False
         self._hover = Spring(0.0, 380.0)
         self._press = Spring(0.0, 640.0)
@@ -1365,39 +1393,53 @@ class VelvetKpiCard(QFrame):
         self._ticker = FrameTicker(self._frame, self)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        cl = QVBoxLayout(self)
-        cl.setContentsMargins(sp(11, self._scale, 8), sp(6, self._scale, 4), sp(9, self._scale, 6), sp(6, self._scale, 4))
-        cl.setSpacing(1)
+        if self._compact:
+            row = QHBoxLayout(self)
+            row.setContentsMargins(sp(10, self._scale, 7), sp(4, self._scale, 3), sp(8, self._scale, 5), sp(4, self._scale, 3))
+            row.setSpacing(sp(6, self._scale, 4))
+            self._title_lbl = QLabel(title)
+            self.val_lbl = QLabel("0")
+            self.sub_lbl = QLabel("")
+            self.sub_lbl.setVisible(False)
+            self._hint_lbl = QLabel(hint)
+            self._hint_lbl.setVisible(False)
+            row.addWidget(self._title_lbl, 1)
+            row.addWidget(self.val_lbl)
+        else:
+            cl = QVBoxLayout(self)
+            cl.setContentsMargins(sp(11, self._scale, 8), sp(6, self._scale, 4), sp(9, self._scale, 6), sp(6, self._scale, 4))
+            cl.setSpacing(1)
 
-        top = QHBoxLayout()
-        top.setContentsMargins(0, 0, 0, 0)
-        self._title_lbl = QLabel(title)
-        top.addWidget(self._title_lbl)
-        top.addStretch(1)
-        self._hint_lbl = QLabel(hint)
-        self._hint_lbl.setVisible(False)
-        top.addWidget(self._hint_lbl)
-        cl.addLayout(top)
+            top = QHBoxLayout()
+            top.setContentsMargins(0, 0, 0, 0)
+            self._title_lbl = QLabel(title)
+            top.addWidget(self._title_lbl)
+            top.addStretch(1)
+            self._hint_lbl = QLabel(hint)
+            self._hint_lbl.setVisible(False)
+            top.addWidget(self._hint_lbl)
+            cl.addLayout(top)
 
-        self.val_lbl = QLabel("0")
-        cl.addWidget(self.val_lbl)
-        self.sub_lbl = QLabel("")
-        cl.addWidget(self.sub_lbl)
+            self.val_lbl = QLabel("0")
+            cl.addWidget(self.val_lbl)
+            self.sub_lbl = QLabel("")
+            cl.addWidget(self.sub_lbl)
         self._apply_fonts()
 
     def _apply_fonts(self) -> None:
         sc = self._scale
         self._title_lbl.setStyleSheet(
             f'color: #9AD3F5; font-family: "Barlow Condensed", sans-serif; font-style: italic; '
-            f'font-size: {sp(10.5, sc, 8)}px; font-weight: 800; letter-spacing: 0.9px; background: transparent;'
+            f'font-size: {sp(10.5, sc, 8)}px; font-weight: 800; letter-spacing: 0.8px; background: transparent;'
         )
         self._hint_lbl.setStyleSheet(
             f'color: {self._accent_hex}; font-family: "Barlow Condensed", sans-serif; font-style: italic; '
             f'font-size: {sp(9.5, sc, 8)}px; font-weight: 900; background: transparent;'
         )
+        val_px = 17 if self._compact else 20
         self.val_lbl.setStyleSheet(
             f'color: {self._accent_hex}; font-family: "Anton", "Barlow Condensed", sans-serif; '
-            f'font-size: {sp(20, sc, 14)}px; background: transparent;'
+            f'font-size: {sp(val_px, sc, 13)}px; background: transparent;'
         )
         self.sub_lbl.setStyleSheet(
             f'color: #7DB8E8; font-size: {sp(10, sc, 8)}px; background: transparent;'
@@ -1412,6 +1454,8 @@ class VelvetKpiCard(QFrame):
         changed = self.val_lbl.text() != value_text
         self.val_lbl.setText(value_text)
         self.sub_lbl.setText(sub_text)
+        if self._compact and sub_text:
+            self.setToolTip(f"{self._title_lbl.text()}: {value_text} ({sub_text})")
         if changed and self.isVisible():
             self.pulse()
 
@@ -1849,10 +1893,115 @@ class VelvetSparkleOverlay(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# 11. VelvetFileCardDelegate (Persona 3 Reload Camp-Menu File Cards!)
+# 11a. P3RBreadcrumbBar (Interactive Persona 3 Reload Folder Breadcrumb Strip)
+# ---------------------------------------------------------------------------
+class P3RBreadcrumbBar(QWidget):
+    """Clickable Persona 3 Reload folder breadcrumb navigation bar (`←` `↑` `VAULT › Sem 3 › JarKom`)."""
+
+    folder_clicked = pyqtSignal(str)
+    back_clicked = pyqtSignal()
+    up_clicked = pyqtSignal()
+
+    def __init__(self, scale: float = 1.0, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._scale = max(0.75, min(1.5, float(scale)))
+        self._root_label = "VAULT"
+        self._segments: list[tuple[str, str]] = [("", "VAULT")]
+        self._lay = QHBoxLayout(self)
+        self._lay.setContentsMargins(0, 0, 0, 0)
+        self._lay.setSpacing(4)
+
+        self.btn_back = VelvetFluidButton("", variant="soft", icon="back", scale=self._scale)
+        self.btn_back.setToolTip("Back to previous view")
+        self.btn_back.clicked.connect(self.back_clicked.emit)
+        self.btn_up = VelvetFluidButton("", variant="soft", icon="up", scale=self._scale)
+        self.btn_up.setToolTip("Up to parent folder")
+        self.btn_up.clicked.connect(self.up_clicked.emit)
+        self._lay.addWidget(self.btn_back)
+        self._lay.addWidget(self.btn_up)
+
+        self._crumbs_host = QFrame()
+        self._crumbs_host.setObjectName("breadcrumbStrip")
+        self._crumbs_lay = QHBoxLayout(self._crumbs_host)
+        self._crumbs_lay.setContentsMargins(5, 2, 5, 2)
+        self._crumbs_lay.setSpacing(4)
+        self._lay.addWidget(self._crumbs_host, 1)
+        self._crumb_btns: list[QPushButton] = []
+        self._apply_btn_sizes()
+        self.set_path("", root_label="VAULT")
+
+    def _apply_btn_sizes(self) -> None:
+        sz = sp(26, self._scale, 22)
+        self.btn_back.setFixedSize(sz, sz)
+        self.btn_up.setFixedSize(sz, sz)
+        self.btn_back.set_scale(self._scale)
+        self.btn_up.set_scale(self._scale)
+
+    def set_scale(self, scale: float) -> None:
+        self._scale = max(0.75, min(1.5, float(scale)))
+        self._apply_btn_sizes()
+
+    def set_nav_enabled(self, *, can_back: bool, can_up: bool) -> None:
+        self.btn_back.setEnabled(bool(can_back))
+        self.btn_up.setEnabled(bool(can_up))
+
+    def set_path(self, rel_folder: str = "", *, root_label: str = "VAULT", context_label: str = "") -> None:
+        self._root_label = root_label or "VAULT"
+        while self._crumbs_lay.count():
+            it = self._crumbs_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._crumb_btns.clear()
+
+        parts = [p for p in (rel_folder or "").strip("/").split("/") if p]
+        crumbs: list[tuple[str, str]] = [("", self._root_label)]
+        acc = ""
+        for p in parts:
+            acc = f"{acc}/{p}" if acc else p
+            crumbs.append((acc, p))
+
+        # Keep last 3 segments visible cleanly so long deep paths never clip
+        if len(crumbs) > 4:
+            crumbs = [crumbs[0], ("", "…"), *crumbs[-2:]]
+
+        for idx, (target_rel, label) in enumerate(crumbs):
+            if idx > 0:
+                sep = QLabel("›")
+                sep.setStyleSheet("color: #16CFFB; font-weight: bold; background: transparent;")
+                self._crumbs_lay.addWidget(sep)
+            if label == "…":
+                dots = QLabel("…")
+                dots.setObjectName("muted")
+                self._crumbs_lay.addWidget(dots)
+                continue
+            b = QPushButton(label)
+            b.setObjectName("pillBtn")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            is_last = (idx == len(crumbs) - 1) and not context_label
+            b.setProperty("active", "true" if is_last else "false")
+            b.clicked.connect(lambda _=False, r=target_rel: (audio_manager.play_sfx("select"), self.folder_clicked.emit(r)))
+            self._crumbs_lay.addWidget(b)
+            self._crumb_btns.append(b)
+
+        if context_label:
+            sep = QLabel("›")
+            sep.setStyleSheet("color: #FF1E42; font-weight: bold; background: transparent;")
+            self._crumbs_lay.addWidget(sep)
+            ctx = QLabel(context_label)
+            ctx.setObjectName("badgeCobalt")
+            self._crumbs_lay.addWidget(ctx)
+
+        self._crumbs_lay.addStretch(1)
+
+
+# ---------------------------------------------------------------------------
+# 11b. VelvetFileCardDelegate (P3R Group Headers + Folder Tiles + Compact/Card File Rows!)
 # ---------------------------------------------------------------------------
 class VelvetFileCardDelegate(QStyledItemDelegate):
-    """Persona 3 Reload file/note card: ocean glass at rest -> crisp PURE WHITE + crimson slash when selected!"""
+    """Persona 3 Reload explorer renderer: group banners, clickable folder tiles & compact/card file rows."""
 
     KIND_COLORS_DARK = {
         "note":   (QColor("#0D3E8F"), C_ICE,             "MD"),
@@ -1869,35 +2018,105 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
         "code":   (QColor("#0A2E66"), C_AQUA,            "CODE"),
     }
 
-    def __init__(self, view: QListWidget, scale: float = 1.0) -> None:
+    def __init__(self, view: QListWidget, scale: float = 1.0, compact: bool = True) -> None:
         super().__init__(view)
         self._sc = 1.0
+        self._compact = bool(compact)
         self.set_scale(scale)
+
+    def set_compact(self, compact: bool) -> None:
+        self._compact = bool(compact)
 
     def set_scale(self, scale: float) -> None:
         self._sc = max(0.75, min(1.5, float(scale)))
-        self._title_font = velvet_body_font(14, self._sc, bold=True)
-        self._sub_font = velvet_body_font(11.5, self._sc, bold=False)
-        self._chip_font = p3r_italic_font(10.5, self._sc, heavy=True)
-        self._date_font = velvet_body_font(10.5, self._sc, bold=False)
+        self._title_font = velvet_body_font(13.5, self._sc, bold=True)
+        self._sub_font = velvet_body_font(11.0, self._sc, bold=False)
+        self._chip_font = p3r_italic_font(10.0, self._sc, heavy=True)
+        self._group_font = p3r_italic_font(12.5, self._sc, heavy=True)
+        self._date_font = velvet_body_font(10.0, self._sc, bold=False)
 
     def sizeHint(self, option, index) -> QSize:
+        kind = index.data(ROLE_ROW_KIND) or "file"
+        if kind == "group":
+            return QSize(220, sp(29, self._sc, 24))
+        if kind == "folder":
+            return QSize(220, sp(38, self._sc, 31))
         item = index.data(ROLE_ITEM_DICT)
         has_snip = bool(isinstance(item, dict) and item.get("snippet"))
-        h = sp(96 if has_snip else 80, self._sc, 66)
+        if self._compact:
+            h = sp(64 if has_snip else 48, self._sc, 40)
+        else:
+            h = sp(96 if has_snip else 80, self._sc, 66)
         return QSize(220, h)
 
-    def paint(self, painter: QPainter, option, index) -> None:
-        item = index.data(ROLE_ITEM_DICT)
-        if not isinstance(item, dict):
-            super().paint(painter, option, index)
-            return
-
+    def _paint_group_header(self, painter: QPainter, option, item: dict) -> None:
         sc = self._sc
-        r = QRectF(option.rect)
-        card = r.adjusted(3, 3, -5, -3)
-        pinned = bool(item.get("pinned"))
-        is_admin = bool(item.get("is_admin"))
+        r = QRectF(option.rect).adjusted(2, 4, -4, -2)
+        title = str(item.get("title") or "").upper()
+        count_txt = str(item.get("count") or "")
+        is_warn = bool(item.get("warn"))
+        accent = C_P3R_RED if is_warn else C_CYAN
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+
+        # Subtle slanted P3R section bar
+        bg = QLinearGradient(r.topLeft(), r.topRight())
+        bg.setColorAt(0.0, QColor(255, 30, 66, 52) if is_warn else QColor(22, 207, 251, 40))
+        bg.setColorAt(0.75, QColor(9, 34, 92, 120))
+        bg.setColorAt(1.0, QColor(9, 34, 92, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(bg)
+        painter.drawRect(r)
+
+        # Sharp slanted left P3R wedge
+        painter.setBrush(accent)
+        painter.drawPolygon(QPolygonF([
+            QPointF(r.left(), r.top()),
+            QPointF(r.left() + 8.0 * sc, r.top()),
+            QPointF(r.left() + 4.0 * sc, r.bottom()),
+            QPointF(r.left(), r.bottom()),
+        ]))
+
+        # Bottom thin glowing rule
+        painter.setPen(QPen(QColor(255, 30, 66, 120) if is_warn else QColor(22, 207, 251, 115), 1.1))
+        painter.drawLine(QPointF(r.left(), r.bottom()), QPointF(r.right(), r.bottom()))
+
+        # Section title
+        tx = r.left() + 14.0 * sc
+        painter.setFont(self._group_font)
+        painter.setPen(C_WHITE if is_warn else C_ICE)
+        fm = QFontMetrics(self._group_font)
+        pill_w = 34.0 * sc if count_txt else 0.0
+        tw = max(40.0, r.right() - tx - pill_w - 8.0 * sc)
+        painter.drawText(
+            QRectF(tx, r.top(), tw, r.height()),
+            Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignLeft.value,
+            fm.elidedText(title, Qt.TextElideMode.ElideRight, int(tw)),
+        )
+
+        # Right count badge
+        if count_txt:
+            cfm = QFontMetrics(self._chip_font)
+            pw = max(24.0 * sc, cfm.horizontalAdvance(count_txt) + 12.0 * sc)
+            ph = 17.0 * sc
+            pr = QRectF(r.right() - pw - 4.0 * sc, r.center().y() - ph * 0.5, pw, ph)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(C_P3R_RED if is_warn else C_NAVY)
+            painter.drawRoundedRect(pr, 2.5, 2.5)
+            painter.setPen(QPen(accent, 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(pr, 2.5, 2.5)
+            painter.setFont(self._chip_font)
+            painter.setPen(C_WHITE if is_warn else C_ICE)
+            painter.drawText(pr, Qt.AlignmentFlag.AlignCenter.value, count_txt)
+
+        painter.restore()
+
+    def _paint_folder_row(self, painter: QPainter, option, item: dict) -> None:
+        sc = self._sc
+        card = QRectF(option.rect).adjusted(3, 2, -5, -2)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
 
@@ -1905,7 +2124,82 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        ch = 7.0
+        ch = 6.0
+        poly = QPolygonF([
+            QPointF(card.left() + ch, card.top()),
+            QPointF(card.right(), card.top()),
+            QPointF(card.right(), card.bottom() - ch),
+            QPointF(card.right() - ch, card.bottom()),
+            QPointF(card.left(), card.bottom()),
+            QPointF(card.left(), card.top() + ch),
+        ])
+        bg = C_WHITE if selected else (QColor("#1445A8") if hovered else QColor("#0B2C74"))
+        bd = C_P3R_RED if selected else (C_CYAN if hovered else C_BORDER_HI)
+        painter.setBrush(bg)
+        painter.setPen(QPen(bd, 1.4 if (selected or hovered) else 1.0))
+        painter.drawPolygon(poly)
+
+        # Left cyan/red folder tab stripe
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(C_P3R_RED if selected else C_CYAN)
+        painter.drawRect(QRectF(card.left() + 1.0, card.top() + 5.0, 3.6, card.height() - 10.0))
+
+        x = card.left() + 12.0 * sc
+        ic = 15.0 * sc
+        draw_velvet_icon(painter, "folder", QRectF(x, card.center().y() - ic * 0.5, ic, ic), C_NAVY if selected else C_CYAN)
+        x += ic + 8.0 * sc
+
+        cnt = int(item.get("count") or 0)
+        cnt_txt = f"{cnt} file{'s' if cnt != 1 else ''}  ›"
+        cfm = QFontMetrics(self._chip_font)
+        cw = cfm.horizontalAdvance(cnt_txt) + 12.0 * sc
+        painter.setFont(self._chip_font)
+        painter.setPen(QColor("#103A86") if selected else C_SKY)
+        painter.drawText(
+            QRectF(card.right() - cw - 8.0 * sc, card.top(), cw, card.height()),
+            Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignRight.value,
+            cnt_txt,
+        )
+
+        tw = max(40.0, card.right() - x - cw - 12.0 * sc)
+        tfm = QFontMetrics(self._title_font)
+        painter.setFont(self._title_font)
+        painter.setPen(C_NAVY if selected else C_WHITE)
+        name = str(item.get("name") or "")
+        painter.drawText(
+            QRectF(x, card.top(), tw, card.height()),
+            Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignLeft.value,
+            tfm.elidedText(name, Qt.TextElideMode.ElideRight, int(tw)),
+        )
+        painter.restore()
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        item = index.data(ROLE_ITEM_DICT)
+        if not isinstance(item, dict):
+            super().paint(painter, option, index)
+            return
+        kind = index.data(ROLE_ROW_KIND) or "file"
+        if kind == "group":
+            self._paint_group_header(painter, option, item)
+            return
+        if kind == "folder":
+            self._paint_folder_row(painter, option, item)
+            return
+
+        sc = self._sc
+        r = QRectF(option.rect)
+        card = r.adjusted(3, 2 if self._compact else 3, -5, -2 if self._compact else -3)
+        pinned = bool(item.get("pinned"))
+        is_admin = bool(item.get("is_admin"))
+        is_messy = bool(item.get("is_messy"))
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+
+        ch = 5.5 if self._compact else 7.0
         poly = QPolygonF([
             QPointF(card.left() + ch, card.top()),
             QPointF(card.right(), card.top()),
@@ -1919,7 +2213,6 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
         clip.closeSubpath()
 
         if selected:
-            # Iconic P3R active item highlight: crisp PURE WHITE -> ICE CYAN with red slash!
             bg0, bg1, bd = C_WHITE, QColor("#DCF7FF"), C_CYAN
         elif hovered:
             bg0, bg1, bd = QColor("#123C96"), QColor("#0B276B"), C_CYAN
@@ -1936,7 +2229,6 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
         painter.setPen(Qt.PenStyle.NoPen)
 
         if selected:
-            # Signature P3R diagonal cyan sheen + bold crimson left cursor triangle!
             painter.setBrush(QColor(22, 207, 251, 38))
             painter.drawPolygon(QPolygonF([
                 QPointF(card.right() - 78.0, card.top()),
@@ -1947,20 +2239,19 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
             painter.setBrush(C_P3R_RED)
             painter.drawPolygon(QPolygonF([
                 QPointF(card.left(), card.top()),
-                QPointF(card.left() + 12.0 * sc, card.top()),
-                QPointF(card.left() + 5.5 * sc, card.bottom()),
+                QPointF(card.left() + 10.5 * sc, card.top()),
+                QPointF(card.left() + 5.0 * sc, card.bottom()),
                 QPointF(card.left(), card.bottom()),
             ]))
         elif pinned or hovered:
             painter.setBrush(C_AQUA if pinned else C_CYAN)
-            painter.drawRect(QRectF(card.left(), card.top(), 4.0, card.height()))
+            painter.drawRect(QRectF(card.left(), card.top(), 3.6, card.height()))
 
-        # Top glass edge glint
-        painter.setBrush(QColor(255, 255, 255, 36 if not selected else 140))
+        painter.setBrush(QColor(255, 255, 255, 32 if not selected else 140))
         painter.drawRect(QRectF(card.left() + 8, card.top() + 0.5, card.width() - 16, 1.0))
         painter.restore()
 
-        painter.setPen(QPen(bd, 1.6 if selected else 1.1))
+        painter.setPen(QPen(bd, 1.5 if selected else 1.0))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPolygon(poly)
 
@@ -1975,11 +2266,11 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
         if doc_kind == "office" and ext:
             k_lbl = ext.lstrip(".").upper()[:4]
 
-        x0 = card.left() + (15.0 if selected else 11.0) * sc
-        top_y = card.top() + 8.0 * sc
+        x0 = card.left() + (14.0 if selected else 10.0) * sc
+        top_y = card.top() + (5.0 if self._compact else 8.0) * sc
         cfm = QFontMetrics(self._chip_font)
-        kw = max(30.0 * sc, cfm.horizontalAdvance(k_lbl) + 11.0 * sc)
-        kh = 18.0 * sc
+        kw = max(28.0 * sc, cfm.horizontalAdvance(k_lbl) + 10.0 * sc)
+        kh = (16.5 if self._compact else 18.0) * sc
         k_rect = QRectF(x0, top_y, kw, kh)
         painter.setBrush(k_bg)
         painter.setPen(QPen(k_fg if not selected else k_bg, 0.9))
@@ -1988,10 +2279,45 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
         painter.setPen(k_fg)
         painter.drawText(k_rect, Qt.AlignmentFlag.AlignCenter.value, k_lbl)
 
-        # Title + optional P3R pin icon on far right
+        # Compact right-side quick badge (Course/Admin/Loose) + Pin + Date
+        date_txt = str(item.get("_date_str") or "")
+        dfm = QFontMetrics(self._date_font)
+        right_edge = card.right() - 8.0 * sc
+
+        if pinned:
+            draw_velvet_icon(
+                painter, "pin",
+                QRectF(right_edge - 14.0 * sc, top_y + 1.0, 14.0 * sc, 14.0 * sc),
+                C_P3R_RED if selected else C_AQUA,
+            )
+            right_edge -= 18.0 * sc
+
+        if self._compact:
+            # Show 1 crisp semantic pill on line 1 right side for instant scanning
+            pill_lbl, p_bg, p_fg = "", None, None
+            course = str(item.get("course") or "")
+            roman = str(item.get("_roman") or "")
+            if is_admin:
+                pill_lbl, p_bg, p_fg = "ADMIN", (C_P3R_RED if selected else QColor("#4D0F28")), (C_WHITE if selected else QColor("#FF99B0"))
+            elif is_messy:
+                pill_lbl, p_bg, p_fg = "LOOSE", (C_P3R_RED if selected else QColor("#4A1426")), (C_WHITE if selected else QColor("#FFA0B4"))
+            elif course:
+                tag_txt = f"{roman}·{course.upper()}" if roman else course.upper()
+                pill_lbl, p_bg, p_fg = tag_txt[:14], (C_NAVY if selected else QColor("#0E3C8F")), C_ICE
+            if pill_lbl and p_bg is not None and p_fg is not None:
+                pw = cfm.horizontalAdvance(pill_lbl) + 9.0 * sc
+                pr = QRectF(right_edge - pw, top_y + 0.5, pw, kh - 1.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(p_bg)
+                painter.drawRoundedRect(pr, 2.5, 2.5)
+                painter.setFont(self._chip_font)
+                painter.setPen(p_fg)
+                painter.drawText(pr, Qt.AlignmentFlag.AlignCenter.value, pill_lbl)
+                right_edge -= pw + 6.0 * sc
+
+        # Title
         title_x = k_rect.right() + 7.0 * sc
-        pin_space = 18.0 * sc if pinned else 0.0
-        title_w = max(40.0, card.right() - title_x - 10.0 * sc - pin_space)
+        title_w = max(40.0, right_edge - title_x - 4.0 * sc)
         tfm = QFontMetrics(self._title_font)
         painter.setFont(self._title_font)
         painter.setPen(C_NAVY if selected else C_WHITE)
@@ -2001,82 +2327,86 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
             Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignLeft.value,
             title_txt,
         )
-        if pinned:
-            draw_velvet_icon(
-                painter, "pin",
-                QRectF(card.right() - 22.0 * sc, top_y + 1.0, 15.0 * sc, 15.0 * sc),
-                C_P3R_RED if selected else C_AQUA,
-            )
 
-        # Middle line: folder path + optional FTS5 snippet
-        sub_y = top_y + kh + 4.0 * sc
+        # Line 2: folder path + size (+ right-aligned date in compact mode)
+        sub_y = top_y + kh + (2.5 if self._compact else 4.0) * sc
         sfm = QFontMetrics(self._sub_font)
         painter.setFont(self._sub_font)
         loc = str(item.get("folder_rel") or "(Vault Root)")
         size_str = str(item.get("_size_str") or "")
         sub_txt = f"{loc}  ·  {size_str}" if size_str else loc
+        date_w = (dfm.horizontalAdvance(date_txt) + 10.0) if date_txt else 0.0
         painter.setPen(QColor("#113A82") if selected else C_SUB)
-        max_sub_w = max(40.0, card.right() - x0 - 10.0 * sc)
+        max_sub_w = max(40.0, card.right() - x0 - (date_w + 10.0 * sc if self._compact else 10.0 * sc))
         painter.drawText(
             QPointF(x0, sub_y + sfm.ascent()),
             sfm.elidedText(sub_txt, Qt.TextElideMode.ElideRight, int(max_sub_w)),
         )
-
-        snip = str(item.get("snippet") or "").replace("\n", " ").strip()
-        if snip:
-            painter.setPen(QColor("#0A4A9E") if selected else C_ICE)
-            painter.drawText(
-                QPointF(x0, sub_y + sfm.height() + 2.0 + sfm.ascent()),
-                sfm.elidedText(f"↳ {snip}", Qt.TextElideMode.ElideRight, int(max_sub_w)),
-            )
-
-        # Bottom chip strip: Course/Roman pill, ADMIN pill, PARA, #tag, Drive SYNCED + Date right-aligned
-        ch_h = 16.5 * sc
-        by = card.bottom() - ch_h - 6.0 * sc
-        date_txt = str(item.get("_date_str") or "")
-        dfm = QFontMetrics(self._date_font)
-        date_w = (dfm.horizontalAdvance(date_txt) + 10.0) if date_txt else 0.0
-        max_chip_x = card.right() - date_w - 8.0 * sc
-
-        cx = x0
-        chips: list[tuple[str, QColor, QColor]] = []
-        roman = str(item.get("_roman") or "")
-        course = str(item.get("course") or "")
-        if roman and course:
-            chips.append((f"{roman} · {course.upper()}", C_NAVY if selected else QColor("#0E3C8F"), C_ICE))
-        elif course:
-            chips.append((course.upper(), C_NAVY if selected else QColor("#0E3C8F"), C_ICE))
-        if is_admin:
-            chips.append(("ADMIN", C_P3R_RED if selected else QColor("#4D0F28"), C_WHITE if selected else QColor("#FF99B0")))
-        if item.get("para_bucket"):
-            chips.append((str(item["para_bucket"]).upper(), QColor("#154BB8") if selected else QColor("#12398A"), C_WHITE))
-        tags = item.get("tags") or []
-        if tags:
-            chips.append((f"#{tags[0]}", QColor("#0C3575") if selected else QColor("#0B355C"), C_AQUA))
-        if item.get("sync_status") == "synced":
-            chips.append(("SYNCED", QColor("#0B4F4A") if selected else C_MINT_BG, C_WHITE if selected else C_MINT))
-
-        painter.setFont(self._chip_font)
-        for label, bg_c, fg_c in chips:
-            cw = cfm.horizontalAdvance(label) + 10.0 * sc
-            if cx + cw > max_chip_x:
-                break
-            pill = QRectF(cx, by, cw, ch_h)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(bg_c)
-            painter.drawRoundedRect(pill, 2.5, 2.5)
-            painter.setPen(fg_c)
-            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter.value, label)
-            cx = pill.right() + 4.5 * sc
-
-        if date_txt:
+        if self._compact and date_txt:
             painter.setFont(self._date_font)
             painter.setPen(QColor("#1E4E96") if selected else C_MUTED)
             painter.drawText(
-                QRectF(cx, by, max(0.0, card.right() - cx - 8.0 * sc), ch_h),
+                QRectF(card.right() - date_w - 8.0 * sc, sub_y, date_w, sfm.height()),
                 Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignRight.value,
                 date_txt,
             )
+
+        snip = str(item.get("snippet") or "").replace("\n", " ").strip()
+        if snip:
+            painter.setFont(self._sub_font)
+            painter.setPen(QColor("#0A4A9E") if selected else C_ICE)
+            painter.drawText(
+                QPointF(x0, sub_y + sfm.height() + 2.0 + sfm.ascent()),
+                sfm.elidedText(f"↳ {snip}", Qt.TextElideMode.ElideRight, int(max(40.0, card.right() - x0 - 10.0 * sc))),
+            )
+
+        if not self._compact:
+            # Full Card Mode bottom chip strip
+            ch_h = 16.5 * sc
+            by = card.bottom() - ch_h - 6.0 * sc
+            max_chip_x = card.right() - date_w - 8.0 * sc
+
+            cx = x0
+            chips: list[tuple[str, QColor, QColor]] = []
+            roman = str(item.get("_roman") or "")
+            course = str(item.get("course") or "")
+            if roman and course:
+                chips.append((f"{roman} · {course.upper()}", C_NAVY if selected else QColor("#0E3C8F"), C_ICE))
+            elif course:
+                chips.append((course.upper(), C_NAVY if selected else QColor("#0E3C8F"), C_ICE))
+            if is_admin:
+                chips.append(("ADMIN", C_P3R_RED if selected else QColor("#4D0F28"), C_WHITE if selected else QColor("#FF99B0")))
+            elif is_messy:
+                chips.append(("LOOSE", C_P3R_RED if selected else QColor("#4A1426"), C_WHITE if selected else QColor("#FFA0B4")))
+            if item.get("para_bucket"):
+                chips.append((str(item["para_bucket"]).upper(), QColor("#154BB8") if selected else QColor("#12398A"), C_WHITE))
+            tags = item.get("tags") or []
+            if tags:
+                chips.append((f"#{tags[0]}", QColor("#0C3575") if selected else QColor("#0B355C"), C_AQUA))
+            if item.get("sync_status") == "synced":
+                chips.append(("SYNCED", QColor("#0B4F4A") if selected else C_MINT_BG, C_WHITE if selected else C_MINT))
+
+            painter.setFont(self._chip_font)
+            for label, bg_c, fg_c in chips:
+                cw = cfm.horizontalAdvance(label) + 10.0 * sc
+                if cx + cw > max_chip_x:
+                    break
+                pill = QRectF(cx, by, cw, ch_h)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(bg_c)
+                painter.drawRoundedRect(pill, 2.5, 2.5)
+                painter.setPen(fg_c)
+                painter.drawText(pill, Qt.AlignmentFlag.AlignCenter.value, label)
+                cx = pill.right() + 4.5 * sc
+
+            if date_txt:
+                painter.setFont(self._date_font)
+                painter.setPen(QColor("#1E4E96") if selected else C_MUTED)
+                painter.drawText(
+                    QRectF(cx, by, max(0.0, card.right() - cx - 8.0 * sc), ch_h),
+                    Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignRight.value,
+                    date_txt,
+                )
 
         painter.restore()
 
