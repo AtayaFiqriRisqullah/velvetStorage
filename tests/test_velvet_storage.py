@@ -186,6 +186,9 @@ class _FakeDriveService:
                 svc.items[fileId]["modifiedTime"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                 return _FakeReq(dict(svc.items[fileId]))
 
+            def export_media(self, fileId="", mimeType=""):
+                return self.get_media(fileId)
+
             def get_media(self, fileId=""):
                 raw = svc.blobs[fileId]
 
@@ -435,6 +438,38 @@ class VelvetCoreTests(unittest.TestCase):
         rep_back = indexer.scan_vault(self.vault, self.db, file_filter_profile="academic_docs")
         self.assertIsNone(self.db.get_file("Semester_3/AI/A_Star.py"))
         self.assertGreaterEqual(rep_back.removed_stale, 10)
+
+    def test_drive_browser_lists_folders_first_and_downloads_files(self) -> None:
+        svc = _FakeDriveService()
+        top = drive_sync.create_drive_folder(svc, "Kuliah", "root").id
+        drive_sync.create_drive_folder(svc, "Zeta", top)
+        drive_sync.create_drive_folder(svc, "alpha", top)
+        drive_sync.create_drive_folder(svc, ".velvet", top)
+        fid = svc.add_file("Modul.pdf", top, b"%PDF-1.4 fake")
+        svc.items[fid]["mimeType"] = "application/pdf"
+        gdoc = svc.add_file("Catatan", top, b"%PDF exported")
+        svc.items[gdoc]["mimeType"] = "application/vnd.google-apps.document"
+
+        entries = drive_sync.list_drive_folder_contents(svc, top, rel_prefix="Semester 1")
+        names = [e.name for e in entries]
+        self.assertEqual(names, ["alpha", "Zeta", "Catatan", "Modul.pdf"])  # folders first, A-Z
+        self.assertNotIn(".velvet", names)
+        self.assertEqual(entries[3].rel_path, "Semester 1/Modul.pdf")
+        self.assertTrue(entries[3].is_pdf)
+        self.assertTrue(entries[2].is_exportable_google_doc)
+        self.assertEqual(entries[2].local_name, "Catatan.pdf")
+
+        with_hidden = drive_sync.list_drive_folder_contents(svc, top, include_hidden=True)
+        self.assertIn(".velvet", [e.name for e in with_hidden])
+
+        dest = self.base / "dl" / "Modul.pdf"
+        out = drive_sync.download_drive_file_by_id(svc, fid, dest)
+        self.assertEqual(out.read_bytes(), b"%PDF-1.4 fake")
+        self.assertFalse(list(dest.parent.glob("*.tmp")))
+
+        dest2 = self.base / "dl" / "Catatan.pdf"
+        drive_sync.download_drive_file_by_id(svc, gdoc, dest2, export_mime="application/pdf")
+        self.assertEqual(dest2.read_bytes(), b"%PDF exported")
 
     def test_google_drive_folder_picker_and_two_way_conflict_safe_sync(self) -> None:
         svc = _FakeDriveService()
@@ -842,6 +877,18 @@ class VelvetCoreTests(unittest.TestCase):
         win.db.touch_opened("Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf")
         win._refresh_all_views()
         app.processEvents()
+
+        # Google Drive tab: not connected -> clean empty state, full-width page, then restore
+        self.assertIn("drive", win._nav_buttons)
+        win._show_drive_browser()
+        app.processEvents()
+        self.assertEqual(win.detail_stack.currentIndex(), 4)
+        self.assertTrue(win.list_panel.isHidden())
+        self.assertFalse(win.drive_page.empty_card.isHidden())
+        win._select_view("all")
+        app.processEvents()
+        self.assertNotEqual(win.detail_stack.currentIndex(), 4)
+        self.assertFalse(win.list_panel.isHidden())
 
         # Verify Guided Home Hub ("Beranda") auto-shows with skipped code count & zero coding noise!
         self.assertEqual(win.detail_stack.currentIndex(), 3)

@@ -61,27 +61,33 @@ class OAuthLoopbackFlowTest {
     }
 
     @Test
-    fun awaitAuthorizationCode_ignoresFaviconAndExtractsCodeAndReturnsDeepLinkHtml() {
-        val loopback = InetAddress.getByName("127.0.0.1")
-        ServerSocket(0, 4, loopback).use { server ->
-            server.soTimeout = 10_000
-            val port = server.localPort
-            val expectedState = "nonce-velvet-777"
+    fun startSession_bindsExplicitIpv4LoopbackAndAcceptsCallback() {
+        val creds = OAuthClientCredentials(
+            clientId = "123.apps.googleusercontent.com",
+            clientSecret = "sec",
+        )
+        OAuthLoopbackFlow.startSession(client = creds, timeoutMs = 10_000).use { session ->
+            assertEquals("127.0.0.1", session.serverSocket.inetAddress.hostAddress)
+            assertTrue(session.redirectUri.startsWith("http://127.0.0.1:"))
+            assertTrue(session.redirectUri.endsWith("/callback"))
+            assertTrue(session.authUrl.contains("127.0.0.1"))
 
             val exec = Executors.newSingleThreadExecutor()
             try {
                 val future = exec.submit<String> {
-                    OAuthLoopbackFlow.awaitAuthorizationCode(server, expectedState)
+                    OAuthLoopbackFlow.awaitAuthorizationCode(session.serverSocket, session.expectedState)
                 }
 
                 // 1. Simulate Chrome probing /favicon.ico first (must be skipped cleanly!)
-                val favConn = (URL("http://127.0.0.1:$port/favicon.ico").openConnection() as HttpURLConnection)
+                val favConn = (URL("http://127.0.0.1:${session.serverSocket.localPort}/favicon.ico")
+                    .openConnection() as HttpURLConnection)
                 assertEquals(404, favConn.responseCode)
                 favConn.disconnect()
 
                 // 2. Simulate Google redirecting to /callback?code=...&state=...
-                val cbConn = (URL("http://127.0.0.1:$port/callback?code=4%2F0AQ_test_code&state=$expectedState")
-                    .openConnection() as HttpURLConnection)
+                val cbConn = (URL(
+                    "${session.redirectUri}?code=4%2F0AQ_test_code&state=${session.expectedState}"
+                ).openConnection() as HttpURLConnection)
                 assertEquals(200, cbConn.responseCode)
                 val html = cbConn.inputStream.bufferedReader().readText()
                 assertTrue(html.contains("velvetnotes://oauth-done"))
@@ -92,5 +98,35 @@ class OAuthLoopbackFlowTest {
                 exec.shutdownNow()
             }
         }
+    }
+
+    @Test
+    fun extractCodeFromCallbackInput_handlesFullUrlQueryBareCodeAndErrors() {
+        val fullUrl = "http://127.0.0.1:45123/callback?state=st-99&code=4%2F0AQ_manual_code&scope=drive"
+        assertEquals(
+            "4/0AQ_manual_code",
+            OAuthLoopbackFlow.extractCodeFromCallbackInput(fullUrl, expectedState = "st-99").getOrThrow(),
+        )
+
+        val queryOnly = "code=4%2F0AQ_query_code&state=st-99"
+        assertEquals(
+            "4/0AQ_query_code",
+            OAuthLoopbackFlow.extractCodeFromCallbackInput(queryOnly, expectedState = "st-99").getOrThrow(),
+        )
+
+        val bareCode = "4/0AQ_bare_authorization_code_12345"
+        assertEquals(
+            bareCode,
+            OAuthLoopbackFlow.extractCodeFromCallbackInput(bareCode, expectedState = "st-99").getOrThrow(),
+        )
+
+        val wrongState = OAuthLoopbackFlow.extractCodeFromCallbackInput(fullUrl, expectedState = "other-state")
+        assertTrue(wrongState.isFailure)
+
+        val denied = OAuthLoopbackFlow.extractCodeFromCallbackInput(
+            "http://127.0.0.1:45123/callback?error=access_denied&state=st-99",
+            expectedState = "st-99",
+        )
+        assertTrue(denied.isFailure)
     }
 }

@@ -58,13 +58,10 @@ class GoogleAuthHelper(
     }
 
     /**
-     * Runs the interactive browser OAuth2 PKCE login using the imported `credentials.json`,
-     * persists access + refresh tokens, and loads the user's Google email/display name.
+     * Starts an IPv4 `127.0.0.1` loopback OAuth2 PKCE session using the imported
+     * `credentials.json` so the caller can open [PendingOAuthSession.authUrl] in Chrome Custom Tabs.
      */
-    suspend fun signInViaBrowser(
-        onOpenBrowser: (authUrl: String) -> Unit,
-        foregroundState: kotlinx.coroutines.flow.StateFlow<Boolean>? = null,
-    ): Result<DriveAccountInfo> = runCatching {
+    fun createBrowserSession(): Result<PendingOAuthSession> = runCatching {
         val current = settingsStore.current()
         require(current.oauthClientId.isNotBlank()) {
             "Import file credentials.json (sama seperti di Windows) atau isi Client ID terlebih dahulu."
@@ -73,11 +70,50 @@ class GoogleAuthHelper(
             clientId = current.oauthClientId,
             clientSecret = current.oauthClientSecret,
         )
-        val tokens = OAuthLoopbackFlow.runInteractiveLogin(
-            client = creds,
-            onOpenBrowser = onOpenBrowser,
+        OAuthLoopbackFlow.startSession(client = creds)
+    }
+
+    /**
+     * Waits for the IPv4 `127.0.0.1` callback on [session], exchanges the authorization code
+     * for access + refresh tokens, persists them, and loads the Google account info.
+     */
+    suspend fun completeBrowserSessionFromLoopback(
+        session: PendingOAuthSession,
+        foregroundState: kotlinx.coroutines.flow.StateFlow<Boolean>? = null,
+        onCodeReceived: () -> Unit = {},
+    ): Result<DriveAccountInfo> = runCatching {
+        val tokens = OAuthLoopbackFlow.awaitAndExchangeSession(
+            session = session,
             foregroundState = foregroundState,
+            onCodeReceived = onCodeReceived,
         )
+        persistTokensAndLoadAccount(tokens)
+    }
+
+    /**
+     * Failsafe completion path: parses the authorization code from a callback URL pasted by the
+     * user (`http://127.0.0.1:.../callback?code=...`), closes the loopback socket, exchanges the
+     * code with the active session's PKCE verifier + redirectUri, and saves the Google account.
+     */
+    suspend fun completeBrowserSessionFromManualUrl(
+        session: PendingOAuthSession,
+        rawInput: String,
+    ): Result<DriveAccountInfo> = runCatching {
+        val code = OAuthLoopbackFlow.extractCodeFromCallbackInput(
+            rawInput = rawInput,
+            expectedState = session.expectedState,
+        ).getOrThrow()
+        session.close()
+        val tokens = OAuthLoopbackFlow.exchangeCodeForTokensWithRetry(
+            client = session.client,
+            code = code,
+            redirectUri = session.redirectUri,
+            codeVerifier = session.codeVerifier,
+        )
+        persistTokensAndLoadAccount(tokens)
+    }
+
+    private suspend fun persistTokensAndLoadAccount(tokens: OAuthTokenPair): DriveAccountInfo {
         settingsStore.update {
             it.copy(
                 oauthAccessToken = tokens.accessToken,
@@ -100,7 +136,7 @@ class GoogleAuthHelper(
                 )
             }
         }
-        acct
+        return acct
     }
 
     @Suppress("DEPRECATION")

@@ -16,10 +16,12 @@ import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedReader
+import java.io.Closeable
 import java.io.IOException
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -46,6 +48,19 @@ data class OAuthTokenPair(
     val expiresAtMs: Long,
 )
 
+class PendingOAuthSession(
+    val client: OAuthClientCredentials,
+    val redirectUri: String,
+    val codeVerifier: String,
+    val expectedState: String,
+    val authUrl: String,
+    internal val serverSocket: ServerSocket,
+) : Closeable {
+    override fun close() {
+        runCatching { serverSocket.close() }
+    }
+}
+
 @Serializable
 private data class OAuthTokenResponseDto(
     @SerialName("access_token")
@@ -62,8 +77,14 @@ private data class OAuthTokenResponseDto(
 /**
  * Pure-Kotlin RFC 8252 Browser OAuth2 + PKCE (S256) Loopback Flow for Google Drive.
  *
- * Works with the EXACT SAME Desktop `credentials.json` file used by Velvet Storage Windows —
- * completely bypassing Android Play Services SHA-1 keystore matching (eliminates error `:10`!).
+ * Key Android / Xiaomi HyperOS hardening:
+ * - Explicitly binds to IPv4 `127.0.0.1` via `InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))`
+ *   (zero DNS lookup AND avoids Android dual-stack IPv6 `::1` binding that caused
+ *   `127.0.0.1 ERR_CONNECTION_REFUSED`!).
+ * - Works seamlessly with Chrome Custom Tabs (keeps Velvet Notes in the same foreground task so
+ *   HyperOS doesn't kill the socket or block DNS).
+ * - Exposes [extractCodeFromCallbackInput] so the user can also paste the callback URL from
+ *   the browser address bar as a 100% reliable failsafe on strict VPNs/ROMs.
  */
 object OAuthLoopbackFlow {
 
@@ -72,6 +93,8 @@ object OAuthLoopbackFlow {
     }
 
     private val secureRandom = SecureRandom()
+
+    fun ipv4LoopbackAddress(): InetAddress = InetAddress.getByAddress("127.0.0.1", byteArrayOf(127, 0, 0, 1))
 
     /**
      * Parses a Google Cloud `credentials.json` (`{"installed": {...}}` or `{"web": {...}}`).
@@ -153,12 +176,49 @@ object OAuthLoopbackFlow {
     fun parseCallbackQuery(requestLine: String): Pair<String, Map<String, String>> {
         val parts = requestLine.trim().split(' ')
         val target = parts.getOrNull(1).orEmpty()
+        return parsePathAndQuery(target)
+    }
+
+    /**
+     * Extracts an OAuth `code` from either:
+     * - Full pasted callback URL (`http://127.0.0.1:45123/callback?state=...&code=4/0A...&scope=...`)
+     * - Raw query string (`code=4/0A...&state=...`)
+     * - Bare authorization code (`4/0A...`)
+     */
+    fun extractCodeFromCallbackInput(rawInput: String, expectedState: String? = null): Result<String> = runCatching {
+        val trimmed = rawInput.trim()
+        require(trimmed.isNotBlank()) { "URL / kode callback kosong." }
+
+        if (trimmed.contains("code=") || trimmed.contains("error=")) {
+            val (_, params) = parsePathAndQuery(trimmed)
+            val err = params["error"]
+            if (!err.isNullOrBlank()) {
+                throw IllegalArgumentException("Google mengembalikan error: $err")
+            }
+            val state = params["state"]
+            if (!expectedState.isNullOrBlank() && !state.isNullOrBlank() && state != expectedState) {
+                throw IllegalArgumentException("State OAuth tidak cocok dengan sesi login saat ini. Coba ulangi Login via Browser.")
+            }
+            val code = params["code"]?.trim().orEmpty()
+            require(code.isNotBlank()) { "Parameter 'code' tidak ditemukan pada URL yang ditempel." }
+            return@runCatching code
+        }
+
+        // Bare code fallback (Google OAuth codes typically start with `4/`)
+        require(trimmed.length >= 12 && !trimmed.contains(' ')) {
+            "Tempel seluruh URL dari address bar browser (yang berisi ?code=...) setelah menekan Izinkan."
+        }
+        trimmed
+    }
+
+    private fun parsePathAndQuery(target: String): Pair<String, Map<String, String>> {
         val qIdx = target.indexOf('?')
         val path = if (qIdx >= 0) target.substring(0, qIdx) else target
-        val rawQuery = if (qIdx >= 0) target.substring(qIdx + 1) else ""
+        val rawQuery = if (qIdx >= 0) target.substring(qIdx + 1) else target
+        val cleanQuery = rawQuery.substringBefore('#')
         val map = linkedMapOf<String, String>()
-        if (rawQuery.isNotBlank()) {
-            for (pair in rawQuery.split('&')) {
+        if (cleanQuery.isNotBlank()) {
+            for (pair in cleanQuery.split('&')) {
                 if (pair.isBlank()) continue
                 val eq = pair.indexOf('=')
                 if (eq > 0) {
@@ -172,59 +232,62 @@ object OAuthLoopbackFlow {
     }
 
     /**
-     * Opens a temporary loopback listener on `127.0.0.1:<randomPort>`, invokes [onOpenBrowser]
-     * with the Google OAuth2 authorization URL, waits for Google's redirect, waits for the app
-     * to return to the foreground (critical on Xiaomi HyperOS / Android 12+ where background
-     * UIDs get `UnknownHostException: Unable to resolve host`), and exchanges the authorization
-     * code for an access + refresh token pair with automatic DNS-thaw retries.
+     * Opens a real IPv4 `127.0.0.1:<ephemeralPort>` loopback socket and constructs a
+     * [PendingOAuthSession] ready to be launched in Chrome Custom Tabs.
      */
-    suspend fun runInteractiveLogin(
+    fun startSession(
         client: OAuthClientCredentials,
-        onOpenBrowser: (authUrl: String) -> Unit,
-        foregroundState: StateFlow<Boolean>? = null,
-        httpClient: OkHttpClient = DriveRestClient.defaultHttpClient(),
-        timeoutMs: Int = 180_000,
-    ): OAuthTokenPair = withContext(Dispatchers.IO) {
+        timeoutMs: Int = 240_000,
+    ): PendingOAuthSession {
         val verifier = generateCodeVerifier()
         val challenge = computeS256Challenge(verifier)
         val expectedState = generateState()
 
-        val loopbackAddr = InetAddress.getLoopbackAddress()
-        ServerSocket(0, 4, loopbackAddr).use { server ->
-            server.soTimeout = timeoutMs
-            val port = server.localPort
-            val redirectUri = "http://127.0.0.1:$port/callback"
-            val authUrl = buildAuthorizationUrl(
-                client = client,
-                redirectUri = redirectUri,
-                codeChallenge = challenge,
-                state = expectedState,
-            )
-
-            withContext(Dispatchers.Main) {
-                onOpenBrowser(authUrl)
-            }
-
-            val authCode = awaitAuthorizationCode(server, expectedState)
-
-            // Wait until Velvet Notes returns to the foreground so Xiaomi HyperOS / Android
-            // unlocks DNS resolution for this app's UID (prevents `Unable to resolve host`!).
-            if (foregroundState != null && !foregroundState.value) {
-                withTimeoutOrNull(20_000L) {
-                    foregroundState.first { it }
-                }
-                // Brief grace period for HyperOS UID network firewall to unfreeze DNS
-                delay(350L)
-            }
-
-            exchangeCodeForTokensWithRetry(
-                client = client,
-                code = authCode,
-                redirectUri = redirectUri,
-                codeVerifier = verifier,
-                httpClient = httpClient,
-            )
+        val server = ServerSocket(0, 8, ipv4LoopbackAddress()).apply {
+            reuseAddress = true
+            soTimeout = timeoutMs
         }
+        val port = server.localPort
+        val redirectUri = "http://127.0.0.1:$port/callback"
+        val authUrl = buildAuthorizationUrl(
+            client = client,
+            redirectUri = redirectUri,
+            codeChallenge = challenge,
+            state = expectedState,
+        )
+        return PendingOAuthSession(
+            client = client,
+            redirectUri = redirectUri,
+            codeVerifier = verifier,
+            expectedState = expectedState,
+            authUrl = authUrl,
+            serverSocket = server,
+        )
+    }
+
+    suspend fun awaitAndExchangeSession(
+        session: PendingOAuthSession,
+        foregroundState: StateFlow<Boolean>? = null,
+        onCodeReceived: () -> Unit = {},
+        httpClient: OkHttpClient = DriveRestClient.defaultHttpClient(),
+    ): OAuthTokenPair = withContext(Dispatchers.IO) {
+        val authCode = session.use { active ->
+            awaitAuthorizationCode(active.serverSocket, active.expectedState)
+        }
+        onCodeReceived()
+        if (foregroundState != null && !foregroundState.value) {
+            withTimeoutOrNull(12_000L) {
+                foregroundState.first { it }
+            }
+            delay(250L)
+        }
+        exchangeCodeForTokensWithRetry(
+            client = session.client,
+            code = authCode,
+            redirectUri = session.redirectUri,
+            codeVerifier = session.codeVerifier,
+            httpClient = httpClient,
+        )
     }
 
     suspend fun exchangeCodeForTokensWithRetry(
@@ -234,11 +297,11 @@ object OAuthLoopbackFlow {
         codeVerifier: String,
         httpClient: OkHttpClient = DriveRestClient.defaultHttpClient(),
         maxAttempts: Int = 5,
-    ): OAuthTokenPair {
+    ): OAuthTokenPair = withContext(Dispatchers.IO) {
         var lastDnsError: java.net.UnknownHostException? = null
         for (attempt in 1..maxAttempts) {
             try {
-                return exchangeCodeForTokens(
+                return@withContext exchangeCodeForTokens(
                     client = client,
                     code = code,
                     redirectUri = redirectUri,
@@ -253,8 +316,8 @@ object OAuthLoopbackFlow {
             }
         }
         throw IOException(
-            "Gagal menghubungi server Google (DNS tidak tersedia: ${lastDnsError?.message}). " +
-                "Pastikan internet aktif dan matikan pembatasan jaringan latar belakang untuk Velvet Notes di Pengaturan Android.",
+            "Gagal menghubungi server Google (DNS: ${lastDnsError?.message}). " +
+                "Periksa koneksi internet tablet dan matikan penghemat baterai ketat untuk Velvet Notes.",
             lastDnsError,
         )
     }
@@ -265,21 +328,21 @@ object OAuthLoopbackFlow {
             val socket = try {
                 server.accept()
             } catch (_: SocketTimeoutException) {
-                throw IOException("Waktu login habis (timeout). Silakan coba tekan Login via Browser lagi.")
+                throw IOException("Waktu login habis (timeout). Silakan tekan Login via Browser lagi.")
+            } catch (_: SocketException) {
+                throw IOException("Sesi login dibatalkan.")
             }
 
             socket.use { conn ->
                 conn.soTimeout = 10_000
                 val reader = BufferedReader(InputStreamReader(conn.getInputStream(), Charsets.UTF_8))
                 val requestLine = reader.readLine().orEmpty()
-                // Drain HTTP headers
                 while (true) {
                     val line = reader.readLine()
                     if (line.isNullOrEmpty()) break
                 }
 
                 val (path, params) = parseCallbackQuery(requestLine)
-                // Ignore browser favicon probes
                 if (path == "/favicon.ico") {
                     writeHttpResponse(conn, 404, "text/plain", "Not Found")
                     return@use
@@ -323,7 +386,7 @@ object OAuthLoopbackFlow {
                     buildResultHtml(
                         success = true,
                         title = "Login Google Drive Berhasil!",
-                        detail = "Velvet Notes sedang menyambungkan akunmu. Jika tidak otomatis kembali, ketuk tombol di bawah.",
+                        detail = "Velvet Notes sedang menyambungkan akunmu. Tutup tab ini atau ketuk tombol di bawah.",
                     ),
                 )
                 return code

@@ -257,6 +257,124 @@ def create_drive_folder(service, name: str, parent_id: str = "root") -> DriveFol
 
 
 # ---------------------------------------------------------------------------
+# Live Drive Folder Browser (folders + files) for the "Google Drive" tab
+# ---------------------------------------------------------------------------
+GOOGLE_DOC_EXPORTS: dict[str, tuple[str, str]] = {
+    "application/vnd.google-apps.document": ("application/pdf", ".pdf"),
+    "application/vnd.google-apps.presentation": ("application/pdf", ".pdf"),
+    "application/vnd.google-apps.spreadsheet": ("application/pdf", ".pdf"),
+    "application/vnd.google-apps.drawing": ("application/pdf", ".pdf"),
+}
+
+
+@dataclass
+class DriveBrowserEntry:
+    id: str
+    name: str
+    rel_path: str
+    mime_type: str = ""
+    is_folder: bool = False
+    size: int = 0
+    modified_time: str = ""
+    md5: str = ""
+
+    @property
+    def is_exportable_google_doc(self) -> bool:
+        return self.mime_type in GOOGLE_DOC_EXPORTS
+
+    @property
+    def export_mime(self) -> str:
+        return GOOGLE_DOC_EXPORTS.get(self.mime_type, ("", ""))[0]
+
+    @property
+    def local_name(self) -> str:
+        """File name to use on disk (Google Docs are exported as .pdf)."""
+        if self.is_exportable_google_doc:
+            ext = GOOGLE_DOC_EXPORTS[self.mime_type][1]
+            return self.name if self.name.lower().endswith(ext) else self.name + ext
+        return self.name
+
+    @property
+    def is_pdf(self) -> bool:
+        return self.mime_type == "application/pdf" or self.local_name.lower().endswith(".pdf")
+
+    @property
+    def is_native_google_file(self) -> bool:
+        return self.mime_type.startswith("application/vnd.google-apps.") and not self.is_folder \
+            and not self.is_exportable_google_doc
+
+
+def list_drive_folder_contents(
+    service,
+    folder_id: str = "root",
+    rel_prefix: str = "",
+    include_hidden: bool = False,
+) -> list[DriveBrowserEntry]:
+    """List folders AND files inside `folder_id` (folders first, then name A-Z)."""
+    pid = _escape_drive_query(folder_id or "root")
+    q = f"'{pid}' in parents and trashed = false"
+    prefix = rel_prefix.strip("/")
+    entries: list[DriveBrowserEntry] = []
+    page_token = None
+    for _ in range(20):  # bounded pagination
+        resp = service.files().list(
+            q=q,
+            spaces="drive",
+            fields="nextPageToken, files(id, name, mimeType, size, modifiedTime, md5Checksum)",
+            pageSize=200,
+            pageToken=page_token,
+        ).execute()
+        for f in resp.get("files") or []:
+            name = str(f.get("name") or "(Untitled)")
+            if not include_hidden and name.startswith("."):
+                continue
+            mime = str(f.get("mimeType") or "")
+            entries.append(DriveBrowserEntry(
+                id=str(f.get("id") or ""),
+                name=name,
+                rel_path=f"{prefix}/{name}" if prefix else name,
+                mime_type=mime,
+                is_folder=(mime == FOLDER_MIME),
+                size=int(f.get("size") or 0),
+                modified_time=str(f.get("modifiedTime") or ""),
+                md5=str(f.get("md5Checksum") or ""),
+            ))
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            break
+    entries.sort(key=lambda e: (not e.is_folder, e.name.lower()))
+    return entries
+
+
+def download_drive_file_by_id(service, file_id: str, dest_path: Path, export_mime: str = "") -> Path:
+    """Download (or export, for Google Docs) a single Drive file atomically to `dest_path`."""
+    from googleapiclient.http import MediaIoBaseDownload
+
+    dest_path = Path(dest_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_name(dest_path.name + ".velvet_dl.tmp")
+    if export_mime:
+        request = service.files().export_media(fileId=file_id, mimeType=export_mime)
+    else:
+        request = service.files().get_media(fileId=file_id)
+    try:
+        with io.FileIO(str(tmp_path), "wb") as fh:
+            downloader = MediaIoBaseDownload(fh, request, chunksize=1024 * 1024)
+            done = False
+            while not done:
+                _, done = downloader.next_chunk()
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    return dest_path
+
+
+# ---------------------------------------------------------------------------
 # Incremental Sync Engine (MD5-verified, conflict-safe, injectable service)
 # ---------------------------------------------------------------------------
 _GLOBAL_SYNC_LOCK = threading.Lock()

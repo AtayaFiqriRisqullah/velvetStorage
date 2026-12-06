@@ -50,6 +50,7 @@ import app_paths
 import audio_manager
 import auto_organizer
 import drive_sync
+from drive_browser import DriveBrowserPage
 import morgana_bridge
 from indexer import (
     IMAGE_EXTENSIONS,
@@ -385,10 +386,13 @@ class VelvetMainWindow(QMainWindow):
             ("all", "Semua Dokumen", "folder"),
             ("loose", "Perlu Dirapikan", "sort"),
             ("important", "Dokumen Penting", "pin"),
+            ("drive", "Google Drive", "cloud"),
         )):
             btn = VelvetNavButton(label, icon=icon, scale=self.ui_scale, color_index=idx)
             if key == "home":
                 btn.clicked.connect(self._show_command_hub)
+            elif key == "drive":
+                btn.clicked.connect(self._show_drive_browser)
             else:
                 btn.clicked.connect(lambda _=False, k=key: self._select_view(k))
             r_lay.addWidget(btn)
@@ -570,6 +574,8 @@ class VelvetMainWindow(QMainWindow):
         self._build_note_editor_page()
         self._build_inspector_page()
         self._build_command_hub_page()
+        self._build_drive_browser_page()
+        self.detail_stack.currentChanged.connect(self._on_detail_page_changed)
         d_lay.addWidget(self.detail_stack, 1)
         self.splitter.addWidget(self.detail_panel)
 
@@ -846,6 +852,58 @@ class VelvetMainWindow(QMainWindow):
         self.command_hub.auto_sort_requested.connect(lambda: self._open_auto_sort_dialog())
         self.command_hub.choose_vault_requested.connect(self._choose_vault_folder)
         self.detail_stack.addWidget(self.command_hub)  # index 3
+
+    def _build_drive_browser_page(self) -> None:
+        self._prev_detail_index = 3
+        self.drive_page = DriveBrowserPage(self.settings, self.data_dir, self.ui_scale)
+        self.drive_page.connect_requested.connect(self._open_drive_dialog)
+        self.drive_page.settings_requested.connect(self._open_drive_dialog)
+        self.drive_page.sync_requested.connect(self._drive_page_sync)
+        self.drive_page.open_in_vault_requested.connect(self._drive_page_open_in_vault)
+        self.drive_page.open_external_requested.connect(self._drive_page_open_external)
+        self.drive_page.status_message.connect(lambda msg, tone: self.notify(msg, tone=tone))
+        self.detail_stack.addWidget(self.drive_page)  # index 4
+
+    def _on_detail_page_changed(self, idx: int) -> None:
+        # Google Drive tab uses the full width (explorer list hidden); restore it elsewhere.
+        self.list_panel.setVisible(idx != 4)
+
+    def _show_drive_browser(self) -> None:
+        self._save_active_note()
+        self._save_margin_note()
+        if self.detail_stack.currentIndex() != 4:
+            self._prev_detail_index = self.detail_stack.currentIndex()
+        if self._wide_mode:
+            self._wide_mode = False
+            self.detail_panel.setVisible(True)
+            self.btn_wide.set_active(False)
+        self._showing_home = False
+        self.detail_stack.setCurrentIndex(4)
+        self.drive_page.activate()
+        self._refresh_sidebar()
+
+    def _leave_drive_tab(self) -> None:
+        if self.detail_stack.currentIndex() == 4:
+            idx = self._prev_detail_index if self._prev_detail_index != 4 else 3
+            self.detail_stack.setCurrentIndex(idx)
+
+    def _drive_page_sync(self) -> None:
+        if not self.settings["drive_folder_id"]:
+            self._open_drive_dialog()
+            return
+        self.notify("Sinkronisasi Google Drive dimulai…", tone="velvet", ms=1600)
+        self._trigger_bg_drive_sync()
+
+    def _drive_page_open_in_vault(self, rel_path: str) -> None:
+        self._leave_drive_tab()
+        self._pending_open_rel = rel_path
+        self._trigger_scan(force=False)
+
+    def _drive_page_open_external(self, abs_path: str) -> None:
+        from PyQt6.QtCore import QUrl
+        from PyQt6.QtGui import QDesktopServices
+
+        QDesktopServices.openUrl(QUrl.fromLocalFile(abs_path))
 
     def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+K"), self, activated=self._focus_search)
@@ -1254,6 +1312,7 @@ class VelvetMainWindow(QMainWindow):
         self._refresh_sidebar()
 
     def _jump_to_course(self, semester: str, course: str) -> None:
+        self._leave_drive_tab()
         self._push_nav_history()
         self._showing_home = False
         self._active_view = "all"
@@ -1272,9 +1331,14 @@ class VelvetMainWindow(QMainWindow):
             "important": stats["important"],
         }
         no_subfilter = not self._active_folder and not self._active_semester and not self._active_course
+        on_drive = hasattr(self, "drive_page") and self.detail_stack.currentIndex() == 4
         for key, btn in self._nav_buttons.items():
             btn.set_count(counts.get(key))
-            if key == "home":
+            if key == "drive":
+                is_act = on_drive
+            elif on_drive:
+                is_act = False
+            elif key == "home":
                 is_act = self._showing_home and no_subfilter and self._active_view == "all"
             else:
                 is_act = (not self._showing_home) and self._active_view == key and no_subfilter
@@ -1668,6 +1732,7 @@ class VelvetMainWindow(QMainWindow):
         self._navigate_to_folder(parent)
 
     def _navigate_to_folder(self, rel_folder: str) -> None:
+        self._leave_drive_tab()
         clean = (rel_folder or "").strip("/")
         if clean == self._active_folder and self._active_view == "all" and not self._active_semester and not self._active_course:
             return
@@ -1691,10 +1756,12 @@ class VelvetMainWindow(QMainWindow):
             btn.style().polish(btn)
 
     def _focus_search(self) -> None:
+        self._leave_drive_tab()
         self.omnibox.setFocus()
         self.omnibox.selectAll()
 
     def _select_view(self, view: str) -> None:
+        self._leave_drive_tab()
         self._push_nav_history()
         self._showing_home = False
         self._active_view = view
@@ -1715,6 +1782,7 @@ class VelvetMainWindow(QMainWindow):
         if not data:
             return
         audio_manager.play_sfx("select")
+        self._leave_drive_tab()
         self._push_nav_history()
         kind, sem, course = data
         self._showing_home = False
@@ -2555,6 +2623,9 @@ class VelvetMainWindow(QMainWindow):
         self._configure_timers()
         self._refresh_sidebar()
         self._refresh_status_strip()
+        self.drive_page.activate()
+        if self.detail_stack.currentIndex() == 4 and self.drive_page.is_connected():
+            self.drive_page.reload()
 
     def _on_manual_drive_done(self, res) -> None:
         if res and res.ok:

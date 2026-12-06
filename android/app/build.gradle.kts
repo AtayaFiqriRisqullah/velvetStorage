@@ -37,8 +37,8 @@ android {
         applicationId = "com.velvetstorage.notes"
         minSdk = 26
         targetSdk = 35
-        versionCode = (System.getenv("VELVET_VERSION_CODE")?.toIntOrNull() ?: 5)
-        versionName = (System.getenv("VELVET_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.2.1")
+        versionCode = (System.getenv("VELVET_VERSION_CODE")?.toIntOrNull() ?: 6)
+        versionName = (System.getenv("VELVET_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.2.2")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -131,8 +131,9 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // Google Sign-In & OAuth2 Drive Scope
+    // Google Sign-In & Chrome Custom Tabs (OAuth2 Browser PKCE)
     implementation("com.google.android.gms:play-services-auth:21.2.0")
+    implementation("androidx.browser:browser:1.8.0")
 
     // Unit Tests (JVM)
     testImplementation("junit:junit:4.13.2")

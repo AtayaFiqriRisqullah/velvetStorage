@@ -7,20 +7,32 @@ import com.velvetstorage.notes.data.drive.DriveRestClient
 import com.velvetstorage.notes.data.drive.DriveSyncManager
 import com.velvetstorage.notes.data.drive.DriveSyncWorker
 import com.velvetstorage.notes.data.drive.GoogleAuthHelper
+import com.velvetstorage.notes.data.drive.PendingOAuthSession
 import com.velvetstorage.notes.data.drive.RoomNoteSyncStore
 import com.velvetstorage.notes.data.drive.SyncSummary
 import com.velvetstorage.notes.data.repo.NoteRepository
 import com.velvetstorage.notes.data.repo.VaultStoragePaths
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+
+sealed class BrowserLoginState {
+    data object Idle : BrowserLoginState()
+    data class WaitingForBrowser(val authUrl: String) : BrowserLoginState()
+    data object ExchangingToken : BrowserLoginState()
+    data class Success(val email: String) : BrowserLoginState()
+    data class Error(val message: String) : BrowserLoginState()
+}
 
 class VelvetNotesApplication : Application() {
 
@@ -41,8 +53,13 @@ class VelvetNotesApplication : Application() {
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
-    private val _isBrowserLoginInProgress = MutableStateFlow(false)
-    val isBrowserLoginInProgress: StateFlow<Boolean> = _isBrowserLoginInProgress.asStateFlow()
+    private val _browserLoginState = MutableStateFlow<BrowserLoginState>(BrowserLoginState.Idle)
+    val browserLoginState: StateFlow<BrowserLoginState> = _browserLoginState.asStateFlow()
+
+    private val oauthLock = Any()
+    private var activeOAuthSession: PendingOAuthSession? = null
+    private var activeOAuthJob: Job? = null
+    private var activeSessionId: Long = 0L
 
     private val _isAppInForeground = MutableStateFlow(true)
     val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
@@ -79,22 +96,188 @@ class VelvetNotesApplication : Application() {
         return DriveRestClient(accessTokenProvider = { googleAuthHelper.requireBearerToken() })
     }
 
-    suspend fun runBrowserOAuthLogin(
-        onOpenBrowser: (authUrl: String) -> Unit,
-    ): Result<com.velvetstorage.notes.data.drive.DriveAccountInfo> {
-        if (_isBrowserLoginInProgress.value) {
-            return Result.failure(IllegalStateException("Proses login browser sedang berlangsung."))
+    /**
+     * Starts an IPv4 `127.0.0.1` loopback OAuth2 session owned by [applicationScope],
+     * completely decoupled from Compose UI lifecycle / rotation, and opens the browser.
+     */
+    fun startBrowserOAuthLogin(onOpenBrowser: (authUrl: String) -> Unit) {
+        val oldSession: PendingOAuthSession?
+        val oldJob: Job?
+        val sessionId: Long
+        synchronized(oauthLock) {
+            oldSession = activeOAuthSession
+            oldJob = activeOAuthJob
+            activeOAuthSession = null
+            activeOAuthJob = null
+            activeSessionId += 1L
+            sessionId = activeSessionId
         }
-        _isBrowserLoginInProgress.value = true
-        return try {
-            withContext(applicationScope.coroutineContext) {
-                googleAuthHelper.signInViaBrowser(
-                    onOpenBrowser = onOpenBrowser,
-                    foregroundState = isAppInForeground,
+        oldSession?.close()
+        oldJob?.cancel()
+
+        _browserLoginState.value = BrowserLoginState.WaitingForBrowser("")
+
+        val job = applicationScope.launch {
+            val session = googleAuthHelper.createBrowserSession().getOrElse { err ->
+                synchronized(oauthLock) {
+                    if (activeSessionId != sessionId) return@launch
+                    activeOAuthJob = null
+                }
+                _browserLoginState.value = BrowserLoginState.Error(
+                    err.message ?: "Gagal memulai sesi login OAuth."
+                )
+                return@launch
+            }
+
+            synchronized(oauthLock) {
+                if (activeSessionId != sessionId) {
+                    session.close()
+                    return@launch
+                }
+                activeOAuthSession = session
+            }
+
+            _browserLoginState.value = BrowserLoginState.WaitingForBrowser(session.authUrl)
+
+            val openResult = withContext(Dispatchers.Main) {
+                runCatching { onOpenBrowser(session.authUrl) }
+            }
+            if (openResult.isFailure) {
+                synchronized(oauthLock) {
+                    if (activeSessionId == sessionId) {
+                        activeOAuthSession = null
+                        activeOAuthJob = null
+                    }
+                }
+                session.close()
+                _browserLoginState.value = BrowserLoginState.Error(
+                    "Gagal membuka browser: ${openResult.exceptionOrNull()?.message}"
+                )
+                return@launch
+            }
+
+            val result = googleAuthHelper.completeBrowserSessionFromLoopback(
+                session = session,
+                foregroundState = isAppInForeground,
+                onCodeReceived = {
+                    synchronized(oauthLock) {
+                        if (activeSessionId == sessionId) {
+                            _browserLoginState.value = BrowserLoginState.ExchangingToken
+                        }
+                    }
+                },
+            )
+            synchronized(oauthLock) {
+                if (activeSessionId != sessionId) {
+                    // Superseded by manual callback paste or user cancellation — do not overwrite state
+                    return@launch
+                }
+                activeOAuthSession = null
+                activeOAuthJob = null
+            }
+            result.onSuccess { acct ->
+                _browserLoginState.value = BrowserLoginState.Success(
+                    acct.email.ifBlank { "Akun Google" }
+                )
+            }.onFailure { err ->
+                if (err is CancellationException) return@launch
+                _browserLoginState.value = BrowserLoginState.Error(
+                    err.message ?: "Login via Browser gagal."
                 )
             }
-        } finally {
-            _isBrowserLoginInProgress.value = false
+        }
+        synchronized(oauthLock) {
+            if (activeSessionId == sessionId) {
+                activeOAuthJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    /**
+     * Completes an active browser login session using a pasted callback URL from the browser
+     * address bar (`http://127.0.0.1:.../callback?code=...`).
+     *
+     * Returns a validation error message without cancelling the active session if [rawInput]
+     * does not contain a valid authorization code, or `null` once token exchange has started.
+     */
+    fun submitManualOAuthCallback(rawInput: String): String? {
+        val session: PendingOAuthSession
+        val oldJob: Job?
+        val manualSessionId: Long
+        synchronized(oauthLock) {
+            val current = activeOAuthSession
+                ?: return "Tidak ada sesi login browser aktif. Tekan '2. Login via Browser' terlebih dahulu."
+            val validation = com.velvetstorage.notes.data.drive.OAuthLoopbackFlow.extractCodeFromCallbackInput(
+                rawInput = rawInput,
+                expectedState = current.expectedState,
+            )
+            if (validation.isFailure) {
+                return validation.exceptionOrNull()?.message ?: "URL callback tidak valid."
+            }
+            session = current
+            oldJob = activeOAuthJob
+            activeOAuthSession = null
+            activeOAuthJob = null
+            activeSessionId += 1L
+            manualSessionId = activeSessionId
+        }
+
+        // Unblock loopback accept() thread cleanly before exchanging the pasted code
+        session.close()
+        oldJob?.cancel()
+        _browserLoginState.value = BrowserLoginState.ExchangingToken
+
+        val job = applicationScope.launch {
+            val result = googleAuthHelper.completeBrowserSessionFromManualUrl(
+                session = session,
+                rawInput = rawInput,
+            )
+            synchronized(oauthLock) {
+                if (activeSessionId != manualSessionId) return@launch
+                activeOAuthJob = null
+            }
+            result.onSuccess { acct ->
+                _browserLoginState.value = BrowserLoginState.Success(
+                    acct.email.ifBlank { "Akun Google" }
+                )
+            }.onFailure { err ->
+                if (err is CancellationException) return@launch
+                _browserLoginState.value = BrowserLoginState.Error(
+                    err.message ?: "Gagal memproses URL callback."
+                )
+            }
+        }
+        synchronized(oauthLock) {
+            if (activeSessionId == manualSessionId) {
+                activeOAuthJob = job
+            } else {
+                job.cancel()
+            }
+        }
+        return null
+    }
+
+    fun cancelBrowserOAuthLogin() {
+        val session: PendingOAuthSession?
+        val job: Job?
+        synchronized(oauthLock) {
+            session = activeOAuthSession
+            job = activeOAuthJob
+            activeOAuthSession = null
+            activeOAuthJob = null
+            activeSessionId += 1L
+        }
+        session?.close()
+        job?.cancel()
+        _browserLoginState.value = BrowserLoginState.Idle
+    }
+
+    fun clearBrowserLoginResult() {
+        val current = _browserLoginState.value
+        if (current is BrowserLoginState.Success || current is BrowserLoginState.Error) {
+            _browserLoginState.value = BrowserLoginState.Idle
         }
     }
 

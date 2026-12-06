@@ -1,10 +1,12 @@
 package com.velvetstorage.notes.ui.settings
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -31,7 +33,9 @@ import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.Folder
@@ -79,6 +83,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.velvetstorage.notes.BrowserLoginState
 import com.velvetstorage.notes.VelvetNotesApplication
 import com.velvetstorage.notes.data.drive.DriveFolderItem
 import com.velvetstorage.notes.data.drive.DriveSyncWorker
@@ -113,7 +118,9 @@ fun SettingsScreen(
     val app = context.applicationContext as VelvetNotesApplication
     val settings by app.settingsStore.settings.collectAsState()
     val isSyncing by app.isSyncing.collectAsState()
-    val isBrowserLoggingIn by app.isBrowserLoginInProgress.collectAsState()
+    val browserLoginState by app.browserLoginState.collectAsState()
+    val isBrowserLoggingIn = browserLoginState is BrowserLoginState.WaitingForBrowser ||
+        browserLoginState is BrowserLoginState.ExchangingToken
     val syncLogs by app.noteRepository.observeSyncLogs().collectAsState(initial = emptyList())
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -121,28 +128,27 @@ fun SettingsScreen(
     var showFolderPicker by remember { mutableStateOf(false) }
     var showOAuthClientDialog by remember { mutableStateOf(false) }
     var showManualTokenDialog by remember { mutableStateOf(false) }
+    var showManualCallbackDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(browserLoginState) {
+        when (val state = browserLoginState) {
+            is BrowserLoginState.Success -> {
+                showManualCallbackDialog = false
+                snackbarHostState.showSnackbar("Berhasil login sebagai ${state.email}! Pilih folder Drive tujuan.")
+                showFolderPicker = true
+                app.clearBrowserLoginResult()
+            }
+            is BrowserLoginState.Error -> {
+                snackbarHostState.showSnackbar(state.message)
+                app.clearBrowserLoginResult()
+            }
+            else -> Unit
+        }
+    }
 
     val startBrowserLogin: () -> Unit = {
-        scope.launch {
-            val result = app.runBrowserOAuthLogin { authUrl ->
-                runCatching {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    context.startActivity(intent)
-                }.onFailure { err ->
-                    scope.launch {
-                        snackbarHostState.showSnackbar("Gagal membuka browser: ${err.message}")
-                    }
-                }
-            }
-            result.onSuccess { acct ->
-                val who = acct.email.ifBlank { "Akun Google" }
-                snackbarHostState.showSnackbar("Berhasil login sebagai $who! Pilih folder Drive tujuan.")
-                showFolderPicker = true
-            }.onFailure { err ->
-                snackbarHostState.showSnackbar(err.message ?: "Login via Browser gagal.")
-            }
+        app.startBrowserOAuthLogin { authUrl ->
+            openAuthUrlInCustomTab(context, authUrl)
         }
     }
 
@@ -472,7 +478,14 @@ fun SettingsScreen(
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text("Menunggu Browser...", fontWeight = FontWeight.ExtraBold)
+                            Text(
+                                if (browserLoginState is BrowserLoginState.ExchangingToken) {
+                                    "Menukar Token..."
+                                } else {
+                                    "Menunggu Browser..."
+                                },
+                                fontWeight = FontWeight.ExtraBold,
+                            )
                         } else {
                             Icon(Icons.Default.Language, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
@@ -498,6 +511,82 @@ fun SettingsScreen(
                         Icon(Icons.Default.Folder, null, tint = VelvetColors.P3RAqua, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("3. Pilih Folder Drive", color = VelvetColors.TextPrimary)
+                    }
+                }
+
+                // Live OAuth2 waiting banner + 100% failsafe "Tempel URL Callback" option
+                if (isBrowserLoggingIn) {
+                    val waitingUrl = (browserLoginState as? BrowserLoginState.WaitingForBrowser)?.authUrl.orEmpty()
+                    val isExchanging = browserLoginState is BrowserLoginState.ExchangingToken
+                    Surface(
+                        color = VelvetColors.P3RCyan.copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, VelvetColors.P3RCyan.copy(alpha = 0.65f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    color = VelvetColors.P3RCyan,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = if (isExchanging) {
+                                        "Kode diterima! Sedang menukar token Google Drive..."
+                                    } else {
+                                        "Menunggu izin Google di browser (IPv4 127.0.0.1 aktif)..."
+                                    },
+                                    color = VelvetColors.P3RIce,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.5.sp,
+                                )
+                            }
+                            if (!isExchanging) {
+                                Text(
+                                    text = "Jika browser menampilkan halaman error setelah tekan Izinkan (misal karena VPN/ROM), salin URL dari address bar browser lalu ketuk 'Tempel URL Callback'.",
+                                    color = VelvetColors.TextSecondary,
+                                    fontSize = 11.5.sp,
+                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                ) {
+                                    if (waitingUrl.isNotBlank()) {
+                                        OutlinedButton(
+                                            onClick = { openAuthUrlInCustomTab(context, waitingUrl) },
+                                            border = BorderStroke(1.dp, VelvetColors.P3RCyan),
+                                        ) {
+                                            Icon(Icons.Default.Language, null, tint = VelvetColors.P3RCyan, modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(5.dp))
+                                            Text("Buka Browser Lagi", color = VelvetColors.TextPrimary, fontSize = 12.sp)
+                                        }
+                                    }
+                                    Button(
+                                        onClick = { showManualCallbackDialog = true },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = VelvetColors.P3RCyan,
+                                            contentColor = VelvetColors.P3RNavy,
+                                        ),
+                                    ) {
+                                        Icon(Icons.Default.ContentPaste, null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text("Tempel URL Callback", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
+                                    TextButton(onClick = { app.cancelBrowserOAuthLogin() }) {
+                                        Icon(Icons.Default.Close, null, tint = VelvetColors.P3RCrimson, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Batal", color = VelvetColors.P3RCrimson, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -842,6 +931,75 @@ fun SettingsScreen(
                     Text("Batal", color = VelvetColors.TextSecondary)
                 }
             },
+        )
+    }
+
+    if (showManualCallbackDialog) {
+        var callbackInput by remember { mutableStateOf("") }
+        var callbackError by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { showManualCallbackDialog = false },
+            containerColor = VelvetColors.BgPanel,
+            title = { Text("Tempel URL Callback", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Setelah menekan Izinkan, jika browser menampilkan error, salin seluruh URL dari address bar (diawali http://127.0.0.1:.../callback?code=...) lalu tempel di sini.",
+                        color = VelvetColors.TextSecondary,
+                        fontSize = 12.sp,
+                    )
+                    OutlinedTextField(
+                        value = callbackInput,
+                        onValueChange = {
+                            callbackInput = it
+                            callbackError = null
+                        },
+                        label = { Text("URL callback / kode") },
+                        isError = callbackError != null,
+                        supportingText = callbackError?.let { msg -> { Text(msg) } },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val err = app.submitManualOAuthCallback(callbackInput)
+                        if (err == null) {
+                            showManualCallbackDialog = false
+                        } else {
+                            callbackError = err
+                        }
+                    },
+                    enabled = callbackInput.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = VelvetColors.P3RCyan,
+                        contentColor = VelvetColors.P3RNavy,
+                    ),
+                ) {
+                    Text("Proses", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showManualCallbackDialog = false }) {
+                    Text("Batal", color = VelvetColors.TextSecondary)
+                }
+            },
+        )
+    }
+}
+
+/**
+ * Opens the Google consent page in Chrome Custom Tabs so Velvet Notes stays in the same
+ * foreground task (prevents Xiaomi HyperOS from freezing the loopback socket / DNS).
+ */
+private fun openAuthUrlInCustomTab(context: Context, authUrl: String) {
+    val uri = Uri.parse(authUrl)
+    try {
+        CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(context, uri)
+    } catch (_: Exception) {
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
     }
 }
