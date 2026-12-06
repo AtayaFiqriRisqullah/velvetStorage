@@ -134,6 +134,7 @@ class EditorViewModel(
                 penTool = s.defaultPenTool,
                 colorArgb = startColor,
                 strokeWidth = if (s.defaultPenTool == PenTool.HIGHLIGHTER) (toolWidths[PenTool.BALLPOINT] ?: 2.8f) else startWidth,
+                stabilizerLevel = s.penStabilizerLevel,
                 highlighterWidth = toolWidths[PenTool.HIGHLIGHTER] ?: 16f,
                 eraserRadius = toolWidths[PenTool.ERASER_STROKE] ?: 16f,
                 stylusOnlyDraw = s.stylusOnlyDraw,
@@ -352,6 +353,14 @@ class EditorViewModel(
                 ts.copy(inkOpacity = opacity.coerceIn(0.15f, 1.0f))
             }
             state.copy(toolState = nextTs)
+        }
+    }
+
+    fun updateStabilizerLevel(level: Float) {
+        val clamped = level.coerceIn(0f, 1f)
+        app.settingsStore.update { it.copy(penStabilizerLevel = clamped) }
+        _uiState.update { state ->
+            state.copy(toolState = state.toolState.copy(stabilizerLevel = clamped))
         }
     }
 

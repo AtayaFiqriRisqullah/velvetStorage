@@ -42,6 +42,7 @@ data class CanvasToolState(
     val colorArgb: Int = 0xFF102A43.toInt(),
     val strokeWidth: Float = 2.8f,
     val inkOpacity: Float = 1.0f,
+    val stabilizerLevel: Float = 0.35f,
     val highlighterWidth: Float = 16f,
     val highlighterOpacity: Float = 0.34f,
     val eraserRadius: Float = 16f,
@@ -60,7 +61,7 @@ data class CanvasToolState(
  * - Native palm rejection (`TOOL_TYPE_STYLUS` draws; `TOOL_TYPE_FINGER` pans/pinch-zooms;
  *   `TOOL_TYPE_ERASER` automatically erases).
  * - 2-finger quick tap = Undo, 3-finger quick tap = Redo.
- * - Historical `MotionEvent` sampling + pressure + tilt + Hold-to-Snap Auto-Shape (~400ms).
+ * - Historical `MotionEvent` sampling + pressure + tilt + Hold-to-Snap Auto-Shape (~400ms) + real-time Stabilizer.
  */
 @SuppressLint("ViewConstructor")
 class HandwritingCanvasView(context: Context) : View(context) {
@@ -101,6 +102,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var activeStrokePoints = mutableListOf<StrokePoint>()
     private var lastStrokeEventMs = 0L
     private var strokeSnappedInGesture = false
+    private val strokeStabilizer = StrokeStabilizer()
 
     // Hold-to-snap dwell tracking
     private var dwellAnchorX = 0f
@@ -582,7 +584,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 val tilt = extractTilt(event)
                 lastStrokeEventMs = event.eventTime
                 strokeSnappedInGesture = false
-                activeStrokePoints = mutableListOf(StrokePoint(wx, wy, pressure, tilt, 0))
+                val startPt = strokeStabilizer.start(StrokePoint(wx, wy, pressure, tilt, 0))
+                activeStrokePoints = mutableListOf(startPt)
 
                 val width = if (tool == PenTool.HIGHLIGHTER) toolState.highlighterWidth else toolState.strokeWidth
                 val opacity = if (tool == PenTool.HIGHLIGHTER) toolState.highlighterOpacity else toolState.inkOpacity
@@ -631,6 +634,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 removeCallbacks(holdSnapRunnable)
                 var committed = activeStroke
                 if (committed != null && committed.points.isNotEmpty()) {
+                    if (!committed.isAutoShape) {
+                        val polished = strokeStabilizer.finish(committed.points, toolState.stabilizerLevel)
+                        committed = committed.copy(points = polished)
+                    } else {
+                        strokeStabilizer.reset()
+                    }
                     if (committed.tool == PenTool.HIGHLIGHTER &&
                         toolState.highlighterAutoStraight &&
                         !committed.isAutoShape &&
@@ -645,6 +654,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     activeStrokePoints.clear()
                     onStrokeCommitted?.invoke(committed)
                 } else {
+                    strokeStabilizer.reset()
                     activeStroke = null
                     activeStrokePoints.clear()
                 }
@@ -794,9 +804,13 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     private fun appendStrokePointIfMoved(x: Float, y: Float, pressure: Float, tilt: Float, dtMs: Int) {
+        val filtered = strokeStabilizer.filter(
+            raw = StrokePoint(x, y, pressure, tilt, dtMs),
+            level = toolState.stabilizerLevel,
+        )
         val last = activeStrokePoints.lastOrNull()
-        if (last == null || hypot(x - last.x, y - last.y) >= 1.1f) {
-            activeStrokePoints.add(StrokePoint(x, y, pressure, tilt, dtMs))
+        if (last == null || hypot(filtered.x - last.x, filtered.y - last.y) >= 0.85f) {
+            activeStrokePoints.add(filtered)
         }
     }
 
@@ -825,6 +839,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     private fun cancelActiveDrawingWithoutCommit() {
         removeCallbacks(holdSnapRunnable)
+        strokeStabilizer.reset()
         if (activeStroke != null || isDrawingLasso || isErasing) {
             activeStroke = null
             activeStrokePoints.clear()

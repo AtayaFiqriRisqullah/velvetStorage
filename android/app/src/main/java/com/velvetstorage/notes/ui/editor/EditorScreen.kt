@@ -358,6 +358,7 @@ fun EditorScreen(
                 onSelectColor = viewModel::selectColor,
                 onWidthChange = viewModel::updateStrokeWidth,
                 onOpacityChange = viewModel::updateOpacity,
+                onStabilizerChange = viewModel::updateStabilizerLevel,
                 onPinFavoriteColor = viewModel::pinFavoriteColor,
                 onRemoveFavoriteColor = viewModel::removeFavoriteColor,
                 onToggleHighlighterStraight = viewModel::toggleHighlighterAutoStraight,
@@ -1040,6 +1041,7 @@ private fun PenAndColorPopover(
     onSelectColor: (Int) -> Unit,
     onWidthChange: (Float) -> Unit,
     onOpacityChange: (Float) -> Unit,
+    onStabilizerChange: (Float) -> Unit,
     onPinFavoriteColor: (Int) -> Unit,
     onRemoveFavoriteColor: (Int) -> Unit,
     onToggleHighlighterStraight: () -> Unit,
@@ -1083,7 +1085,7 @@ private fun PenAndColorPopover(
                     text = "$unitLabel: ${"%.1f".format(sliderVal)}pt",
                     color = VelvetColors.TextSecondary,
                     fontSize = 12.sp,
-                    modifier = Modifier.width(136.dp),
+                    modifier = Modifier.width(142.dp),
                 )
                 Slider(
                     value = sliderVal,
@@ -1095,6 +1097,29 @@ private fun PenAndColorPopover(
                     ),
                     modifier = Modifier.weight(1f).height(28.dp),
                 )
+            }
+
+            // 2b. Pen Stabilizer Slider (0% = Off .. 100% = Smooth Calligraphy)
+            if (toolState.penTool != PenTool.ERASER_STROKE && toolState.penTool != PenTool.ERASER_AREA) {
+                val stabPct = (toolState.stabilizerLevel * 100f).toInt()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = if (stabPct == 0) "Stabilizer: Mati" else "Stabilizer: $stabPct%",
+                        color = VelvetColors.TextSecondary,
+                        fontSize = 12.sp,
+                        modifier = Modifier.width(142.dp),
+                    )
+                    Slider(
+                        value = toolState.stabilizerLevel,
+                        onValueChange = onStabilizerChange,
+                        valueRange = 0f..1f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = VelvetColors.P3RAqua,
+                            activeTrackColor = VelvetColors.P3RAqua,
+                        ),
+                        modifier = Modifier.weight(1f).height(28.dp),
+                    )
+                }
             }
 
             // 3. Full Interactive HSV Color Picker (for all Ink & Highlighter tools)

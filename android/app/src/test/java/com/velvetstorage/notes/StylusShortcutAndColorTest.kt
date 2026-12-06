@@ -114,4 +114,50 @@ class StylusShortcutAndColorTest {
         assertTrue(StrokeGeometry.boundsIntersect(bounds!!, 150f, 220f, 400f, 500f))
         assertFalse(StrokeGeometry.boundsIntersect(bounds, 300f, 300f, 600f, 600f))
     }
+
+    @Test
+    fun strokeStabilizer_reducesHandJitterAndPreservesSharpCorners() {
+        val stabilizer = com.velvetstorage.notes.engine.StrokeStabilizer()
+
+        // Generate a slow horizontal stroke with high-frequency +/- 4pt hand tremor
+        val jittery = (0..30).map { i ->
+            val tremor = if (i % 2 == 0) 4.0f else -4.0f
+            StrokePoint(x = 20f + i * 3.0f, y = 100f + tremor, pressure = 0.6f, dtMs = 12)
+        }
+
+        // Level 0f passes raw coordinates through untouched
+        val rawPass = mutableListOf<StrokePoint>()
+        rawPass.add(stabilizer.start(jittery.first()))
+        for (i in 1 until jittery.size) {
+            rawPass.add(stabilizer.filter(jittery[i], level = 0f))
+        }
+        val finishedRaw = stabilizer.finish(rawPass, level = 0f)
+        assertEquals(jittery[5].y, finishedRaw[5].y, 0.001f)
+
+        // Level 0.65f dramatically lowers vertical oscillation variance!
+        val smoothPass = mutableListOf<StrokePoint>()
+        smoothPass.add(stabilizer.start(jittery.first()))
+        for (i in 1 until jittery.size) {
+            smoothPass.add(stabilizer.filter(jittery[i], level = 0.65f))
+        }
+        val finishedSmooth = stabilizer.finish(smoothPass, level = 0.65f)
+        val rawAvgDev = jittery.drop(2).dropLast(2).map { kotlin.math.abs(it.y - 100f) }.average()
+        val smoothAvgDev = finishedSmooth.drop(2).dropLast(2).map { kotlin.math.abs(it.y - 100f) }.average()
+        assertTrue(
+            "Expected stabilizer to reduce jitter (raw=$rawAvgDev, smooth=$smoothAvgDev)",
+            smoothAvgDev < rawAvgDev * 0.55,
+        )
+
+        // Sharp 90-degree corner is preserved by post-polish
+        val sharpCorner = listOf(
+            StrokePoint(0f, 0f),
+            StrokePoint(40f, 0f),
+            StrokePoint(80f, 0f),
+            StrokePoint(80f, 40f),
+            StrokePoint(80f, 80f),
+        )
+        val polishedCorner = com.velvetstorage.notes.engine.StrokeStabilizer.smoothCommittedPoints(sharpCorner, 0.8f)
+        assertEquals(80f, polishedCorner[2].x, 0.01f)
+        assertEquals(0f, polishedCorner[2].y, 0.01f)
+    }
 }

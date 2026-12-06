@@ -35,6 +35,7 @@ data class VelvetSettings(
     val multiFingerUndoRedo: Boolean = true,
     val highlighterAutoStraight: Boolean = true,
     val exportMidnightAsLight: Boolean = false,
+    val penStabilizerLevel: Float = 0.35f,
     val defaultPenTool: PenTool = PenTool.BALLPOINT,
     val defaultTemplate: PaperTemplate = PaperTemplate.LINED,
     val defaultPaperColor: PaperColor = PaperColor.CREAM,
@@ -125,6 +126,7 @@ class SettingsStore(context: Context) {
             multiFingerUndoRedo = prefs.getBoolean(KEY_MULTI_FINGER_UNDO, true),
             highlighterAutoStraight = prefs.getBoolean(KEY_HIGHLIGHTER_STRAIGHT, true),
             exportMidnightAsLight = prefs.getBoolean(KEY_EXPORT_MIDNIGHT_LIGHT, false),
+            penStabilizerLevel = prefs.getFloat(KEY_PEN_STABILIZER, 0.35f).coerceIn(0f, 1f),
             defaultPenTool = enumOrDefault(prefs.getString(KEY_DEFAULT_PEN, null), PenTool.BALLPOINT),
             defaultTemplate = enumOrDefault(prefs.getString(KEY_DEFAULT_TEMPLATE, null), PaperTemplate.LINED),
             defaultPaperColor = enumOrDefault(prefs.getString(KEY_DEFAULT_PAPER_COLOR, null), PaperColor.CREAM),
@@ -159,6 +161,7 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_MULTI_FINGER_UNDO, s.multiFingerUndoRedo)
             .putBoolean(KEY_HIGHLIGHTER_STRAIGHT, s.highlighterAutoStraight)
             .putBoolean(KEY_EXPORT_MIDNIGHT_LIGHT, s.exportMidnightAsLight)
+            .putFloat(KEY_PEN_STABILIZER, s.penStabilizerLevel.coerceIn(0f, 1f))
             .putString(KEY_DEFAULT_PEN, s.defaultPenTool.name)
             .putString(KEY_DEFAULT_TEMPLATE, s.defaultTemplate.name)
             .putString(KEY_DEFAULT_PAPER_COLOR, s.defaultPaperColor.name)
@@ -209,6 +212,7 @@ class SettingsStore(context: Context) {
         private const val KEY_MULTI_FINGER_UNDO = "multi_finger_undo"
         private const val KEY_HIGHLIGHTER_STRAIGHT = "highlighter_straight"
         private const val KEY_EXPORT_MIDNIGHT_LIGHT = "export_midnight_light"
+        private const val KEY_PEN_STABILIZER = "pen_stabilizer_level"
         private const val KEY_DEFAULT_PEN = "default_pen"
         private const val KEY_DEFAULT_TEMPLATE = "default_template"
         private const val KEY_DEFAULT_PAPER_COLOR = "default_paper_color"
