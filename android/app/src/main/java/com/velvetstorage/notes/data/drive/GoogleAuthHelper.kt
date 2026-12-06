@@ -63,6 +63,7 @@ class GoogleAuthHelper(
      */
     suspend fun signInViaBrowser(
         onOpenBrowser: (authUrl: String) -> Unit,
+        foregroundState: kotlinx.coroutines.flow.StateFlow<Boolean>? = null,
     ): Result<DriveAccountInfo> = runCatching {
         val current = settingsStore.current()
         require(current.oauthClientId.isNotBlank()) {
@@ -75,6 +76,7 @@ class GoogleAuthHelper(
         val tokens = OAuthLoopbackFlow.runInteractiveLogin(
             client = creds,
             onOpenBrowser = onOpenBrowser,
+            foregroundState = foregroundState,
         )
         settingsStore.update {
             it.copy(

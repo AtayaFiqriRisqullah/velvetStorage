@@ -326,6 +326,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        (application as? VelvetNotesApplication)?.setAppInForeground(true)
+    }
+
+    override fun onPause() {
+        (application as? VelvetNotesApplication)?.setAppInForeground(false)
+        super.onPause()
+    }
+
     override fun onDestroy() {
         cancelHoldTimer()
         super.onDestroy()

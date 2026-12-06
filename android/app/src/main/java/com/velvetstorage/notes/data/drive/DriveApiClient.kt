@@ -450,19 +450,33 @@ class DriveRestClient(
 
     private suspend fun executeString(builder: Request.Builder): String {
         val token = accessTokenProvider()
-        val req = builder
-            .header("Authorization", "Bearer $token")
-            .build()
-        httpClient.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw DriveApiException(
-                    resp.code,
-                    "Drive API error ${resp.code}: ${raw.take(220)}",
-                )
+        var lastDns: java.net.UnknownHostException? = null
+        for (attempt in 1..3) {
+            val req = builder
+                .header("Authorization", "Bearer $token")
+                .build()
+            try {
+                httpClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        throw DriveApiException(
+                            resp.code,
+                            "Drive API error ${resp.code}: ${raw.take(220)}",
+                        )
+                    }
+                    return raw
+                }
+            } catch (dns: java.net.UnknownHostException) {
+                lastDns = dns
+                if (attempt < 3) {
+                    kotlinx.coroutines.delay(attempt * 500L)
+                }
             }
-            return raw
         }
+        throw DriveApiException(
+            0,
+            "Tidak dapat menghubungi Google Drive (${lastDns?.message ?: "Unable to resolve host"}). Periksa koneksi internet.",
+        )
     }
 
     private fun escapeQuery(text: String): String = text.replace("\\", "\\\\").replace("'", "\\'")

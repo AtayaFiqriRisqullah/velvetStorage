@@ -44,6 +44,13 @@ class VelvetNotesApplication : Application() {
     private val _isBrowserLoginInProgress = MutableStateFlow(false)
     val isBrowserLoginInProgress: StateFlow<Boolean> = _isBrowserLoginInProgress.asStateFlow()
 
+    private val _isAppInForeground = MutableStateFlow(true)
+    val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
+
+    fun setAppInForeground(inForeground: Boolean) {
+        _isAppInForeground.value = inForeground
+    }
+
     override fun onCreate() {
         super.onCreate()
         settingsStore = SettingsStore(this)
@@ -81,7 +88,10 @@ class VelvetNotesApplication : Application() {
         _isBrowserLoginInProgress.value = true
         return try {
             withContext(applicationScope.coroutineContext) {
-                googleAuthHelper.signInViaBrowser(onOpenBrowser = onOpenBrowser)
+                googleAuthHelper.signInViaBrowser(
+                    onOpenBrowser = onOpenBrowser,
+                    foregroundState = isAppInForeground,
+                )
             }
         } finally {
             _isBrowserLoginInProgress.value = false

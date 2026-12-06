@@ -1,7 +1,11 @@
 package com.velvetstorage.notes.data.drive
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -169,12 +173,15 @@ object OAuthLoopbackFlow {
 
     /**
      * Opens a temporary loopback listener on `127.0.0.1:<randomPort>`, invokes [onOpenBrowser]
-     * with the Google OAuth2 authorization URL, waits for Google's redirect, and exchanges the
-     * authorization code for an access + refresh token pair.
+     * with the Google OAuth2 authorization URL, waits for Google's redirect, waits for the app
+     * to return to the foreground (critical on Xiaomi HyperOS / Android 12+ where background
+     * UIDs get `UnknownHostException: Unable to resolve host`), and exchanges the authorization
+     * code for an access + refresh token pair with automatic DNS-thaw retries.
      */
     suspend fun runInteractiveLogin(
         client: OAuthClientCredentials,
         onOpenBrowser: (authUrl: String) -> Unit,
+        foregroundState: StateFlow<Boolean>? = null,
         httpClient: OkHttpClient = DriveRestClient.defaultHttpClient(),
         timeoutMs: Int = 180_000,
     ): OAuthTokenPair = withContext(Dispatchers.IO) {
@@ -182,7 +189,7 @@ object OAuthLoopbackFlow {
         val challenge = computeS256Challenge(verifier)
         val expectedState = generateState()
 
-        val loopbackAddr = InetAddress.getByName("127.0.0.1")
+        val loopbackAddr = InetAddress.getLoopbackAddress()
         ServerSocket(0, 4, loopbackAddr).use { server ->
             server.soTimeout = timeoutMs
             val port = server.localPort
@@ -199,7 +206,18 @@ object OAuthLoopbackFlow {
             }
 
             val authCode = awaitAuthorizationCode(server, expectedState)
-            exchangeCodeForTokens(
+
+            // Wait until Velvet Notes returns to the foreground so Xiaomi HyperOS / Android
+            // unlocks DNS resolution for this app's UID (prevents `Unable to resolve host`!).
+            if (foregroundState != null && !foregroundState.value) {
+                withTimeoutOrNull(20_000L) {
+                    foregroundState.first { it }
+                }
+                // Brief grace period for HyperOS UID network firewall to unfreeze DNS
+                delay(350L)
+            }
+
+            exchangeCodeForTokensWithRetry(
                 client = client,
                 code = authCode,
                 redirectUri = redirectUri,
@@ -207,6 +225,38 @@ object OAuthLoopbackFlow {
                 httpClient = httpClient,
             )
         }
+    }
+
+    suspend fun exchangeCodeForTokensWithRetry(
+        client: OAuthClientCredentials,
+        code: String,
+        redirectUri: String,
+        codeVerifier: String,
+        httpClient: OkHttpClient = DriveRestClient.defaultHttpClient(),
+        maxAttempts: Int = 5,
+    ): OAuthTokenPair {
+        var lastDnsError: java.net.UnknownHostException? = null
+        for (attempt in 1..maxAttempts) {
+            try {
+                return exchangeCodeForTokens(
+                    client = client,
+                    code = code,
+                    redirectUri = redirectUri,
+                    codeVerifier = codeVerifier,
+                    httpClient = httpClient,
+                )
+            } catch (dnsErr: java.net.UnknownHostException) {
+                lastDnsError = dnsErr
+                if (attempt < maxAttempts) {
+                    delay(attempt * 600L)
+                }
+            }
+        }
+        throw IOException(
+            "Gagal menghubungi server Google (DNS tidak tersedia: ${lastDnsError?.message}). " +
+                "Pastikan internet aktif dan matikan pembatasan jaringan latar belakang untuk Velvet Notes di Pengaturan Android.",
+            lastDnsError,
+        )
     }
 
     internal fun awaitAuthorizationCode(server: ServerSocket, expectedState: String): String {
@@ -384,10 +434,10 @@ object OAuthLoopbackFlow {
     private fun buildResultHtml(success: Boolean, title: String, detail: String): String {
         val accent = if (success) "#16CFFB" else "#FF1E42"
         val redirectScript = if (success) {
-            "<script>setTimeout(function(){ window.location.href = 'velvetnotes://oauth-done'; }, 450);</script>"
+            "<script>setTimeout(function(){ window.location.replace('velvetnotes://oauth-done'); }, 80);</script>"
         } else ""
         val buttonHtml = if (success) {
-            "<a href=\"velvetnotes://oauth-done\" style=\"display:inline-block;margin-top:20px;padding:12px 24px;background:#16CFFB;color:#041029;font-weight:800;border-radius:12px;text-decoration:none;\">Kembali ke Velvet Notes</a>"
+            "<a href=\"intent://oauth-done#Intent;scheme=velvetnotes;package=com.velvetstorage.notes;end\" style=\"display:inline-block;margin-top:20px;padding:12px 24px;background:#16CFFB;color:#041029;font-weight:800;border-radius:12px;text-decoration:none;\">Kembali ke Velvet Notes</a>"
         } else ""
         return """
             <!doctype html>
