@@ -416,6 +416,71 @@ class VelvetNotesCoreTests(unittest.TestCase):
         win.close()
         app.processEvents()
 
+    def test_fluid_motion_camera_springs_fling_and_transition_overlay(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication, QLabel, QStackedWidget
+        from motion import FluidTransitionOverlay
+        from velvet_notes_canvas import HandwritingCanvasWidget
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1. Smooth 120Hz spring zoom & pan convergence + zero-idle-CPU stop
+        canvas = HandwritingCanvasWidget()
+        canvas.resize(800, 600)
+        canvas.fit_page_to_view(animate=False)
+        initial_zoom = canvas.zoom_scale()
+        canvas.set_zoom_around_center(min(3.0, initial_zoom * 1.6), animate=True)
+        self.assertTrue(canvas._motion_ticker.active)
+        for _ in range(140):
+            if not canvas._on_motion_frame(0.008):
+                break
+        self.assertAlmostEqual(canvas.zoom_scale(), min(3.0, initial_zoom * 1.6), places=2)
+
+        # 2. Inertial momentum fling panning glides smoothly and decays to 0
+        start_x = canvas._pan_x
+        canvas._fling_vx = 900.0
+        canvas._fling_vy = -450.0
+        still_running = True
+        for _ in range(180):
+            still_running = canvas._on_motion_frame(0.008)
+            if not still_running:
+                break
+        self.assertFalse(still_running)
+        self.assertGreater(canvas._pan_x, start_x + 80.0)
+        self.assertEqual(canvas._fling_vx, 0.0)
+        self.assertEqual(canvas._fling_vy, 0.0)
+
+        # 3. Auto-Shape snap pulse completes cleanly and clears buffer
+        canvas._trigger_snap_pulse([StrokePoint(10.0, 20.0), StrokePoint(120.0, 20.0)])
+        self.assertLess(canvas._snap_pulse_t, 1.0)
+        for _ in range(60):
+            if not canvas._on_motion_frame(0.008):
+                break
+        self.assertEqual(canvas._snap_pulse_t, 1.0)
+        self.assertEqual(len(canvas._snap_pulse_points), 0)
+        canvas.close()
+
+        # 4. FluidTransitionOverlay switches page, runs frames, releases snapshot & auto-hides
+        stack = QStackedWidget()
+        stack.resize(400, 300)
+        stack.addWidget(QLabel("Page A"))
+        stack.addWidget(QLabel("Page B"))
+        overlay = FluidTransitionOverlay(stack)
+        stack.show()
+        app.processEvents()
+
+        overlay.switch_to(1, direction=1)
+        self.assertEqual(stack.currentIndex(), 1)
+        self.assertTrue(overlay.is_animating)
+        for _ in range(140):
+            if not overlay._on_frame(0.008):
+                break
+        self.assertFalse(overlay.is_animating)
+        self.assertFalse(overlay.isVisible())
+        self.assertIsNone(overlay._snapshot)
+        stack.close()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

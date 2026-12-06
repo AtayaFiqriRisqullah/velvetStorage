@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -43,6 +44,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from motion import FrameTicker, Spring, clamp
 from settings_store import SettingsStore
 from velvet_notes_canvas import HandwritingCanvasWidget
 from velvet_notes_engine import (
@@ -190,25 +192,83 @@ class _ColorDotButton(QPushButton):
         self._size = size
         self._selected = False
         self._removable = removable
-        self.setFixedSize(size, size)
+        self._hovered = False
+        self._pressed = False
+        self._scale_spring = Spring(1.0, stiffness=540.0)
+        self._glow_spring = Spring(0.0, stiffness=440.0)
+        self._ticker = FrameTicker(self._on_anim_frame, self, interval_ms=8)
+        self.setFixedSize(size + 4, size + 4)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setToolTip(to_hex_rgb(argb) + (" (klik kanan untuk hapus favorit)" if removable else ""))
 
+    def _sync_targets(self) -> None:
+        if self._pressed:
+            self._scale_spring.target = 0.88
+        elif self._hovered:
+            self._scale_spring.target = 1.10
+        elif self._selected:
+            self._scale_spring.target = 1.04
+        else:
+            self._scale_spring.target = 1.0
+        self._glow_spring.target = 1.0 if (self._selected or self._hovered) else 0.0
+        self._ticker.start()
+
+    def _on_anim_frame(self, dt: float) -> bool:
+        m1 = self._scale_spring.step(dt)
+        m2 = self._glow_spring.step(dt)
+        self.update()
+        return m1 or m2
+
     def set_selected(self, sel: bool) -> None:
         self._selected = sel
-        self.update()
+        self._sync_targets()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self._sync_targets()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self._pressed = False
+        self._sync_targets()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        self._pressed = True
+        self._sync_targets()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._pressed = False
+        self._sync_targets()
+        super().mouseReleaseEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._ticker.stop()
+        super().hideEvent(event)
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        r = QRectF(2.5, 2.5, self.width() - 5.0, self.height() - 5.0)
+        cx, cy = self.width() * 0.5, self.height() * 0.5
+        base_rad = (self._size - 5.0) * 0.5
+        rad = base_rad * clamp(self._scale_spring.value, 0.78, 1.18)
+        glow = clamp(self._glow_spring.value, 0.0, 1.0)
+
+        if glow > 0.02:
+            halo_alpha = int(round((110 if self._selected else 65) * glow))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(22, 207, 251, halo_alpha))
+            p.drawEllipse(QPointF(cx, cy), rad + 3.0 * glow, rad + 3.0 * glow)
+
         p.setBrush(qcolor_from_argb(self.argb, 255))
         if self._selected:
-            p.setPen(QPen(QColor("#16CFFB"), 2.6))
+            p.setPen(QPen(QColor("#16CFFB"), 2.4))
         else:
-            p.setPen(QPen(QColor(255, 255, 255, 145), 1.2))
-        p.drawEllipse(r)
+            p.setPen(QPen(QColor(255, 255, 255, int(145 + 75 * glow)), 1.3))
+        p.drawEllipse(QPointF(cx, cy), rad, rad)
         p.end()
 
 
@@ -437,6 +497,8 @@ class HsvColorPickerWidget(QWidget):
             item = self._swatch_row.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
 
         cur_rgb = self._color_argb & 0x00FFFFFF
@@ -1133,7 +1195,7 @@ class VelvetNotesEditorWidget(QWidget):
         bp.setSpacing(3)
 
         self.btn_zoom = _pill_btn("100%", "Klik untuk pas ke layar (Ctrl+0)")
-        self.btn_zoom.clicked.connect(self.canvas.fit_page_to_view)
+        self.btn_zoom.clicked.connect(lambda: self.canvas.fit_page_to_view(animate=True))
         bp.addWidget(self.btn_zoom)
 
         self.btn_prev_pg = _pill_btn("‹", "Halaman Sebelumnya (PgUp)", min_w=28, height=28)
@@ -1159,6 +1221,30 @@ class VelvetNotesEditorWidget(QWidget):
         tl.addWidget(self._lbl_toast)
         self._toast_pill.setVisible(False)
 
+        # --- 120Hz Spring Overlay Effects & Motion Engine (0% CPU at rest) ---
+        self._fx_toolbar = self._attach_opacity(self._toolbar_pill, 1.0)
+        self._fx_mini = self._attach_opacity(self._mini_pill, 1.0)
+        self._fx_popover = self._attach_opacity(self._pen_popover, 0.0)
+        self._fx_strip = self._attach_opacity(self._page_strip, 0.0)
+        self._fx_lasso = self._attach_opacity(self._lasso_bar, 0.0)
+        self._fx_toast = self._attach_opacity(self._toast_pill, 0.0)
+
+        self._toolbar_spring = Spring(1.0, stiffness=500.0)
+        self._popover_spring = Spring(0.0, stiffness=460.0)
+        self._strip_spring = Spring(0.0, stiffness=420.0)
+        self._lasso_spring = Spring(0.0, stiffness=460.0)
+        self._toast_spring = Spring(0.0, stiffness=480.0)
+        self._ui_ticker = FrameTicker(self._on_ui_motion_frame, self, interval_ms=8)
+
+    @staticmethod
+    def _attach_opacity(widget: QWidget, initial: float) -> QGraphicsOpacityEffect:
+        fx = QGraphicsOpacityEffect(widget)
+        v = clamp(initial, 0.0, 1.0)
+        fx.setOpacity(v)
+        fx.setEnabled(v < 0.995)
+        widget.setGraphicsEffect(fx)
+        return fx
+
     @staticmethod
     def _vdiv() -> QFrame:
         f = QFrame()
@@ -1173,7 +1259,7 @@ class VelvetNotesEditorWidget(QWidget):
 
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
-        self._toast_timer.timeout.connect(lambda: self._toast_pill.setVisible(False))
+        self._toast_timer.timeout.connect(self._hide_toast)
 
         for seq, cb in (
             ("Ctrl+Z", self.undo),
@@ -1181,7 +1267,7 @@ class VelvetNotesEditorWidget(QWidget):
             ("Ctrl+Shift+Z", self.redo),
             ("Ctrl+S", lambda: (self.save_now(), self._show_toast("Tersimpan & PDF diperbarui"))),
             ("Ctrl+V", self._paste_clipboard_image),
-            ("Ctrl+0", self.canvas.fit_page_to_view),
+            ("Ctrl+0", lambda: self.canvas.fit_page_to_view(animate=True)),
             ("Delete", self._delete_lasso),
             ("PgUp", lambda: self.go_to_page(self._current_page_idx - 1)),
             ("PgDown", lambda: self.go_to_page(self._current_page_idx + 1)),
@@ -1189,6 +1275,86 @@ class VelvetNotesEditorWidget(QWidget):
             sc = QShortcut(QKeySequence(seq), self)
             sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             sc.activated.connect(cb)
+
+    def _set_overlay_target(
+        self,
+        spring: Spring,
+        widget: QWidget,
+        fx: QGraphicsOpacityEffect,
+        visible: bool,
+        *,
+        instant: bool = False,
+    ) -> None:
+        if instant:
+            spring.snap(1.0 if visible else 0.0)
+            fx.setOpacity(1.0 if visible else 0.0)
+            fx.setEnabled(False)
+            widget.setVisible(visible)
+            return
+        if visible:
+            if not widget.isVisible():
+                spring.snap(0.0)
+                fx.setEnabled(True)
+                fx.setOpacity(0.0)
+                widget.setVisible(True)
+            else:
+                fx.setEnabled(spring.value < 0.995)
+            spring.target = 1.0
+            self._ui_ticker.start()
+        else:
+            if not widget.isVisible() and spring.value <= 0.005:
+                spring.snap(0.0)
+                fx.setOpacity(0.0)
+                fx.setEnabled(False)
+                return
+            fx.setEnabled(True)
+            spring.target = 0.0
+            self._ui_ticker.start()
+
+    def _on_ui_motion_frame(self, dt: float) -> bool:
+        m_top = self._toolbar_spring.step(dt)
+        m_pop = self._popover_spring.step(dt)
+        m_str = self._strip_spring.step(dt)
+        m_las = self._lasso_spring.step(dt)
+        m_tst = self._toast_spring.step(dt)
+
+        for sp, w, fx in (
+            (self._popover_spring, self._pen_popover, self._fx_popover),
+            (self._strip_spring, self._page_strip, self._fx_strip),
+            (self._lasso_spring, self._lasso_bar, self._fx_lasso),
+            (self._toast_spring, self._toast_pill, self._fx_toast),
+        ):
+            v = clamp(sp.value, 0.0, 1.0)
+            if sp.target == 1.0 and v >= 0.995:
+                sp.snap(1.0)
+                fx.setOpacity(1.0)
+                fx.setEnabled(False)
+            elif sp.target == 0.0 and v <= 0.015:
+                sp.snap(0.0)
+                fx.setOpacity(0.0)
+                fx.setEnabled(False)
+                if w.isVisible():
+                    w.setVisible(False)
+            else:
+                fx.setEnabled(True)
+                fx.setOpacity(v)
+
+        top_v = clamp(self._toolbar_spring.value, 0.0, 1.0)
+        top_fx = self._fx_mini if self._toolbar_collapsed else self._fx_toolbar
+        if top_v >= 0.995:
+            self._toolbar_spring.snap(1.0)
+            top_fx.setOpacity(1.0)
+            top_fx.setEnabled(False)
+        else:
+            top_fx.setEnabled(True)
+            top_fx.setOpacity(top_v)
+
+        self._layout_overlays()
+        return m_top or m_pop or m_str or m_las or m_tst
+
+    def hideEvent(self, event) -> None:
+        self._ui_ticker.stop()
+        super().hideEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
@@ -1230,31 +1396,39 @@ class VelvetNotesEditorWidget(QWidget):
         if w <= 20 or h <= 20:
             return
 
+        t_top = clamp(self._toolbar_spring.value, 0.0, 1.0)
         active_top = self._mini_pill if self._toolbar_collapsed else self._toolbar_pill
         active_top.adjustSize()
         tw = min(w - 24, active_top.sizeHint().width())
         th = active_top.sizeHint().height()
-        active_top.setGeometry((w - tw) // 2, 12, tw, th)
+        top_dy = -int(round((1.0 - t_top) * 14.0))
+        active_top.setGeometry((w - tw) // 2, 12 + top_dy, tw, th)
         active_top.raise_()
 
         if self._pen_popover.isVisible():
+            t_pop = clamp(self._popover_spring.value, 0.0, 1.0)
             self._pen_popover.adjustSize()
             pw = min(w - 32, max(460, self._pen_popover.sizeHint().width()))
             ph = min(h - 90, self._pen_popover.sizeHint().height())
-            self._pen_popover.setGeometry((w - pw) // 2, 12 + th + 10, pw, ph)
+            pop_dy = -int(round((1.0 - t_pop) * 20.0))
+            self._pen_popover.setGeometry((w - pw) // 2, 12 + th + 10 + pop_dy, pw, ph)
             self._pen_popover.raise_()
 
         if self._page_strip.isVisible():
+            t_strip = clamp(self._strip_spring.value, 0.0, 1.0)
             sw = 136
             sh = min(h - 140, max(240, int(h * 0.65)))
-            self._page_strip.setGeometry(w - sw, (h - sh) // 2, sw, sh)
+            strip_dx = int(round((1.0 - t_strip) * (sw + 14)))
+            self._page_strip.setGeometry(w - sw + strip_dx, (h - sh) // 2, sw, sh)
             self._page_strip.raise_()
 
         if self._lasso_bar.isVisible():
+            t_lasso = clamp(self._lasso_spring.value, 0.0, 1.0)
             self._lasso_bar.adjustSize()
             lw = min(w - 32, self._lasso_bar.sizeHint().width())
             lh = self._lasso_bar.sizeHint().height()
-            self._lasso_bar.setGeometry((w - lw) // 2, h - lh - 64, lw, lh)
+            lasso_dy = int(round((1.0 - t_lasso) * 26.0))
+            self._lasso_bar.setGeometry((w - lw) // 2, h - lh - 64 + lasso_dy, lw, lh)
             self._lasso_bar.raise_()
 
         self._bottom_pill.adjustSize()
@@ -1264,10 +1438,12 @@ class VelvetNotesEditorWidget(QWidget):
         self._bottom_pill.raise_()
 
         if self._toast_pill.isVisible():
+            t_toast = clamp(self._toast_spring.value, 0.0, 1.0)
             self._toast_pill.adjustSize()
             tw2 = min(w - 40, self._toast_pill.sizeHint().width())
             th2 = self._toast_pill.sizeHint().height()
-            self._toast_pill.setGeometry(16, h - th2 - 16, tw2, th2)
+            toast_dy = int(round((1.0 - t_toast) * 20.0))
+            self._toast_pill.setGeometry(16, h - th2 - 16 + toast_dy, tw2, th2)
             self._toast_pill.raise_()
 
     # ------------------------------------------------------------ Load / Save
@@ -1281,17 +1457,25 @@ class VelvetNotesEditorWidget(QWidget):
         self._lasso = LassoSelection()
         self._has_unsaved = False
         self._pen_popover_open = False
-        self._pen_popover.setVisible(False)
+        self._page_strip_open = False
         self._toolbar_collapsed = False
+        self._ui_ticker.stop()
+        self._toolbar_spring.snap(1.0)
+        self._fx_toolbar.setOpacity(1.0)
+        self._fx_mini.setOpacity(1.0)
         self._toolbar_pill.setVisible(True)
         self._mini_pill.setVisible(False)
+        self._set_overlay_target(self._popover_spring, self._pen_popover, self._fx_popover, False, instant=True)
+        self._set_overlay_target(self._strip_spring, self._page_strip, self._fx_strip, False, instant=True)
+        self._set_overlay_target(self._lasso_spring, self._lasso_bar, self._fx_lasso, False, instant=True)
+        self._set_overlay_target(self._toast_spring, self._toast_pill, self._fx_toast, False, instant=True)
 
         self._load_tool_prefs_for_doc(doc)
         self.canvas.reset_viewport_fit()
         self._sync_ui_and_canvas(fit_view=False)
         self._refresh_page_strip()
         self._layout_overlays()
-        QTimer.singleShot(0, self.canvas.fit_page_to_view)
+        QTimer.singleShot(0, lambda: self.canvas.fit_page_to_view(animate=False))
         self.canvas.setFocus()
 
     def _load_tool_prefs_for_doc(self, doc: NoteDocument) -> None:
@@ -1431,13 +1615,14 @@ class VelvetNotesEditorWidget(QWidget):
             self.btn_next_pg.setEnabled(self._current_page_idx < len(self._doc.pages) - 1)
             self.btn_strip_toggle.setChecked(self._page_strip_open)
         else:
-            self._page_strip.setVisible(False)
+            self._page_strip_open = False
+            self._set_overlay_target(self._strip_spring, self._page_strip, self._fx_strip, False, instant=True)
 
-        # Lasso action strip
+        # Lasso action strip (smooth 120Hz spring glide)
         has_sel = not self._lasso.is_empty
-        self._lasso_bar.setVisible(has_sel)
         if has_sel:
             self._lbl_lasso.setText(f"{self._lasso.item_count} dipilih (geser langsung)")
+        self._set_overlay_target(self._lasso_spring, self._lasso_bar, self._fx_lasso, has_sel)
 
         self._layout_overlays()
 
@@ -1446,6 +1631,8 @@ class VelvetNotesEditorWidget(QWidget):
             item = self._quick_swatch_lay.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
         is_ink = self._tool_state.interaction_mode == CanvasInteractionMode.DRAW and self._tool_state.pen_tool not in (
             PenTool.HIGHLIGHTER, PenTool.ERASER_STROKE, PenTool.ERASER_AREA
@@ -1593,26 +1780,30 @@ class VelvetNotesEditorWidget(QWidget):
 
     def _set_pen_popover_open(self, visible: bool) -> None:
         self._pen_popover_open = visible
-        self._pen_popover.setVisible(visible)
         self.btn_palette.setChecked(visible)
         if visible:
             self._sync_pen_popover_controls()
+        self._set_overlay_target(self._popover_spring, self._pen_popover, self._fx_popover, visible)
         self._layout_overlays()
 
     def _toggle_toolbar_collapsed(self) -> None:
         self._toolbar_collapsed = not self._toolbar_collapsed
         self._toolbar_pill.setVisible(not self._toolbar_collapsed)
         self._mini_pill.setVisible(self._toolbar_collapsed)
+        self._toolbar_spring.snap(0.0)
+        self._toolbar_spring.target = 1.0
+        (self._fx_mini if self._toolbar_collapsed else self._fx_toolbar).setOpacity(0.0)
+        self._ui_ticker.start()
         if self._toolbar_collapsed:
             self._set_pen_popover_open(False)
         self._layout_overlays()
 
     def _toggle_page_strip(self) -> None:
         self._page_strip_open = not self._page_strip_open
-        self._page_strip.setVisible(self._page_strip_open)
         self.btn_strip_toggle.setChecked(self._page_strip_open)
         if self._page_strip_open:
             self._refresh_page_strip()
+        self._set_overlay_target(self._strip_spring, self._page_strip, self._fx_strip, self._page_strip_open)
         self._layout_overlays()
 
     def _on_quick_swatch_clicked(self, argb: int) -> None:
@@ -1996,6 +2187,9 @@ class VelvetNotesEditorWidget(QWidget):
 
     def _show_toast(self, msg: str) -> None:
         self._lbl_toast.setText(msg)
-        self._toast_pill.setVisible(True)
+        self._set_overlay_target(self._toast_spring, self._toast_pill, self._fx_toast, True)
         self._layout_overlays()
         self._toast_timer.start(2100)
+
+    def _hide_toast(self) -> None:
+        self._set_overlay_target(self._toast_spring, self._toast_pill, self._fx_toast, False)

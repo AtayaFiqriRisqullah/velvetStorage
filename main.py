@@ -66,6 +66,7 @@ from indexer import (
     scan_vault,
     to_roman,
 )
+from motion import FluidTransitionOverlay
 from preview_widgets import (
     VelvetCommandHubWidget,
     VelvetImagePreviewWidget,
@@ -581,6 +582,7 @@ class VelvetMainWindow(QMainWindow):
         self._build_drive_browser_page()
         self._build_velvet_notes_page()
         self.detail_stack.currentChanged.connect(self._on_detail_page_changed)
+        self._detail_transition = FluidTransitionOverlay(self.detail_stack)
         d_lay.addWidget(self.detail_stack, 1)
         self.splitter.addWidget(self.detail_panel)
 
@@ -881,6 +883,17 @@ class VelvetMainWindow(QMainWindow):
         self.velvet_notes_page.status_message.connect(lambda msg, tone: self.notify(msg, tone=tone))
         self.detail_stack.addWidget(self.velvet_notes_page)  # index 5
 
+    def _switch_detail_page(self, idx: int, *, direction: int | None = None) -> None:
+        cur = self.detail_stack.currentIndex()
+        if cur == idx:
+            return
+        if direction is None:
+            direction = 1 if idx >= cur else -1
+        if hasattr(self, "_detail_transition"):
+            self._detail_transition.switch_to(idx, direction=direction)
+        else:
+            self.detail_stack.setCurrentIndex(idx)
+
     def _on_detail_page_changed(self, idx: int) -> None:
         # Google Drive (4) and Velvet Notes (5) use the full width; restore explorer list elsewhere.
         self.list_panel.setVisible(idx not in (4, 5))
@@ -897,7 +910,7 @@ class VelvetMainWindow(QMainWindow):
             self.detail_panel.setVisible(True)
             self.btn_wide.set_active(False)
         self._showing_home = False
-        self.detail_stack.setCurrentIndex(4)
+        self._switch_detail_page(4, direction=1)
         self.drive_page.activate()
         self._refresh_sidebar()
 
@@ -911,7 +924,7 @@ class VelvetMainWindow(QMainWindow):
             self.detail_panel.setVisible(True)
             self.btn_wide.set_active(False)
         self._showing_home = False
-        self.detail_stack.setCurrentIndex(5)
+        self._switch_detail_page(5, direction=1)
         self.velvet_notes_page.activate()
         self._refresh_sidebar()
 
@@ -928,7 +941,7 @@ class VelvetMainWindow(QMainWindow):
             if cur == 5 and hasattr(self, "velvet_notes_page"):
                 self.velvet_notes_page.save_if_editing()
             idx = self._prev_detail_index if self._prev_detail_index not in (4, 5) else 3
-            self.detail_stack.setCurrentIndex(idx)
+            self._switch_detail_page(idx, direction=-1)
 
     def _drive_page_sync(self) -> None:
         if not self.settings["drive_folder_id"]:
@@ -1361,7 +1374,7 @@ class VelvetMainWindow(QMainWindow):
             self.btn_wide.set_active(False)
         self._showing_home = True
         self._refresh_command_hub()
-        self.detail_stack.setCurrentIndex(3)
+        self._switch_detail_page(3, direction=-1)
         self._refresh_sidebar()
 
     def _jump_to_course(self, semester: str, course: str) -> None:
@@ -1961,10 +1974,10 @@ class VelvetMainWindow(QMainWindow):
         if item["ext"] in NOTE_EXTENSIONS and abs_path and abs_path.is_file():
             self.pdf_preview.clear()
             self._load_note_editor(item, abs_path)
-            self.detail_stack.setCurrentIndex(1)
+            self._switch_detail_page(1)
         else:
             self._load_inspector(item, abs_path)
-            self.detail_stack.setCurrentIndex(2)
+            self._switch_detail_page(2)
         self._refresh_sidebar()
 
     def _sync_inspector_badge(self, item: dict) -> None:

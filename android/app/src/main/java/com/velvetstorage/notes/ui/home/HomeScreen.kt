@@ -280,100 +280,118 @@ fun HomeScreen(
                         driveFolderName = state.settings.driveFolderName,
                     )
 
-                    if (state.destination == NavDestination.GoogleDrive) {
-                        GoogleDriveBrowserTab(
-                            isSignedIn = state.settings.isSignedIn,
-                            driveFolderName = state.settings.driveFolderName,
-                            searchQuery = state.searchQuery,
-                            browserState = state.driveBrowser,
-                            localPdfRelPaths = state.localPdfRelPaths,
-                            onConnectDrive = onOpenSettings,
-                            onNavigateUp = viewModel::navigateDriveUp,
-                            onNavigateBreadcrumb = viewModel::navigateDriveBreadcrumb,
-                            onRefresh = viewModel::refreshDriveFolder,
-                            onToggleHiddenVelvet = viewModel::toggleShowHiddenVelvet,
-                            onCreateSubfolder = viewModel::createDriveSubfolder,
-                            onOpenSubfolder = viewModel::openDriveSubfolder,
-                            onOpenPdfOrDoc = { item ->
-                                viewModel.openDrivePdfInAnnotator(item) { noteId ->
-                                    onOpenNote(noteId)
-                                }
-                            },
-                            onOpenOtherFile = { item ->
-                                viewModel.downloadDriveNonPdfForExternalOpen(item) { file, mime ->
-                                    runCatching {
-                                        val uri = FileProvider.getUriForFile(
-                                            context,
-                                            "${context.packageName}.fileprovider",
-                                            file,
-                                        )
-                                        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                                            setDataAndType(uri, mime)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        context.startActivity(
-                                            Intent.createChooser(viewIntent, "Buka ${item.name}")
-                                        )
-                                    }.onFailure {
-                                        scope.launch {
-                                            snackbarHostState.showSnackbar("Tidak ada aplikasi untuk membuka ${item.name}.")
-                                        }
+                    AnimatedContent(
+                        targetState = state.destination == NavDestination.GoogleDrive,
+                        transitionSpec = {
+                            val slideSpec = spring<androidx.compose.ui.unit.IntOffset>(
+                                dampingRatio = 0.88f,
+                                stiffness = 440f,
+                            )
+                            (slideInHorizontally(initialOffsetX = { if (targetState) it / 8 else -it / 8 }, animationSpec = slideSpec) +
+                                fadeIn(tween(200))) togetherWith
+                                (slideOutHorizontally(targetOffsetX = { if (targetState) -it / 10 else it / 10 }, animationSpec = slideSpec) +
+                                    fadeOut(tween(140)))
+                        },
+                        modifier = Modifier.weight(1f),
+                        label = "homeContentSwitch",
+                    ) { isDriveTab ->
+                        if (isDriveTab) {
+                            GoogleDriveBrowserTab(
+                                isSignedIn = state.settings.isSignedIn,
+                                driveFolderName = state.settings.driveFolderName,
+                                searchQuery = state.searchQuery,
+                                browserState = state.driveBrowser,
+                                localPdfRelPaths = state.localPdfRelPaths,
+                                onConnectDrive = onOpenSettings,
+                                onNavigateUp = viewModel::navigateDriveUp,
+                                onNavigateBreadcrumb = viewModel::navigateDriveBreadcrumb,
+                                onRefresh = viewModel::refreshDriveFolder,
+                                onToggleHiddenVelvet = viewModel::toggleShowHiddenVelvet,
+                                onCreateSubfolder = viewModel::createDriveSubfolder,
+                                onOpenSubfolder = viewModel::openDriveSubfolder,
+                                onOpenPdfOrDoc = { item ->
+                                    viewModel.openDrivePdfInAnnotator(item) { noteId ->
+                                        onOpenNote(noteId)
                                     }
-                                }
-                            },
-                        )
-                    } else if (state.visibleNotes.isEmpty()) {
-                        EmptyNotesState(
-                            hasSearchQuery = state.searchQuery.isNotBlank(),
-                            isDriveConfigured = state.settings.isDriveConfigured,
-                            onCreateNote = { showNewNoteDialog = true },
-                            onImportPdf = {
-                                pendingImportFolder = activeFolderSuggestion
-                                pdfPickerLauncher.launch(arrayOf("application/pdf"))
-                            },
-                            onConnectDrive = onOpenSettings,
-                        )
-                    } else {
-                        LazyVerticalGrid(
-                            columns = GridCells.Adaptive(minSize = if (isTablet) 240.dp else 168.dp),
-                            contentPadding = PaddingValues(
-                                start = 20.dp,
-                                end = 20.dp,
-                                top = 8.dp,
-                                bottom = 96.dp,
-                            ),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
-                            modifier = Modifier.fillMaxSize(),
-                        ) {
-                            itemsIndexed(state.visibleNotes, key = { _, n -> n.noteId }) { idx, note ->
-                                NoteGridCard(
-                                    note = note,
-                                    staggerIndex = idx,
-                                    destinationKey = state.destination,
-                                    onClick = { onOpenNote(note.noteId) },
-                                    onRenameMove = { renameTarget = note },
-                                    onSharePdf = {
-                                        val pdfFile = app.noteRepository.getLocalPdfFile(note)
-                                        if (pdfFile.isFile) {
+                                },
+                                onOpenOtherFile = { item ->
+                                    viewModel.downloadDriveNonPdfForExternalOpen(item) { file, mime ->
+                                        runCatching {
                                             val uri = FileProvider.getUriForFile(
                                                 context,
                                                 "${context.packageName}.fileprovider",
-                                                pdfFile,
+                                                file,
                                             )
-                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                                type = "application/pdf"
-                                                putExtra(Intent.EXTRA_STREAM, uri)
-                                                putExtra(Intent.EXTRA_SUBJECT, note.title)
+                                            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                                setDataAndType(uri, mime)
                                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                             }
                                             context.startActivity(
-                                                Intent.createChooser(shareIntent, "Bagikan PDF Catatan")
+                                                Intent.createChooser(viewIntent, "Buka ${item.name}")
                                             )
+                                        }.onFailure {
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("Tidak ada aplikasi untuk membuka ${item.name}.")
+                                            }
                                         }
-                                    },
-                                    onDelete = { deleteTarget = note },
-                                )
+                                    }
+                                },
+                            )
+                        } else if (state.visibleNotes.isEmpty()) {
+                            EmptyNotesState(
+                                hasSearchQuery = state.searchQuery.isNotBlank(),
+                                isDriveConfigured = state.settings.isDriveConfigured,
+                                onCreateNote = { showNewNoteDialog = true },
+                                onImportPdf = {
+                                    pendingImportFolder = activeFolderSuggestion
+                                    pdfPickerLauncher.launch(arrayOf("application/pdf"))
+                                },
+                                onConnectDrive = onOpenSettings,
+                            )
+                        } else {
+                            LazyVerticalGrid(
+                                columns = GridCells.Adaptive(minSize = if (isTablet) 240.dp else 168.dp),
+                                contentPadding = PaddingValues(
+                                    start = 20.dp,
+                                    end = 20.dp,
+                                    top = 8.dp,
+                                    bottom = 96.dp,
+                                ),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                itemsIndexed(state.visibleNotes, key = { _, n -> n.noteId }) { idx, note ->
+                                    Box(modifier = Modifier.animateItem()) {
+                                        NoteGridCard(
+                                            note = note,
+                                            staggerIndex = idx,
+                                            destinationKey = state.destination,
+                                            onClick = { onOpenNote(note.noteId) },
+                                            onRenameMove = { renameTarget = note },
+                                            onSharePdf = {
+                                                val pdfFile = app.noteRepository.getLocalPdfFile(note)
+                                                if (pdfFile.isFile) {
+                                                    val uri = FileProvider.getUriForFile(
+                                                        context,
+                                                        "${context.packageName}.fileprovider",
+                                                        pdfFile,
+                                                    )
+                                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "application/pdf"
+                                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                                        putExtra(Intent.EXTRA_SUBJECT, note.title)
+                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    }
+                                                    context.startActivity(
+                                                        Intent.createChooser(shareIntent, "Bagikan PDF Catatan")
+                                                    )
+                                                }
+                                            },
+                                            onDelete = { deleteTarget = note },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

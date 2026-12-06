@@ -37,8 +37,8 @@ android {
         applicationId = "com.velvetstorage.notes"
         minSdk = 26
         targetSdk = 35
-        versionCode = (System.getenv("VELVET_VERSION_CODE")?.toIntOrNull() ?: 6)
-        versionName = (System.getenv("VELVET_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.2.2")
+        versionCode = (System.getenv("VELVET_VERSION_CODE")?.toIntOrNull() ?: 7)
+        versionName = (System.getenv("VELVET_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.3.0")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

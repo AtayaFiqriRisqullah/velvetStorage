@@ -238,7 +238,7 @@ fun EditorScreen(
             },
         )
 
-        // 2. Smoothly Morphing Top Floating Collapsible Pill Toolbar (Fast & Calm 120Hz)
+        // 2. Smoothly Morphing Top Floating Collapsible Pill Toolbar (Silky 120Hz Spring)
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -246,16 +246,17 @@ fun EditorScreen(
                 .padding(top = 10.dp, start = 12.dp, end = 12.dp)
                 .animateContentSize(
                     animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = Spring.StiffnessMediumLow,
+                        dampingRatio = 0.85f,
+                        stiffness = 480f,
                     )
                 ),
         ) {
             AnimatedContent(
                 targetState = state.toolbarCollapsed,
                 transitionSpec = {
-                    (fadeIn(tween(150)) + scaleIn(initialScale = 0.94f, animationSpec = tween(180))) togetherWith
-                        (fadeOut(tween(120)) + scaleOut(targetScale = 0.94f, animationSpec = tween(140)))
+                    val morphSpring = spring<Float>(dampingRatio = 0.84f, stiffness = 520f)
+                    (fadeIn(tween(150)) + scaleIn(initialScale = 0.92f, animationSpec = morphSpring)) togetherWith
+                        (fadeOut(tween(110)) + scaleOut(targetScale = 0.92f, animationSpec = morphSpring))
                 },
                 label = "toolbarMorph",
             ) { collapsed ->
@@ -333,18 +334,26 @@ fun EditorScreen(
             }
         }
 
-        // 3. Fluid Pen Tools + Full HSV Color Picker Popover
+        // 3. Fluid Pen Tools + Full HSV Color Picker Popover (120Hz Spring Pop)
         AnimatedVisibility(
             visible = state.showPenPopover && !state.toolbarCollapsed,
-            enter = fadeIn(tween(150)) +
+            enter = fadeIn(tween(140)) +
                 scaleIn(
-                    initialScale = 0.92f,
+                    initialScale = 0.90f,
                     transformOrigin = TransformOrigin(0.5f, 0f),
-                    animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
+                    animationSpec = spring(dampingRatio = 0.82f, stiffness = 500f),
                 ) +
-                slideInVertically(initialOffsetY = { -16 }),
+                slideInVertically(
+                    initialOffsetY = { -18 },
+                    animationSpec = spring(dampingRatio = 0.84f, stiffness = 500f),
+                ),
             exit = fadeOut(tween(110)) +
-                scaleOut(targetScale = 0.94f, transformOrigin = TransformOrigin(0.5f, 0f)),
+                scaleOut(
+                    targetScale = 0.93f,
+                    transformOrigin = TransformOrigin(0.5f, 0f),
+                    animationSpec = spring(dampingRatio = 0.90f, stiffness = 560f),
+                ) +
+                slideOutVertically(targetOffsetY = { -12 }, animationSpec = tween(110)),
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
@@ -369,7 +378,10 @@ fun EditorScreen(
         // 4. Live Temporary Stylus Hold Badge (e.g., while holding Xiaomi Smart Pen PageUp!)
         AnimatedVisibility(
             visible = !state.temporaryHoldBadge.isNullOrBlank(),
-            enter = fadeIn(tween(100)) + slideInVertically(initialOffsetY = { -20 }),
+            enter = fadeIn(tween(100)) + slideInVertically(
+                initialOffsetY = { -20 },
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = 540f),
+            ),
             exit = fadeOut(tween(100)) + slideOutVertically(targetOffsetY = { -20 }),
             modifier = Modifier
                 .align(Alignment.TopEnd)
@@ -391,17 +403,17 @@ fun EditorScreen(
             }
         }
 
-        // 5. Smoothly Sliding Right-Side Page Navigator Strip
+        // 5. Smoothly Sliding Right-Side Page Navigator Strip (120Hz Spring)
         AnimatedVisibility(
             visible = doc.mode != PageMode.INFINITE && state.showPageStrip,
             enter = slideInHorizontally(
                 initialOffsetX = { it },
-                animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
+                animationSpec = spring(dampingRatio = 0.86f, stiffness = 460f),
             ) + fadeIn(tween(140)),
             exit = slideOutHorizontally(
                 targetOffsetX = { it },
-                animationSpec = tween(160),
-            ) + fadeOut(tween(120)),
+                animationSpec = spring(dampingRatio = 0.92f, stiffness = 520f),
+            ) + fadeOut(tween(110)),
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .width(128.dp)
@@ -486,14 +498,15 @@ fun EditorScreen(
             }
         }
 
-        // 6. Smoothly Sliding Lasso Floating Action Strip
+        // 6. Smoothly Sliding Lasso Floating Action Strip (120Hz Spring)
         AnimatedVisibility(
             visible = !state.lassoSelection.isEmpty,
             enter = slideInVertically(
                 initialOffsetY = { it / 2 },
-                animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
-            ) + fadeIn(tween(140)),
-            exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(tween(110)),
+                animationSpec = spring(dampingRatio = 0.80f, stiffness = 520f),
+            ) + scaleIn(initialScale = 0.94f, animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f)) +
+                fadeIn(tween(130)),
+            exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(tween(100)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 72.dp, start = 16.dp, end = 16.dp),
@@ -566,9 +579,9 @@ fun EditorScreen(
                         .clip(RoundedCornerShape(8.dp))
                         .clickable {
                             if (doc.mode == PageMode.INFINITE) {
-                                canvasViewRef?.centerOnInfiniteContent()
+                                canvasViewRef?.centerOnInfiniteContent(animate = true)
                             } else {
-                                canvasViewRef?.fitPageToView()
+                                canvasViewRef?.fitPageToView(animate = true)
                             }
                         }
                         .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -587,12 +600,22 @@ fun EditorScreen(
                             modifier = Modifier.size(18.dp),
                         )
                     }
-                    Text(
-                        text = "${state.currentPageIndex + 1} / ${doc.pages.size}",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    AnimatedContent(
+                        targetState = state.currentPageIndex,
+                        transitionSpec = {
+                            val dir = if (targetState > initialState) 1 else -1
+                            (slideInVertically(initialOffsetY = { dir * 14 }) + fadeIn(tween(140))) togetherWith
+                                (slideOutVertically(targetOffsetY = { -dir * 14 }) + fadeOut(tween(110)))
+                        },
+                        label = "pageCounterFlip",
+                    ) { idx ->
+                        Text(
+                            text = "${idx + 1} / ${doc.pages.size}",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                     IconButton(
                         onClick = { viewModel.goToPage(state.currentPageIndex + 1) },
                         enabled = state.currentPageIndex < doc.pages.lastIndex,
@@ -626,11 +649,15 @@ fun EditorScreen(
             }
         }
 
-        // 8. Smooth Shortcut & Status Feedback Pill
+        // 8. Smooth Shortcut & Status Feedback Pill (120Hz Spring)
         AnimatedVisibility(
             visible = !state.toastMessage.isNullOrBlank(),
-            enter = slideInVertically(initialOffsetY = { 24 }) + fadeIn(tween(140)),
-            exit = slideOutVertically(targetOffsetY = { 24 }) + fadeOut(tween(120)),
+            enter = slideInVertically(
+                initialOffsetY = { 26 },
+                animationSpec = spring(dampingRatio = 0.80f, stiffness = 520f),
+            ) + scaleIn(initialScale = 0.94f, animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f)) +
+                fadeIn(tween(130)),
+            exit = slideOutVertically(targetOffsetY = { 22 }) + fadeOut(tween(110)),
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .padding(16.dp),

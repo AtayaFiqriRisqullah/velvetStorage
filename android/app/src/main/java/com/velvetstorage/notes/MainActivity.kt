@@ -12,6 +12,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -57,6 +58,8 @@ private sealed class AppScreen {
     data object Settings : AppScreen()
 }
 
+private val VelvetFluidOut = CubicBezierEasing(0.16f, 1.0f, 0.30f, 1.0f)
+
 class MainActivity : ComponentActivity() {
 
     private var activeScreen by mutableStateOf<AppScreen>(AppScreen.Home)
@@ -80,65 +83,47 @@ class MainActivity : ComponentActivity() {
                 val latestKeyTest by stylusTestInfo.collectAsState()
 
                 Box(modifier = Modifier.fillMaxSize()) {
-                    // Expressive Persona 3 Reload screen transitions
+                    // Silky 120Hz critically-damped spring screen transitions (zero jank, liquid feel)
                     AnimatedContent(
                         targetState = activeScreen,
                         transitionSpec = {
+                            val slideSpring = spring<androidx.compose.ui.unit.IntOffset>(
+                                dampingRatio = 0.88f,
+                                stiffness = 420f,
+                            )
+                            val scaleSpring = spring<Float>(
+                                dampingRatio = 0.88f,
+                                stiffness = 420f,
+                            )
                             when {
                                 targetState is AppScreen.Editor -> {
-                                    (slideInHorizontally(
-                                        initialOffsetX = { (it * 0.14f).toInt() },
-                                        animationSpec = spring(
-                                            dampingRatio = Spring.DampingRatioLowBouncy,
-                                            stiffness = Spring.StiffnessMediumLow,
-                                        ),
-                                    ) + scaleIn(
-                                        initialScale = 0.94f,
-                                        animationSpec = tween(260, easing = FastOutSlowInEasing),
-                                    ) + fadeIn(tween(220))) togetherWith
-                                        (scaleOut(targetScale = 0.96f, animationSpec = tween(180)) + fadeOut(tween(160)))
+                                    (slideInHorizontally(initialOffsetX = { (it * 0.12f).toInt() }, animationSpec = slideSpring) +
+                                        scaleIn(initialScale = 0.945f, animationSpec = scaleSpring) +
+                                        fadeIn(tween(220, easing = VelvetFluidOut))) togetherWith
+                                        (scaleOut(targetScale = 0.965f, animationSpec = scaleSpring) +
+                                            fadeOut(tween(150, easing = FastOutSlowInEasing)))
                                 }
 
                                 initialState is AppScreen.Editor && targetState is AppScreen.Home -> {
-                                    (scaleIn(
-                                        initialScale = 0.95f,
-                                        animationSpec = spring(
-                                            dampingRatio = Spring.DampingRatioLowBouncy,
-                                            stiffness = Spring.StiffnessMediumLow,
-                                        ),
-                                    ) + fadeIn(tween(220))) togetherWith
-                                        (slideOutHorizontally(
-                                            targetOffsetX = { (it * 0.12f).toInt() },
-                                            animationSpec = tween(200),
-                                        ) + fadeOut(tween(170)))
+                                    (scaleIn(initialScale = 0.96f, animationSpec = scaleSpring) +
+                                        fadeIn(tween(210, easing = VelvetFluidOut))) togetherWith
+                                        (slideOutHorizontally(targetOffsetX = { (it * 0.10f).toInt() }, animationSpec = slideSpring) +
+                                            scaleOut(targetScale = 0.95f, animationSpec = scaleSpring) +
+                                            fadeOut(tween(150, easing = FastOutSlowInEasing)))
                                 }
 
                                 targetState is AppScreen.Settings -> {
-                                    (slideInHorizontally(
-                                        initialOffsetX = { (it * 0.25f).toInt() },
-                                        animationSpec = spring(
-                                            dampingRatio = Spring.DampingRatioLowBouncy,
-                                            stiffness = Spring.StiffnessMediumLow,
-                                        ),
-                                    ) + fadeIn(tween(220))) togetherWith
-                                        (slideOutHorizontally(
-                                            targetOffsetX = { -(it * 0.08f).toInt() },
-                                            animationSpec = tween(180),
-                                        ) + fadeOut(tween(160)))
+                                    (slideInHorizontally(initialOffsetX = { (it * 0.20f).toInt() }, animationSpec = slideSpring) +
+                                        fadeIn(tween(210, easing = VelvetFluidOut))) togetherWith
+                                        (slideOutHorizontally(targetOffsetX = { -(it * 0.07f).toInt() }, animationSpec = slideSpring) +
+                                            fadeOut(tween(150)))
                                 }
 
                                 else -> {
-                                    (slideInHorizontally(
-                                        initialOffsetX = { -(it * 0.15f).toInt() },
-                                        animationSpec = spring(
-                                            dampingRatio = Spring.DampingRatioLowBouncy,
-                                            stiffness = Spring.StiffnessMediumLow,
-                                        ),
-                                    ) + fadeIn(tween(220))) togetherWith
-                                        (slideOutHorizontally(
-                                            targetOffsetX = { (it * 0.18f).toInt() },
-                                            animationSpec = tween(180),
-                                        ) + fadeOut(tween(160)))
+                                    (slideInHorizontally(initialOffsetX = { -(it * 0.14f).toInt() }, animationSpec = slideSpring) +
+                                        fadeIn(tween(210, easing = VelvetFluidOut))) togetherWith
+                                        (slideOutHorizontally(targetOffsetX = { (it * 0.14f).toInt() }, animationSpec = slideSpring) +
+                                            fadeOut(tween(150)))
                                 }
                             }
                         },

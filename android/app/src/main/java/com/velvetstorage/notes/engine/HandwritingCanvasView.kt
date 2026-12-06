@@ -1,5 +1,6 @@
 package com.velvetstorage.notes.engine
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
@@ -15,7 +16,10 @@ import android.util.LruCache
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.VelocityTracker
 import android.view.View
+import android.view.animation.PathInterpolator
+import android.widget.OverScroller
 import com.velvetstorage.notes.data.model.CanvasImageItem
 import com.velvetstorage.notes.data.model.NotePage
 import com.velvetstorage.notes.data.model.PageMode
@@ -130,10 +134,48 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var lastDragWorldX = 0f
     private var lastDragWorldY = 0f
 
-    // Pan / Pinch-zoom state
+    // Pan / Pinch-zoom / 120Hz Inertial Momentum Fling state
     private var isPanning = false
     private var lastPanScreenX = 0f
     private var lastPanScreenY = 0f
+    private val flingScroller = OverScroller(context)
+    private var velocityTracker: VelocityTracker? = null
+    private var lastFlingX = 0
+    private var lastFlingY = 0
+    private var cameraAnimator: ValueAnimator? = null
+    private val fluidOutInterpolator = PathInterpolator(0.16f, 1.0f, 0.30f, 1.0f)
+
+    // Auto-Shape tactile electric-cyan snap pulse
+    private var snapPulsePath: Path? = null
+    private var snapPulseProgress = 1f
+    private var snapPulseAnimator: ValueAnimator? = null
+    private val snapPulsePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#16CFFB")
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    // Marching-ants lasso dash phase (only ticks while selection is visible)
+    private var lassoDashPhase = 0f
+    private var lastLassoTickMs = 0L
+
+    private val flingStepRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (flingScroller.computeScrollOffset()) {
+                val curX = flingScroller.currX
+                val curY = flingScroller.currY
+                panX += (curX - lastFlingX).toFloat()
+                panY += (curY - lastFlingY).toFloat()
+                lastFlingX = curX
+                lastFlingY = curY
+                invalidate()
+                postOnAnimation(this)
+            } else {
+                schedulePdfZoomRefresh()
+            }
+        }
+    }
 
     // 2-finger Undo / 3-finger Redo quick tap tracker
     private var multiTapStartMs = 0L
@@ -191,6 +233,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
+                stopCameraMotion()
                 val prevZoom = zoomScale
                 val nextZoom = (zoomScale * detector.scaleFactor).coerceIn(0.35f, 6.0f)
                 if (nextZoom == prevZoom) return false
@@ -248,43 +291,92 @@ class HandwritingCanvasView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun fitPageToView() {
+    fun fitPageToView(animate: Boolean = false) {
         if (width <= 0 || height <= 0) return
         val marginPx = 36f
+        val targetZoom: Float
+        val targetPanX: Float
+        val targetPanY: Float
         if (pageMode == PageMode.INFINITE) {
-            zoomScale = 1.0f
-            panX = width * 0.12f
-            panY = height * 0.12f
+            targetZoom = 1.0f
+            targetPanX = width * 0.12f
+            targetPanY = height * 0.12f
         } else {
             val availW = (width - marginPx * 2f).coerceAtLeast(100f)
             val availH = (height - marginPx * 2f).coerceAtLeast(100f)
-            val fitScale = min(availW / page.widthPt, availH / page.heightPt).coerceIn(0.45f, 3.0f)
-            zoomScale = fitScale
-            panX = (width - page.widthPt * zoomScale) * 0.5f
-            panY = max(marginPx, (height - page.heightPt * zoomScale) * 0.5f)
+            targetZoom = min(availW / page.widthPt, availH / page.heightPt).coerceIn(0.45f, 3.0f)
+            targetPanX = (width - page.widthPt * targetZoom) * 0.5f
+            targetPanY = max(marginPx, (height - page.heightPt * targetZoom) * 0.5f)
         }
         hasInitializedViewport = true
-        onZoomChanged?.invoke(zoomScale)
-        schedulePdfZoomRefresh()
-        invalidate()
+        if (animate) {
+            animateViewportTo(targetZoom, targetPanX, targetPanY)
+        } else {
+            stopCameraMotion()
+            zoomScale = targetZoom
+            panX = targetPanX
+            panY = targetPanY
+            onZoomChanged?.invoke(zoomScale)
+            schedulePdfZoomRefresh()
+            invalidate()
+        }
     }
 
-    fun centerOnInfiniteContent() {
+    fun centerOnInfiniteContent(animate: Boolean = false) {
         if (width <= 0 || height <= 0) return
         val bounds = StrokeGeometry.computePageContentBounds(page, marginPt = 40f)
         if (bounds == null) {
-            fitPageToView()
+            fitPageToView(animate = animate)
             return
         }
-        val fitScale = min(
+        val targetZoom = min(
             (width - 64f) / bounds.width,
             (height - 64f) / bounds.height,
         ).coerceIn(0.4f, 2.5f)
-        zoomScale = fitScale
-        panX = width * 0.5f - bounds.centerX * zoomScale
-        panY = height * 0.5f - bounds.centerY * zoomScale
-        onZoomChanged?.invoke(zoomScale)
-        invalidate()
+        val targetPanX = width * 0.5f - bounds.centerX * targetZoom
+        val targetPanY = height * 0.5f - bounds.centerY * targetZoom
+        if (animate) {
+            animateViewportTo(targetZoom, targetPanX, targetPanY)
+        } else {
+            stopCameraMotion()
+            zoomScale = targetZoom
+            panX = targetPanX
+            panY = targetPanY
+            onZoomChanged?.invoke(zoomScale)
+            invalidate()
+        }
+    }
+
+    private fun animateViewportTo(targetZoom: Float, targetPanX: Float, targetPanY: Float) {
+        stopCameraMotion()
+        val startZoom = zoomScale
+        val startPanX = panX
+        val startPanY = panY
+        cameraAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 280L
+            interpolator = fluidOutInterpolator
+            addUpdateListener { anim ->
+                val t = anim.animatedValue as Float
+                zoomScale = startZoom + (targetZoom - startZoom) * t
+                panX = startPanX + (targetPanX - startPanX) * t
+                panY = startPanY + (targetPanY - startPanY) * t
+                onZoomChanged?.invoke(zoomScale)
+                invalidate()
+                if (t >= 0.999f) {
+                    schedulePdfZoomRefresh()
+                }
+            }
+            start()
+        }
+    }
+
+    private fun stopCameraMotion() {
+        cameraAnimator?.cancel()
+        cameraAnimator = null
+        if (!flingScroller.isFinished) {
+            flingScroller.forceFinished(true)
+        }
+        removeCallbacks(flingStepRunnable)
     }
 
     fun getViewportCenterWorld(): Pair<Float, Float> {
@@ -296,12 +388,17 @@ class HandwritingCanvasView(context: Context) : View(context) {
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (!hasInitializedViewport && w > 0 && h > 0) {
-            fitPageToView()
+            fitPageToView(animate = false)
         }
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        stopCameraMotion()
+        snapPulseAnimator?.cancel()
+        snapPulseAnimator = null
+        velocityTracker?.recycle()
+        velocityTracker = null
         removeCallbacks(holdSnapRunnable)
         removeCallbacks(pdfZoomSettleRunnable)
         strokeRenderCache.clear()
@@ -349,6 +446,29 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
         }
 
+        // Tactile Auto-Shape electric-cyan pulse halo when Hold-to-Snap locks a shape
+        val pulseP = snapPulsePath
+        if (pulseP != null && snapPulseProgress < 0.999f) {
+            val inv = (1f - snapPulseProgress).coerceIn(0f, 1f)
+            snapPulsePaint.alpha = (inv * 185f).toInt().coerceIn(0, 255)
+            snapPulsePaint.strokeWidth = ((3.5f + snapPulseProgress * 16f) / zoomScale).coerceAtLeast(1.5f)
+            canvas.drawPath(pulseP, snapPulsePaint)
+        }
+
+        // Advance marching-ants dash phase smoothly only while lasso is visible (0% CPU when idle)
+        val hasLassoOverlay = (isDrawingLasso && lassoPolygon.size >= 2) || lassoSelection.bounds != null
+        if (hasLassoOverlay) {
+            val nowMs = SystemClock.uptimeMillis()
+            val dtSec = if (lastLassoTickMs == 0L) 0.016f else ((nowMs - lastLassoTickMs).coerceIn(1L, 50L) / 1000f)
+            lastLassoTickMs = nowMs
+            lassoDashPhase = (lassoDashPhase + dtSec * 36f) % 32f
+            val scaledDash = DashPathEffect(floatArrayOf(10f / zoomScale, 6f / zoomScale), -lassoDashPhase / zoomScale)
+            lassoPathPaint.pathEffect = scaledDash
+            selectionBoxPaint.pathEffect = scaledDash
+        } else {
+            lastLassoTickMs = 0L
+        }
+
         // Draw active lasso freehand loop
         if (isDrawingLasso && lassoPolygon.size >= 2) {
             tempPath.reset()
@@ -376,6 +496,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
 
         canvas.restore()
+
+        if (hasLassoOverlay) {
+            postOnAnimation { invalidate() }
+        }
     }
 
     private fun drawInfiniteWorld(canvas: Canvas) {
@@ -542,11 +666,19 @@ class HandwritingCanvasView(context: Context) : View(context) {
         val cy = focalY(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                stopCameraMotion()
                 isPanning = true
                 lastPanScreenX = cx
                 lastPanScreenY = cy
+                if (velocityTracker == null) {
+                    velocityTracker = VelocityTracker.obtain()
+                } else if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    velocityTracker?.clear()
+                }
+                velocityTracker?.addMovement(event)
             }
             MotionEvent.ACTION_MOVE -> {
+                velocityTracker?.addMovement(event)
                 if (isPanning && !scaleDetector.isInProgress) {
                     panX += cx - lastPanScreenX
                     panY += cy - lastPanScreenY
@@ -560,8 +692,34 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 lastPanScreenX = remaining.first
                 lastPanScreenY = remaining.second
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP -> {
                 isPanning = false
+                if (!scaleDetector.isInProgress) {
+                    velocityTracker?.let { vt ->
+                        vt.addMovement(event)
+                        vt.computeCurrentVelocity(1000, 9000f)
+                        val vx = vt.xVelocity.toInt()
+                        val vy = vt.yVelocity.toInt()
+                        if (hypot(vx.toFloat(), vy.toFloat()) > 220f) {
+                            lastFlingX = 0
+                            lastFlingY = 0
+                            flingScroller.fling(
+                                0, 0,
+                                vx, vy,
+                                -120_000, 120_000,
+                                -120_000, 120_000,
+                            )
+                            postOnAnimation(flingStepRunnable)
+                        }
+                    }
+                }
+                velocityTracker?.recycle()
+                velocityTracker = null
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                isPanning = false
+                velocityTracker?.recycle()
+                velocityTracker = null
             }
         }
         return true
@@ -574,6 +732,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     ): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                stopCameraMotion()
                 parent?.requestDisallowInterceptTouchEvent(true)
                 if (!lassoSelection.isEmpty) {
                     lassoSelection = LassoSelection()
@@ -832,6 +991,17 @@ class HandwritingCanvasView(context: Context) : View(context) {
             isAutoShape = true,
         )
         strokeSnappedInGesture = true
+        snapPulsePath = BrushRenderer.buildSmoothPath(recognized.points)
+        snapPulseAnimator?.cancel()
+        snapPulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 280L
+            interpolator = fluidOutInterpolator
+            addUpdateListener { anim ->
+                snapPulseProgress = anim.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         onAutoShapeSnapped?.invoke(recognized.type)
         invalidate()

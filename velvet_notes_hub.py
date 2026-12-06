@@ -13,7 +13,8 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPen
 from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -31,8 +32,9 @@ from PyQt6.QtWidgets import (
 )
 
 from indexer import list_vault_folders
+from motion import FluidTransitionOverlay, FrameTicker, Spring, clamp
 from settings_store import SettingsStore
-from theme import sp
+from theme import lerp_color, sp
 from velvet_notes_editor import NewNoteDialog, VelvetNotesEditorWidget, _chip_btn
 from velvet_notes_model import (
     NoteDocument,
@@ -118,20 +120,15 @@ class _NoteCard(QFrame):
         self.setObjectName("velvetCard")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedSize(262, 272)
-        self.setStyleSheet("""
-            QFrame#velvetCard {
-                background: #071D4E;
-                border: 1.5px solid #14428A;
-                border-radius: 14px;
-            }
-            QFrame#velvetCard:hover {
-                border-color: #16CFFB;
-                background: #0B296B;
-            }
-        """)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setStyleSheet("QFrame#velvetCard { background: transparent; border: none; }")
+
+        self._hover_spring = Spring(0.0, stiffness=420.0)
+        self._press_spring = Spring(0.0, stiffness=560.0)
+        self._ticker = FrameTicker(self._on_anim_frame, self, interval_ms=8)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setContentsMargins(11, 11, 11, 11)
         lay.setSpacing(6)
 
         thumb_lbl = QLabel()
@@ -181,6 +178,75 @@ class _NoteCard(QFrame):
         row.addWidget(b_del)
         lay.addLayout(row)
 
+    def _on_anim_frame(self, dt: float) -> bool:
+        m1 = self._hover_spring.step(dt)
+        m2 = self._press_spring.step(dt)
+        self.update()
+        return m1 or m2
+
+    def enterEvent(self, event) -> None:
+        self._hover_spring.target = 1.0
+        self._ticker.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hover_spring.target = 0.0
+        self._press_spring.target = 0.0
+        self._ticker.start()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        self._press_spring.target = 1.0
+        self._ticker.start()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._press_spring.target = 0.0
+        self._ticker.start()
+        super().mouseReleaseEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._ticker.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        hv = clamp(self._hover_spring.value, 0.0, 1.0)
+        pr = clamp(self._press_spring.value, 0.0, 1.0)
+
+        inset = 1.0 + pr * 1.4
+        lift_y = -hv * 1.2 + pr * 1.0
+        rect = QRectF(inset, inset + max(0.0, lift_y), self.width() - inset * 2.0, self.height() - inset * 2.0 - max(0.0, lift_y))
+
+        # Subtle outer electric-cyan bloom on hover
+        if hv > 0.02:
+            p.setPen(QPen(QColor(22, 207, 251, int(round(58 * hv))), 3.5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(rect.adjusted(-0.5, -0.5, 0.5, 0.5), 14.5, 14.5)
+
+        bg_top = lerp_color(QColor("#071D4E"), QColor("#0E3582"), hv)
+        bg_bot = lerp_color(QColor("#05153A"), QColor("#08235C"), hv)
+        grad = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.bottom())
+        grad.setColorAt(0.0, bg_top)
+        grad.setColorAt(1.0, bg_bot)
+
+        border_col = lerp_color(QColor("#14428A"), QColor("#16CFFB"), hv)
+        p.setBrush(grad)
+        p.setPen(QPen(border_col, 1.5 + 0.5 * hv))
+        p.drawRoundedRect(rect, 14.0, 14.0)
+
+        # Crisp P3R top rim caustic sheen
+        if hv > 0.02:
+            sheen = QLinearGradient(rect.left() + 18.0, rect.top(), rect.right() - 18.0, rect.top())
+            sheen.setColorAt(0.0, QColor(119, 254, 252, 0))
+            sheen.setColorAt(0.5, QColor(119, 254, 252, int(round(140 * hv))))
+            sheen.setColorAt(1.0, QColor(119, 254, 252, 0))
+            p.setPen(QPen(sheen, 1.6))
+            p.drawLine(int(rect.left() + 16), int(rect.top() + 1), int(rect.right() - 16), int(rect.top() + 1))
+
+        p.end()
+
     def mouseDoubleClickEvent(self, event) -> None:
         self.open_clicked.emit(self.summary.note_id)
         super().mouseDoubleClickEvent(event)
@@ -221,6 +287,7 @@ class VelvetNotesHubPage(QWidget):
         self.editor.open_pdf_external.connect(self.open_pdf_external.emit)
         self.editor.status_feedback.connect(self.status_message.emit)
         self.stack.addWidget(self.editor)  # index 1
+        self._stack_transition = FluidTransitionOverlay(self.stack)
 
     def _build_library_page(self) -> None:
         sc = self.ui_scale
@@ -513,10 +580,10 @@ class VelvetNotesHubPage(QWidget):
 
     def _open_in_editor(self, repo: VelvetNotesRepo, doc: NoteDocument) -> None:
         self.editor.open_document(repo, doc)
-        self.stack.setCurrentIndex(1)
+        self._stack_transition.switch_to(1, direction=1)
 
     def _on_editor_back(self) -> None:
-        self.stack.setCurrentIndex(0)
+        self._stack_transition.switch_to(0, direction=-1)
         self.refresh_library()
 
     def _rename_note(self, note_id: str) -> None:

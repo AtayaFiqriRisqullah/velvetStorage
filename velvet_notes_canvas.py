@@ -30,6 +30,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QWidget
 
+from motion import FrameTicker, Spring, clamp
 from velvet_notes_engine import (
     LassoController,
     LassoSelection,
@@ -83,11 +84,31 @@ class HandwritingCanvasWidget(QWidget):
         self._assets_dir: Path | None = None
         self._pdf_bg: QImage | None = None
 
-        # World <-> Screen camera transform
+        # World <-> Screen camera transform + 120Hz spring targets
         self._zoom: float = 1.0
         self._pan_x: float = 0.0
         self._pan_y: float = 0.0
+        self._zoom_spring = Spring(1.0, stiffness=440.0)
+        self._pan_x_spring = Spring(0.0, stiffness=440.0)
+        self._pan_y_spring = Spring(0.0, stiffness=440.0)
         self._viewport_initialized: bool = False
+
+        # Inertial momentum fling panning state
+        self._drag_vx: float = 0.0
+        self._drag_vy: float = 0.0
+        self._last_pan_time: float = 0.0
+        self._fling_vx: float = 0.0
+        self._fling_vy: float = 0.0
+
+        # Auto-Shape electric-cyan snap pulse (300ms expanding halo)
+        self._snap_pulse_points: list[StrokePoint] = []
+        self._snap_pulse_t: float = 1.0
+
+        # Animated marching-ants lasso phase (ticks only while lasso is visible)
+        self._lasso_dash_offset: float = 0.0
+
+        # Unified 120Hz motion ticker (auto-stops when all motion is idle -> 0% CPU)
+        self._motion_ticker = FrameTicker(self._on_motion_frame, self, interval_ms=8)
 
         # Active stroke state
         self._active_stroke: VectorStroke | None = None
@@ -131,6 +152,121 @@ class HandwritingCanvasWidget(QWidget):
         self._pdf_zoom_timer.setSingleShot(True)
         self._pdf_zoom_timer.timeout.connect(self._emit_pdf_zoom_settled)
 
+    # -------------------------------------------------------- Motion Engine
+    def _cancel_camera_motion(self) -> None:
+        self._fling_vx = 0.0
+        self._fling_vy = 0.0
+        self._zoom_spring.snap(self._zoom)
+        self._pan_x_spring.snap(self._pan_x)
+        self._pan_y_spring.snap(self._pan_y)
+
+    def _set_camera_target(self, target_zoom: float, target_pan_x: float, target_pan_y: float, *, animate: bool) -> None:
+        z = max(0.30, min(6.0, float(target_zoom)))
+        px = float(target_pan_x)
+        py = float(target_pan_y)
+        self._fling_vx = 0.0
+        self._fling_vy = 0.0
+        if not animate:
+            self._zoom = z
+            self._pan_x = px
+            self._pan_y = py
+            self._zoom_spring.snap(z)
+            self._pan_x_spring.snap(px)
+            self._pan_y_spring.snap(py)
+            self.zoom_changed.emit(self._zoom)
+            self._schedule_pdf_zoom_refresh()
+            self.update()
+            return
+        self._zoom_spring.value = self._zoom
+        self._pan_x_spring.value = self._pan_x
+        self._pan_y_spring.value = self._pan_y
+        self._zoom_spring.target = z
+        self._pan_x_spring.target = px
+        self._pan_y_spring.target = py
+        self._motion_ticker.start()
+
+    def _trigger_snap_pulse(self, points: list[StrokePoint]) -> None:
+        if len(points) >= 2:
+            self._snap_pulse_points = list(points)
+            self._snap_pulse_t = 0.0
+            self._motion_ticker.start()
+
+    def _has_active_lasso_visual(self) -> bool:
+        return self._is_drawing_lasso or (not self._lasso.is_empty and self._lasso.bounds is not None)
+
+    def _ensure_lasso_ticker(self) -> None:
+        if self._has_active_lasso_visual():
+            self._motion_ticker.start()
+
+    def _on_motion_frame(self, dt: float) -> bool:
+        keep_running = False
+        prev_zoom = self._zoom
+
+        # 1. Inertial momentum fling panning (exponential friction)
+        if abs(self._fling_vx) > 0.1 or abs(self._fling_vy) > 0.1:
+            self._pan_x += self._fling_vx * dt
+            self._pan_y += self._fling_vy * dt
+            decay = math.exp(-7.2 * dt)
+            self._fling_vx *= decay
+            self._fling_vy *= decay
+            if math.hypot(self._fling_vx, self._fling_vy) < 18.0:
+                self._fling_vx = 0.0
+                self._fling_vy = 0.0
+            else:
+                keep_running = True
+            self._pan_x_spring.snap(self._pan_x)
+            self._pan_y_spring.snap(self._pan_y)
+        else:
+            # 2. Smooth 120Hz spring camera interpolation (wheel zoom/scroll & fit-to-view)
+            zm = self._zoom_spring.step(dt)
+            xm = self._pan_x_spring.step(dt)
+            ym = self._pan_y_spring.step(dt)
+            if zm or xm or ym:
+                # Settle crisp once visually indistinguishable (<0.25px and <0.0005 zoom)
+                zoom_done = (
+                    abs(self._zoom_spring.target - self._zoom_spring.value) < 0.0005
+                    and abs(self._zoom_spring.velocity) < 0.015
+                )
+                pan_done = (
+                    abs(self._pan_x_spring.target - self._pan_x_spring.value) < 0.25
+                    and abs(self._pan_y_spring.target - self._pan_y_spring.value) < 0.25
+                    and abs(self._pan_x_spring.velocity) < 3.0
+                    and abs(self._pan_y_spring.velocity) < 3.0
+                )
+                if zoom_done and pan_done:
+                    self._zoom_spring.snap(self._zoom_spring.target)
+                    self._pan_x_spring.snap(self._pan_x_spring.target)
+                    self._pan_y_spring.snap(self._pan_y_spring.target)
+                else:
+                    keep_running = True
+                self._zoom = max(0.30, min(6.0, self._zoom_spring.value))
+                self._pan_x = self._pan_x_spring.value
+                self._pan_y = self._pan_y_spring.value
+                if abs(self._zoom - prev_zoom) > 1e-4:
+                    self.zoom_changed.emit(self._zoom)
+                    self._schedule_pdf_zoom_refresh()
+
+        # 3. Auto-Shape electric-cyan snap glow pulse (~300ms)
+        if self._snap_pulse_t < 1.0:
+            self._snap_pulse_t = min(1.0, self._snap_pulse_t + dt / 0.30)
+            if self._snap_pulse_t < 1.0:
+                keep_running = True
+            else:
+                self._snap_pulse_points.clear()
+
+        # 4. Marching-ants lasso animation (strictly only while lasso is visible)
+        if self._has_active_lasso_visual():
+            self._lasso_dash_offset = (self._lasso_dash_offset + dt * 18.0) % 100.0
+            keep_running = True
+
+        self.update()
+        return keep_running
+
+    def hideEvent(self, event) -> None:
+        self._motion_ticker.stop()
+        self._cancel_camera_motion()
+        super().hideEvent(event)
+
     # ------------------------------------------------------------- public API
     def bind_state(
         self,
@@ -151,6 +287,9 @@ class HandwritingCanvasWidget(QWidget):
         )
         if page_changed:
             self._render_cache.clear()
+            self._cancel_camera_motion()
+            self._snap_pulse_t = 1.0
+            self._snap_pulse_points.clear()
         else:
             self._render_cache.prune_to({s.id for s in page.strokes})
 
@@ -162,9 +301,10 @@ class HandwritingCanvasWidget(QWidget):
         self._pdf_bg = pdf_bg
         self._assets_dir = assets_dir
         self._update_cursor()
+        self._ensure_lasso_ticker()
 
         if page_changed and self.width() > 20 and self.height() > 20:
-            self.fit_page_to_view()
+            self.fit_page_to_view(animate=False)
         self.update()
 
     def set_space_pan_held(self, held: bool) -> None:
@@ -173,13 +313,14 @@ class HandwritingCanvasWidget(QWidget):
 
     def reset_viewport_fit(self) -> None:
         self._viewport_initialized = False
+        self._cancel_camera_motion()
 
-    def fit_page_to_view(self) -> None:
+    def fit_page_to_view(self, animate: bool = False) -> None:
         vw, vh = float(self.width()), float(self.height())
         if vw <= 20 or vh <= 20:
             return
         if self._page_mode == PageMode.INFINITE:
-            self.center_on_infinite_content()
+            self.center_on_infinite_content(animate=animate)
             return
         pw = max(100.0, float(self._page.width_pt))
         ph = max(100.0, float(self._page.height_pt))
@@ -188,35 +329,32 @@ class HandwritingCanvasWidget(QWidget):
         bottom_pad = 54.0
         avail_w = max(120.0, vw - side_pad * 2.0)
         avail_h = max(120.0, vh - top_pad - bottom_pad)
-        self._zoom = max(0.35, min(3.0, min(avail_w / pw, avail_h / ph)))
-        self._pan_x = (vw - pw * self._zoom) * 0.5
-        self._pan_y = top_pad + (avail_h - ph * self._zoom) * 0.5
+        target_z = max(0.35, min(3.0, min(avail_w / pw, avail_h / ph)))
+        target_x = (vw - pw * target_z) * 0.5
+        target_y = top_pad + (avail_h - ph * target_z) * 0.5
         self._viewport_initialized = True
-        self.zoom_changed.emit(self._zoom)
-        self._schedule_pdf_zoom_refresh()
-        self.update()
+        self._set_camera_target(target_z, target_x, target_y, animate=animate)
 
-    def center_on_infinite_content(self) -> None:
+    def center_on_infinite_content(self, animate: bool = False) -> None:
         vw, vh = float(self.width()), float(self.height())
         if vw <= 20 or vh <= 20:
             return
         bounds = StrokeGeometry.compute_page_content_bounds(self._page, margin_pt=60.0)
         if bounds is None:
-            self._zoom = 1.0
-            self._pan_x = vw * 0.5 - 300.0
-            self._pan_y = vh * 0.5 - 300.0
+            target_z = 1.0
+            target_x = vw * 0.5 - 300.0
+            target_y = vh * 0.5 - 300.0
         else:
             avail_w = max(120.0, vw - 80.0)
             avail_h = max(120.0, vh - 140.0)
-            self._zoom = max(0.35, min(1.8, min(avail_w / bounds.width, avail_h / bounds.height)))
-            self._pan_x = vw * 0.5 - bounds.center_x * self._zoom
-            self._pan_y = vh * 0.5 - bounds.center_y * self._zoom
+            target_z = max(0.35, min(1.8, min(avail_w / bounds.width, avail_h / bounds.height)))
+            target_x = vw * 0.5 - bounds.center_x * target_z
+            target_y = vh * 0.5 - bounds.center_y * target_z
         self._viewport_initialized = True
-        self.zoom_changed.emit(self._zoom)
-        self.update()
+        self._set_camera_target(target_z, target_x, target_y, animate=animate)
 
-    def set_zoom_around_center(self, new_zoom: float) -> None:
-        self._zoom_at(QPointF(self.width() * 0.5, self.height() * 0.5), new_zoom)
+    def set_zoom_around_center(self, new_zoom: float, animate: bool = True) -> None:
+        self._zoom_at(QPointF(self.width() * 0.5, self.height() * 0.5), new_zoom, animate=animate)
 
     def zoom_scale(self) -> float:
         return self._zoom
@@ -241,19 +379,19 @@ class HandwritingCanvasWidget(QWidget):
         z = max(0.01, self._zoom)
         return (sx - self._pan_x) / z, (sy - self._pan_y) / z
 
-    def _zoom_at(self, screen_pt: QPointF, target_zoom: float) -> None:
-        prev = self._zoom
+    def _zoom_at(self, screen_pt: QPointF, target_zoom: float, *, animate: bool = True) -> None:
+        # Compute cursor anchor relative to current spring target so rapid wheel ticks stay exact
+        base_z = self._zoom_spring.target if (animate and self._motion_ticker.active) else self._zoom
+        base_px = self._pan_x_spring.target if (animate and self._motion_ticker.active) else self._pan_x
+        base_py = self._pan_y_spring.target if (animate and self._motion_ticker.active) else self._pan_y
         nxt = max(0.30, min(6.0, float(target_zoom)))
-        if abs(nxt - prev) < 1e-4:
+        if abs(nxt - base_z) < 1e-4:
             return
-        wx = (screen_pt.x() - self._pan_x) / prev
-        wy = (screen_pt.y() - self._pan_y) / prev
-        self._zoom = nxt
-        self._pan_x = screen_pt.x() - wx * nxt
-        self._pan_y = screen_pt.y() - wy * nxt
-        self.zoom_changed.emit(self._zoom)
-        self._schedule_pdf_zoom_refresh()
-        self.update()
+        wx = (screen_pt.x() - base_px) / max(0.01, base_z)
+        wy = (screen_pt.y() - base_py) / max(0.01, base_z)
+        new_px = screen_pt.x() - wx * nxt
+        new_py = screen_pt.y() - wy * nxt
+        self._set_camera_target(nxt, new_px, new_py, animate=animate)
 
     def _schedule_pdf_zoom_refresh(self) -> None:
         if self._page_mode == PageMode.PDF_ANNOTATION:
@@ -340,7 +478,30 @@ class HandwritingCanvasWidget(QWidget):
         if self._active_stroke is not None:
             draw_stroke(painter, self._active_stroke, remap_dark_ink_for_light_pdf=False, render_cache=None)
 
-        # Active lasso freehand polygon
+        # Auto-Shape electric-cyan snap glow pulse (1:1 Android parity)
+        if self._snap_pulse_t < 1.0 and len(self._snap_pulse_points) >= 2:
+            t = clamp(self._snap_pulse_t, 0.0, 1.0)
+            fade = (1.0 - t) ** 1.6
+            pulse_path = QPainterPath()
+            pulse_path.moveTo(self._snap_pulse_points[0].x, self._snap_pulse_points[0].y)
+            for pt in self._snap_pulse_points[1:]:
+                pulse_path.lineTo(pt.x, pt.y)
+            z_inv = 1.0 / max(0.4, self._zoom)
+            outer_w = (4.0 + 18.0 * t) * z_inv
+            inner_w = (2.0 + 6.5 * t) * z_inv
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            pen_outer = QPen(QColor(22, 207, 251, int(round(135 * fade))), outer_w)
+            pen_outer.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen_outer.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen_outer)
+            painter.drawPath(pulse_path)
+            pen_inner = QPen(QColor(119, 254, 252, int(round(215 * fade))), inner_w)
+            pen_inner.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen_inner.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen_inner)
+            painter.drawPath(pulse_path)
+
+        # Active lasso freehand polygon (animated marching ants)
         if self._is_drawing_lasso and len(self._lasso_polygon) >= 2:
             lpath = QPainterPath()
             lpath.moveTo(self._lasso_polygon[0].x, self._lasso_polygon[0].y)
@@ -348,17 +509,19 @@ class HandwritingCanvasWidget(QWidget):
                 lpath.lineTo(pt.x, pt.y)
             painter.setBrush(QColor(22, 207, 251, 28))
             lpen = QPen(QColor("#16CFFB"), 2.2 / max(0.4, self._zoom))
-            lpen.setStyle(Qt.PenStyle.DashLine)
+            lpen.setDashPattern([6.0, 4.0])
+            lpen.setDashOffset(-self._lasso_dash_offset)
             painter.setPen(lpen)
             painter.drawPath(lpath)
 
-        # Active lasso selection bounding box
+        # Active lasso selection bounding box (animated marching ants)
         if not self._lasso.is_empty and self._lasso.bounds is not None:
             b = self._lasso.bounds
             pad = 8.0 / max(0.5, self._zoom)
             sel_rect = QRectF(b.left - pad, b.top - pad, b.width + pad * 2.0, b.height + pad * 2.0)
             spen = QPen(QColor("#16CFFB"), 2.0 / max(0.4, self._zoom))
-            spen.setStyle(Qt.PenStyle.DashLine)
+            spen.setDashPattern([6.0, 4.0])
+            spen.setDashOffset(-self._lasso_dash_offset)
             painter.setPen(spen)
             painter.setBrush(QColor(22, 207, 251, 22))
             painter.drawRoundedRect(sel_rect, 6.0 / max(0.5, self._zoom), 6.0 / max(0.5, self._zoom))
@@ -377,21 +540,77 @@ class HandwritingCanvasWidget(QWidget):
         painter.restore()
         painter.end()
 
+    # ----------------------------------------------------------- pan helpers
+    def _start_pan(self, screen_pos: QPointF) -> None:
+        self._cancel_camera_motion()
+        self._is_panning = True
+        self._last_pan_screen = screen_pos
+        self._last_pan_time = time.perf_counter()
+        self._drag_vx = 0.0
+        self._drag_vy = 0.0
+        self._update_cursor()
+
+    def _step_pan(self, screen_pos: QPointF) -> None:
+        dx = screen_pos.x() - self._last_pan_screen.x()
+        dy = screen_pos.y() - self._last_pan_screen.y()
+        now = time.perf_counter()
+        dt = max(0.002, now - self._last_pan_time)
+        if dt < 0.12:
+            inst_vx = dx / dt
+            inst_vy = dy / dt
+            # Smoothed velocity EMA for buttery inertia without noisy spikes
+            self._drag_vx = self._drag_vx * 0.55 + inst_vx * 0.45
+            self._drag_vy = self._drag_vy * 0.55 + inst_vy * 0.45
+        else:
+            self._drag_vx = 0.0
+            self._drag_vy = 0.0
+        self._pan_x += dx
+        self._pan_y += dy
+        self._pan_x_spring.snap(self._pan_x)
+        self._pan_y_spring.snap(self._pan_y)
+        self._last_pan_screen = screen_pos
+        self._last_pan_time = now
+        self.update()
+
+    def _finish_pan(self) -> None:
+        self._is_panning = False
+        self._update_cursor()
+        stale = (time.perf_counter() - self._last_pan_time) > 0.075
+        speed = math.hypot(self._drag_vx, self._drag_vy)
+        if not stale and speed > 90.0:
+            max_speed = 2800.0
+            scale = min(1.0, max_speed / speed)
+            self._fling_vx = self._drag_vx * scale
+            self._fling_vy = self._drag_vy * scale
+            self._motion_ticker.start()
+        self._drag_vx = 0.0
+        self._drag_vy = 0.0
+
     # ----------------------------------------------------------- input events
     def wheelEvent(self, event: QWheelEvent) -> None:
-        delta = event.angleDelta().y()
-        if delta == 0:
+        delta_y = event.angleDelta().y()
+        delta_x = event.angleDelta().x()
+        if delta_y == 0 and delta_x == 0:
             return
+        self._fling_vx = 0.0
+        self._fling_vy = 0.0
         mods = event.modifiers()
-        if mods & Qt.KeyboardModifier.ControlModifier or self._page_mode == PageMode.INFINITE:
-            factor = 1.12 if delta > 0 else (1.0 / 1.12)
-            self._zoom_at(event.position(), self._zoom * factor)
+        if (mods & Qt.KeyboardModifier.ControlModifier or self._page_mode == PageMode.INFINITE) and delta_y != 0:
+            base_z = self._zoom_spring.target if self._motion_ticker.active else self._zoom
+            # Smooth proportional zoom factor (works cleanly with precision trackpads & mouse wheels)
+            steps = max(-4.0, min(4.0, delta_y / 120.0))
+            factor = 1.15 ** steps
+            self._zoom_at(event.position(), base_z * factor, animate=True)
         elif mods & Qt.KeyboardModifier.ShiftModifier:
-            self._pan_x += delta * 0.45
-            self.update()
+            tx = (self._pan_x_spring.target if self._motion_ticker.active else self._pan_x) + (delta_y or delta_x) * 0.55
+            ty = self._pan_y_spring.target if self._motion_ticker.active else self._pan_y
+            tz = self._zoom_spring.target if self._motion_ticker.active else self._zoom
+            self._set_camera_target(tz, tx, ty, animate=True)
         else:
-            self._pan_y += delta * 0.45
-            self.update()
+            tx = (self._pan_x_spring.target if self._motion_ticker.active else self._pan_x) + delta_x * 0.55
+            ty = (self._pan_y_spring.target if self._motion_ticker.active else self._pan_y) + delta_y * 0.55
+            tz = self._zoom_spring.target if self._motion_ticker.active else self._zoom
+            self._set_camera_target(tz, tx, ty, animate=True)
         event.accept()
 
     def tabletEvent(self, event: QTabletEvent) -> None:
@@ -408,6 +627,7 @@ class HandwritingCanvasWidget(QWidget):
 
         etype = event.type()
         if etype == event.Type.TabletPress:
+            self._cancel_camera_motion()
             self._tablet_down = True
             self._begin_pointer(pos, wx, wy, pressure, tilt, tool, is_pan_override=self._space_held)
             event.accept()
@@ -435,12 +655,11 @@ class HandwritingCanvasWidget(QWidget):
             or self._tool_state.interaction_mode == CanvasInteractionMode.HAND_PAN
         )
         if is_pan_btn:
-            self._is_panning = True
-            self._last_pan_screen = pos
-            self._update_cursor()
+            self._start_pan(pos)
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton:
+            self._cancel_camera_motion()
             self._begin_pointer(pos, wx, wy, pressure=0.55, tilt=0.0, tool=self._tool_state.pen_tool, is_pan_override=False)
             event.accept()
 
@@ -450,10 +669,7 @@ class HandwritingCanvasWidget(QWidget):
         pos = event.position()
         wx, wy = self._screen_to_world(pos.x(), pos.y())
         if self._is_panning:
-            self._pan_x += pos.x() - self._last_pan_screen.x()
-            self._pan_y += pos.y() - self._last_pan_screen.y()
-            self._last_pan_screen = pos
-            self.update()
+            self._step_pan(pos)
             event.accept()
             return
 
@@ -472,8 +688,7 @@ class HandwritingCanvasWidget(QWidget):
         if self._tablet_down:
             return
         if self._is_panning:
-            self._is_panning = False
-            self._update_cursor()
+            self._finish_pan()
             event.accept()
             return
         self._end_pointer()
@@ -498,9 +713,7 @@ class HandwritingCanvasWidget(QWidget):
         is_pan_override: bool,
     ) -> None:
         if is_pan_override or self._tool_state.interaction_mode == CanvasInteractionMode.HAND_PAN:
-            self._is_panning = True
-            self._last_pan_screen = screen_pos
-            self._update_cursor()
+            self._start_pan(screen_pos)
             return
 
         mode = self._tool_state.interaction_mode
@@ -553,10 +766,7 @@ class HandwritingCanvasWidget(QWidget):
         tool: PenTool,
     ) -> None:
         if self._is_panning:
-            self._pan_x += screen_pos.x() - self._last_pan_screen.x()
-            self._pan_y += screen_pos.y() - self._last_pan_screen.y()
-            self._last_pan_screen = screen_pos
-            self.update()
+            self._step_pan(screen_pos)
             return
 
         if self._is_erasing:
@@ -590,8 +800,7 @@ class HandwritingCanvasWidget(QWidget):
 
     def _end_pointer(self) -> None:
         if self._is_panning:
-            self._is_panning = False
-            self._update_cursor()
+            self._finish_pan()
             return
 
         if self._is_erasing:
@@ -623,6 +832,7 @@ class HandwritingCanvasWidget(QWidget):
                 if snapped is not None and snapped.shape_type == RecognizedShapeType.LINE:
                     committed.points = snapped.points
                     committed.is_auto_shape = True
+                    self._trigger_snap_pulse(snapped.points)
 
             self._active_points.clear()
             self.stroke_committed.emit(committed)
@@ -649,6 +859,7 @@ class HandwritingCanvasWidget(QWidget):
         live.points = recognized.points
         live.is_auto_shape = True
         self._snapped_in_gesture = True
+        self._trigger_snap_pulse(recognized.points)
         self.auto_shape_snapped.emit(recognized.shape_type)
         self.update()
 
@@ -692,6 +903,7 @@ class HandwritingCanvasWidget(QWidget):
             if not self._lasso.is_empty:
                 self._lasso = LassoSelection()
                 self.lasso_selection_changed.emit(self._lasso)
+        self._ensure_lasso_ticker()
         self.update()
 
     def _move_lasso(self, wx: float, wy: float) -> None:
@@ -723,4 +935,5 @@ class HandwritingCanvasWidget(QWidget):
             self._lasso_polygon.clear()
         self._is_dragging_selection = False
         self._drag_undo_pushed = False
+        self._ensure_lasso_ticker()
         self.update()
