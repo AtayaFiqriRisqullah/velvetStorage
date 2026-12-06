@@ -100,3 +100,36 @@ Run `build_exe.bat` (or `pyinstaller --noconfirm --clean VelvetStorage.spec`) to
 | `preview_widgets.py` | Chrome PDFium Visual PDF Reader, Interactive Image Viewer & Velvet Command Hub |
 | `ui_dialogs.py` | Quick Jump (`Ctrl+P`), Duplicate Cleaner, Cheat-Sheet, Auto-Sort, Drive, Morgana & Settings dialogs |
 | `main.py` | 3-pane Velvet Storage desktop window, Smart Explorer, Previewer, Study Drawer & background workers |
+| `android/` | **Velvet Notes Android** — Native Kotlin + Jetpack Compose Tablet/Stylus handwriting & PDF annotator synced via Google Drive |
+
+---
+
+## Velvet Notes Android (Tablet + Stylus Companion)
+
+Located in [`android/`](android/), **Velvet Notes Android** is the official handwriting & PDF annotation companion built natively in **Kotlin + Jetpack Compose** for Android tablets with stylus (e.g., Xiaomi Pad + Smart Pen, responsive on Android phones too).
+
+### Android Features
+- **Dual-File Google Drive Sync (100% Compatible with Windows Velvet Storage)**:
+  - Flattened standard **`.pdf`** files are saved directly inside your course folders (`Semester_3/JarKom/Catatan_OSPF.pdf`) so Velvet Storage Windows previews them immediately via Chrome PDFium.
+  - Editable vector strokes, embedded whiteboard photos, and untouched lecture PDF originals are stored inside `.velvet/` (`.velvet/strokes/*.vnote.json`, `.velvet/assets/*.webp`, `.velvet/pdf_originals/*.pdf`, `.velvet/index.json`), which Windows Velvet Storage automatically ignores.
+  - **Windows Auto-Sort Relink**: Exported PDFs carry a `%VELVET_NOTE_ID:<uuid>` trailer comment so moving a handwritten PDF with Windows Auto-Sort never breaks its link to `.vnote.json`.
+  - **Offline-First & Conflict-Safe**: Room DB + WorkManager background sync preserves colliding offline edits as `<Name> (Conflict YYYYMMDD-HHMM).pdf`.
+- **Xiaomi Notes / Mi Canvas Writing Engine**:
+  - **Native Palm Rejection** (`TOOL_TYPE_STYLUS` draws; fingers pan/pinch-zoom; `TOOL_TYPE_ERASER` erases) + toggleable finger-draw mode.
+  - **2-Finger Tap = Undo**, **3-Finger Tap = Redo**, plus unlimited per-page Undo/Redo stack.
+  - **5 Tools**: Ballpoint, Fountain Pen (pressure + velocity + tilt nib modulation), Pencil (graphite grain + tilt shading), Highlighter (underlay blend + auto-straight line), Stroke Eraser & Vector Area Eraser.
+  - **5 Paper Templates × 3 Paper Colors**: Blank, Lined, Grid, Dotted, Cornell Notes × White (`#FFFFFF`), Cream Eye-Care (`#FAF5E8`), Midnight Dark (`#0B162C`, with optional Light-PDF export).
+  - **Both Page Modes**: **Buku Berhalaman** (`A4`/`B5` Portrait & Landscape, add pages anytime) AND **Kanvas Bebas** (*Infinite Canvas* exported proportionally or tiled A4).
+  - **PDF Annotator**: Open lecture PDFs straight from Google Drive or Android storage, highlight/write on top of slides, add extra derivation pages between slides, and save flattened PDFs back to Drive.
+  - **Canvas Productivity**: Lasso Select (move, scale, recolor, duplicate, delete), Hold-to-Snap Auto-Shape (~400ms dwell for line, arrow, circle, ellipse, rectangle, triangle), Whiteboard Camera/Gallery image insert, and Typed Text Boxes.
+- **Hybrid Persona 3 Reload + Distraction-Free Canvas UI**:
+  - Oceanic P3R Home screen & automatic `Semester X / Mata Kuliah` sidebar; distraction-free full-screen canvas with collapsible floating pill toolbar when writing.
+
+### Build Android APK & Run Unit Tests
+```bash
+cd android
+./gradlew testDebugUnitTest assembleDebug
+# APK output: android/app/build/outputs/apk/debug/app-debug.apk
+```
+To enable one-tap **Google Sign-In** on personal debug/release APKs, add an **Android OAuth Client ID** (`com.velvetstorage.notes` + your keystore SHA-1) inside the same Google Cloud Console project you created for Velvet Storage Windows.
+

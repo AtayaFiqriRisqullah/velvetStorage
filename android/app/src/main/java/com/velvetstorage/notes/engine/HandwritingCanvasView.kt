@@ -1,0 +1,905 @@
+package com.velvetstorage.notes.engine
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.os.SystemClock
+import android.util.LruCache
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
+import com.velvetstorage.notes.data.model.CanvasImageItem
+import com.velvetstorage.notes.data.model.NotePage
+import com.velvetstorage.notes.data.model.PageMode
+import com.velvetstorage.notes.data.model.PageTemplateConfig
+import com.velvetstorage.notes.data.model.PenTool
+import com.velvetstorage.notes.data.model.StrokePoint
+import com.velvetstorage.notes.data.model.VectorStroke
+import java.io.File
+import java.util.UUID
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+enum class CanvasInteractionMode {
+    DRAW,
+    LASSO,
+    TEXT_PLACE,
+    HAND_PAN,
+}
+
+data class CanvasToolState(
+    val interactionMode: CanvasInteractionMode = CanvasInteractionMode.DRAW,
+    val penTool: PenTool = PenTool.BALLPOINT,
+    val colorArgb: Int = 0xFF102A43.toInt(),
+    val strokeWidth: Float = 2.8f,
+    val highlighterWidth: Float = 16f,
+    val highlighterOpacity: Float = 0.34f,
+    val eraserRadius: Float = 16f,
+    val stylusOnlyDraw: Boolean = true,
+    val autoShapeHoldToSnap: Boolean = true,
+    val multiFingerUndoRedo: Boolean = true,
+    val highlighterAutoStraight: Boolean = true,
+)
+
+/**
+ * Low-latency 120Hz handwriting & PDF annotation View designed for Android tablets + stylus:
+ * - Native palm rejection (`TOOL_TYPE_STYLUS` draws; `TOOL_TYPE_FINGER` pans/pinch-zooms)
+ * - Automatic stylus tail eraser support (`TOOL_TYPE_ERASER`)
+ * - 2-finger quick tap = Undo, 3-finger quick tap = Redo
+ * - Historical `MotionEvent` sampling + pressure + tilt
+ * - Hold-to-snap Auto-Shape (~400ms dwell) with haptic snap feedback
+ * - Offscreen static layer bitmap caching for silky active-stroke rendering
+ */
+@SuppressLint("ViewConstructor")
+class HandwritingCanvasView(context: Context) : View(context) {
+
+    var page: NotePage = NotePage(index = 0)
+        private set
+    var pageMode: PageMode = PageMode.PAGED
+        private set
+    var templateConfig: PageTemplateConfig = PageTemplateConfig()
+        private set
+    var toolState: CanvasToolState = CanvasToolState()
+        private set
+    var lassoSelection: LassoSelection = LassoSelection()
+        private set
+    var assetsDir: File? = null
+    var pdfBackgroundBitmap: Bitmap? = null
+        private set
+
+    // Callbacks into EditorViewModel / Compose screen
+    var onStrokeCommitted: ((VectorStroke) -> Unit)? = null
+    var onPageMutated: ((updatedPage: NotePage, recordUndo: Boolean) -> Unit)? = null
+    var onLassoSelectionChanged: ((LassoSelection) -> Unit)? = null
+    var onRequestInsertTextAt: ((worldX: Float, worldY: Float) -> Unit)? = null
+    var onTwoFingerUndo: (() -> Unit)? = null
+    var onThreeFingerRedo: (() -> Unit)? = null
+    var onZoomChanged: ((Float) -> Unit)? = null
+    var onAutoShapeSnapped: ((RecognizedShapeType) -> Unit)? = null
+
+    // World -> Screen transform
+    private var zoomScale = 1.0f
+    private var panX = 0f
+    private var panY = 0f
+    private var hasInitializedViewport = false
+
+    // Active gesture state
+    private var activeStroke: VectorStroke? = null
+    private var activeStrokePoints = mutableListOf<StrokePoint>()
+    private var lastStrokeEventMs = 0L
+    private var strokeSnappedInGesture = false
+
+    // Hold-to-snap dwell tracking
+    private var dwellAnchorX = 0f
+    private var dwellAnchorY = 0f
+    private val holdSnapRunnable = Runnable { performHoldToSnap() }
+
+    // Eraser gesture state
+    private var isErasing = false
+    private var eraserUndoPushedForGesture = false
+    private var lastEraserWorldX = Float.NaN
+    private var lastEraserWorldY = Float.NaN
+
+    // Lasso gesture state
+    private var isDrawingLasso = false
+    private var lassoPolygon = mutableListOf<StrokePoint>()
+    private var isDraggingSelection = false
+    private var dragUndoPushedForGesture = false
+    private var lastDragWorldX = 0f
+    private var lastDragWorldY = 0f
+
+    // Pan / Pinch-zoom state
+    private var isPanning = false
+    private var lastPanScreenX = 0f
+    private var lastPanScreenY = 0f
+
+    // 2-finger Undo / 3-finger Redo quick tap tracker
+    private var multiTapStartMs = 0L
+    private var multiTapMaxPointers = 0
+    private var multiTapMoved = false
+    private var multiTapAnchorX = 0f
+    private var multiTapAnchorY = 0f
+
+    // Offscreen static cache (for PAGED / PDF_ANNOTATION pages)
+    private var cachedStaticBitmap: Bitmap? = null
+    private var cachedStaticCanvas: Canvas? = null
+    private var cachedStaticScale = 0f
+    private var staticCacheDirty = true
+
+    // Cached decoded image assets
+    private val assetBitmapCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+
+    // Reusable UI overlay paints
+    private val backdropPaint = Paint().apply { style = Paint.Style.FILL }
+    private val pageShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(95, 2, 11, 31)
+        style = Paint.Style.FILL
+    }
+    private val pageBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(120, 22, 207, 251)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+    }
+    private val lassoPathPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#16CFFB")
+        style = Paint.Style.STROKE
+        strokeWidth = 2.4f
+        pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
+    }
+    private val lassoFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(28, 22, 207, 251)
+        style = Paint.Style.FILL
+    }
+    private val selectionBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#16CFFB")
+        style = Paint.Style.STROKE
+        strokeWidth = 2.0f
+        pathEffect = DashPathEffect(floatArrayOf(10f, 6f), 0f)
+    }
+    private val eraserCursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FF1E42")
+        style = Paint.Style.STROKE
+        strokeWidth = 1.8f
+    }
+    private val tempRect = RectF()
+    private val tempPath = Path()
+
+    private val scaleDetector = ScaleGestureDetector(
+        context,
+        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val prevZoom = zoomScale
+                val nextZoom = (zoomScale * detector.scaleFactor).coerceIn(0.35f, 5.5f)
+                if (nextZoom == prevZoom) return false
+                val focusX = detector.focusX
+                val focusY = detector.focusY
+                // Keep world coordinate under pinch focus stationary
+                val worldX = (focusX - panX) / prevZoom
+                val worldY = (focusY - panY) / prevZoom
+                zoomScale = nextZoom
+                panX = focusX - worldX * zoomScale
+                panY = focusY - worldY * zoomScale
+                onZoomChanged?.invoke(zoomScale)
+                invalidate()
+                return true
+            }
+        },
+    )
+
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+    }
+
+    fun bindState(
+        newPage: NotePage,
+        newMode: PageMode,
+        newTemplate: PageTemplateConfig,
+        newToolState: CanvasToolState,
+        newLasso: LassoSelection,
+        newPdfBitmap: Bitmap?,
+        newAssetsDir: File?,
+    ) {
+        val pageChanged = page.index != newPage.index ||
+            page.widthPt != newPage.widthPt ||
+            page.heightPt != newPage.heightPt ||
+            pageMode != newMode
+        val contentChanged = page != newPage ||
+            templateConfig != newTemplate ||
+            pdfBackgroundBitmap !== newPdfBitmap
+
+        page = newPage
+        pageMode = newMode
+        templateConfig = newTemplate
+        toolState = newToolState
+        lassoSelection = newLasso
+        pdfBackgroundBitmap = newPdfBitmap
+        assetsDir = newAssetsDir
+
+        if (contentChanged) {
+            staticCacheDirty = true
+        }
+        if (pageChanged && width > 0 && height > 0) {
+            fitPageToView()
+        }
+        invalidate()
+    }
+
+    fun fitPageToView() {
+        if (width <= 0 || height <= 0) return
+        val marginPx = 36f
+        if (pageMode == PageMode.INFINITE) {
+            zoomScale = 1.0f
+            panX = width * 0.12f
+            panY = height * 0.12f
+        } else {
+            val availW = (width - marginPx * 2f).coerceAtLeast(100f)
+            val availH = (height - marginPx * 2f).coerceAtLeast(100f)
+            val fitScale = min(availW / page.widthPt, availH / page.heightPt).coerceIn(0.45f, 3.0f)
+            zoomScale = fitScale
+            panX = (width - page.widthPt * zoomScale) * 0.5f
+            panY = max(marginPx, (height - page.heightPt * zoomScale) * 0.5f)
+        }
+        hasInitializedViewport = true
+        onZoomChanged?.invoke(zoomScale)
+        invalidate()
+    }
+
+    fun centerOnInfiniteContent() {
+        if (width <= 0 || height <= 0) return
+        val bounds = StrokeGeometry.computePageContentBounds(page, marginPt = 40f)
+        if (bounds == null) {
+            fitPageToView()
+            return
+        }
+        val fitScale = min(
+            (width - 64f) / bounds.width,
+            (height - 64f) / bounds.height,
+        ).coerceIn(0.4f, 2.5f)
+        zoomScale = fitScale
+        panX = width * 0.5f - bounds.centerX * zoomScale
+        panY = height * 0.5f - bounds.centerY * zoomScale
+        onZoomChanged?.invoke(zoomScale)
+        invalidate()
+    }
+
+    fun getViewportCenterWorld(): Pair<Float, Float> {
+        val cx = ((width * 0.5f) - panX) / zoomScale
+        val cy = ((height * 0.5f) - panY) / zoomScale
+        return cx to cy
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (!hasInitializedViewport && w > 0 && h > 0) {
+            fitPageToView()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        removeCallbacks(holdSnapRunnable)
+        cachedStaticBitmap?.recycle()
+        cachedStaticBitmap = null
+        cachedStaticCanvas = null
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+
+        // Distraction-free backdrop surrounding the paper sheet
+        backdropPaint.color = if (templateConfig.paperColor.isDark) {
+            Color.parseColor("#040B18")
+        } else {
+            Color.parseColor("#182233")
+        }
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), backdropPaint)
+
+        canvas.save()
+        canvas.translate(panX, panY)
+        canvas.scale(zoomScale, zoomScale)
+
+        if (pageMode == PageMode.INFINITE) {
+            drawInfiniteWorld(canvas)
+        } else {
+            drawBoundedPage(canvas)
+        }
+
+        // Draw live active stroke directly on top for minimum stylus latency
+        activeStroke?.let { live ->
+            BrushRenderer.drawStroke(canvas, live)
+        }
+
+        // Draw active lasso freehand loop
+        if (isDrawingLasso && lassoPolygon.size >= 2) {
+            tempPath.reset()
+            tempPath.moveTo(lassoPolygon[0].x, lassoPolygon[0].y)
+            for (i in 1 until lassoPolygon.size) {
+                tempPath.lineTo(lassoPolygon[i].x, lassoPolygon[i].y)
+            }
+            canvas.drawPath(tempPath, lassoFillPaint)
+            lassoPathPaint.strokeWidth = 2.4f / zoomScale
+            canvas.drawPath(tempPath, lassoPathPaint)
+        }
+
+        // Draw active selection bounding box
+        lassoSelection.bounds?.let { b ->
+            tempRect.set(b.left - 8f, b.top - 8f, b.right + 8f, b.bottom + 8f)
+            canvas.drawRoundRect(tempRect, 6f / zoomScale, 6f / zoomScale, lassoFillPaint)
+            selectionBoxPaint.strokeWidth = 2.0f / zoomScale
+            canvas.drawRoundRect(tempRect, 6f / zoomScale, 6f / zoomScale, selectionBoxPaint)
+        }
+
+        // Draw eraser cursor feedback ring while actively erasing
+        if (isErasing && !lastEraserWorldX.isNaN()) {
+            eraserCursorPaint.strokeWidth = 1.8f / zoomScale
+            canvas.drawCircle(lastEraserWorldX, lastEraserWorldY, toolState.eraserRadius, eraserCursorPaint)
+        }
+
+        canvas.restore()
+    }
+
+    private fun drawInfiniteWorld(canvas: Canvas) {
+        val left = -panX / zoomScale - 64f
+        val top = -panY / zoomScale - 64f
+        val right = (width - panX) / zoomScale + 64f
+        val bottom = (height - panY) / zoomScale + 64f
+        tempRect.set(left, top, right, bottom)
+
+        TemplateRenderer.drawInfiniteBackground(
+            canvas = canvas,
+            worldBounds = tempRect,
+            config = templateConfig,
+        )
+        BrushRenderer.drawPageContents(
+            canvas = canvas,
+            page = page,
+            assetsDir = assetsDir,
+            bitmapResolver = ::resolveCachedAssetBitmap,
+        )
+    }
+
+    private fun drawBoundedPage(canvas: Canvas) {
+        val w = page.widthPt
+        val h = page.heightPt
+
+        // Subtle sheet drop shadow
+        val shadowOff = 6f / zoomScale
+        tempRect.set(shadowOff, shadowOff, w + shadowOff, h + shadowOff)
+        canvas.drawRoundRect(tempRect, 4f / zoomScale, 4f / zoomScale, pageShadowPaint)
+
+        // Ensure static page cache bitmap is up to date (2x crisp oversampling capped safely)
+        val cacheBmp = ensureStaticPageCache()
+        if (cacheBmp != null) {
+            tempRect.set(0f, 0f, w, h)
+            canvas.drawBitmap(cacheBmp, null, tempRect, null)
+        } else {
+            drawBoundedPageDirect(canvas)
+        }
+
+        // Subtle crisp page border
+        pageBorderPaint.strokeWidth = 1.0f / zoomScale
+        canvas.drawRect(0f, 0f, w, h, pageBorderPaint)
+    }
+
+    private fun ensureStaticPageCache(): Bitmap? {
+        val wPt = page.widthPt.coerceAtLeast(100f)
+        val hPt = page.heightPt.coerceAtLeast(100f)
+        val maxDim = 2200f
+        val scale = min(2.0f, min(maxDim / wPt, maxDim / hPt)).coerceIn(0.8f, 2.0f)
+        val targetW = (wPt * scale).toInt().coerceAtLeast(100)
+        val targetH = (hPt * scale).toInt().coerceAtLeast(100)
+
+        var bmp = cachedStaticBitmap
+        if (bmp == null || bmp.isRecycled || bmp.width != targetW || bmp.height != targetH) {
+            bmp?.recycle()
+            bmp = runCatching {
+                Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            }.getOrNull() ?: return null
+            cachedStaticBitmap = bmp
+            cachedStaticCanvas = Canvas(bmp)
+            cachedStaticScale = scale
+            staticCacheDirty = true
+        }
+
+        if (staticCacheDirty) {
+            val c = cachedStaticCanvas ?: return null
+            c.save()
+            c.scale(cachedStaticScale, cachedStaticScale)
+            drawBoundedPageDirect(c)
+            c.restore()
+            staticCacheDirty = false
+        }
+        return bmp
+    }
+
+    private fun drawBoundedPageDirect(canvas: Canvas) {
+        val w = page.widthPt
+        val h = page.heightPt
+        val pdfBmp = pdfBackgroundBitmap
+        if (pageMode == PageMode.PDF_ANNOTATION && pdfBmp != null && !pdfBmp.isRecycled) {
+            tempRect.set(0f, 0f, w, h)
+            canvas.drawBitmap(pdfBmp, null, tempRect, null)
+        } else {
+            TemplateRenderer.drawPageBackground(canvas, w, h, templateConfig)
+        }
+        BrushRenderer.drawPageContents(
+            canvas = canvas,
+            page = page,
+            assetsDir = assetsDir,
+            bitmapResolver = ::resolveCachedAssetBitmap,
+        )
+    }
+
+    private fun resolveCachedAssetBitmap(item: CanvasImageItem): Bitmap? {
+        val key = item.assetSha256
+        assetBitmapCache.get(key)?.let { if (!it.isRecycled) return it }
+        val dir = assetsDir ?: return null
+        val file = listOf(
+            File(dir, "$key.webp"),
+            File(dir, "$key.jpg"),
+            File(dir, "$key.png"),
+        ).firstOrNull { it.isFile } ?: return null
+        val decoded = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull() ?: return null
+        assetBitmapCache.put(key, decoded)
+        return decoded
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val actionMasked = event.actionMasked
+        val pointerCount = event.pointerCount
+        val primaryToolType = event.getToolType(0)
+        val isStylus = primaryToolType == MotionEvent.TOOL_TYPE_STYLUS ||
+            primaryToolType == MotionEvent.TOOL_TYPE_ERASER
+        val isStylusTailEraser = primaryToolType == MotionEvent.TOOL_TYPE_ERASER
+
+        // Track 2-finger tap (Undo) & 3-finger tap (Redo) on finger touches
+        if (!isStylus && toolState.multiFingerUndoRedo) {
+            handleMultiFingerTapTracker(event)
+        }
+
+        // Pinch-to-zoom is always handled by fingers (never interferes with stylus)
+        if (!isStylus && (pointerCount >= 2 || toolState.stylusOnlyDraw || toolState.interactionMode == CanvasInteractionMode.HAND_PAN)) {
+            scaleDetector.onTouchEvent(event)
+        }
+
+        // Palm rejection & Navigation routing:
+        // - If finger + multi-touch -> always pan/zoom (and cancel accidental in-flight finger stroke)
+        // - If finger + stylusOnlyDraw == true -> always pan/zoom, NEVER draw!
+        // - If interactionMode == HAND_PAN -> always pan/zoom
+        val shouldNavigateOnly =
+            toolState.interactionMode == CanvasInteractionMode.HAND_PAN ||
+                (!isStylus && pointerCount >= 2) ||
+                (!isStylus && toolState.stylusOnlyDraw && toolState.interactionMode != CanvasInteractionMode.TEXT_PLACE)
+
+        if (shouldNavigateOnly) {
+            cancelActiveDrawingWithoutCommit()
+            return handlePanTouch(event)
+        }
+
+        // Text placement mode: single tap opens typed text box dialog at that world location
+        if (toolState.interactionMode == CanvasInteractionMode.TEXT_PLACE) {
+            if (actionMasked == MotionEvent.ACTION_UP) {
+                val (wx, wy) = screenToWorld(event.x, event.y)
+                onRequestInsertTextAt?.invoke(wx, wy)
+            }
+            return true
+        }
+
+        // Lasso Select mode
+        if (toolState.interactionMode == CanvasInteractionMode.LASSO) {
+            return handleLassoTouch(event)
+        }
+
+        // Eraser mode (either selected tool or physical stylus tail eraser!)
+        val effectiveTool = if (isStylusTailEraser) PenTool.ERASER_STROKE else toolState.penTool
+        if (effectiveTool == PenTool.ERASER_STROKE || effectiveTool == PenTool.ERASER_AREA) {
+            return handleEraserTouch(event, effectiveTool)
+        }
+
+        // Active Ink Drawing (Ballpoint, Fountain, Pencil, Highlighter)
+        return handleDrawingTouch(event, effectiveTool, isStylus)
+    }
+
+    private fun handleMultiFingerTapTracker(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                multiTapStartMs = SystemClock.uptimeMillis()
+                multiTapMaxPointers = 1
+                multiTapMoved = false
+                multiTapAnchorX = event.x
+                multiTapAnchorY = event.y
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                multiTapMaxPointers = max(multiTapMaxPointers, event.pointerCount)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (hypot(event.x - multiTapAnchorX, event.y - multiTapAnchorY) > 28f) {
+                    multiTapMoved = true
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val elapsed = SystemClock.uptimeMillis() - multiTapStartMs
+                if (!multiTapMoved && elapsed <= 320L) {
+                    when (multiTapMaxPointers) {
+                        2 -> {
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            onTwoFingerUndo?.invoke()
+                        }
+                        3 -> {
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            onThreeFingerRedo?.invoke()
+                        }
+                    }
+                }
+                multiTapMaxPointers = 0
+            }
+        }
+    }
+
+    private fun handlePanTouch(event: MotionEvent): Boolean {
+        val cx = focalX(event)
+        val cy = focalY(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                isPanning = true
+                lastPanScreenX = cx
+                lastPanScreenY = cy
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (isPanning && !scaleDetector.isInProgress) {
+                    panX += cx - lastPanScreenX
+                    panY += cy - lastPanScreenY
+                    invalidate()
+                }
+                lastPanScreenX = cx
+                lastPanScreenY = cy
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                // Re-anchor remaining fingers smoothly so canvas doesn't jump
+                val remaining = focalExcluding(event, event.actionIndex)
+                lastPanScreenX = remaining.first
+                lastPanScreenY = remaining.second
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                isPanning = false
+            }
+        }
+        return true
+    }
+
+    private fun handleDrawingTouch(
+        event: MotionEvent,
+        tool: PenTool,
+        isStylus: Boolean,
+    ): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                if (!lassoSelection.isEmpty) {
+                    lassoSelection = LassoSelection()
+                    onLassoSelectionChanged?.invoke(lassoSelection)
+                }
+                val (wx, wy) = screenToWorld(event.x, event.y)
+                val pressure = extractPressure(event, isStylus)
+                val tilt = extractTilt(event)
+                lastStrokeEventMs = event.eventTime
+                strokeSnappedInGesture = false
+                activeStrokePoints = mutableListOf(StrokePoint(wx, wy, pressure, tilt, 0))
+
+                val width = if (tool == PenTool.HIGHLIGHTER) toolState.highlighterWidth else toolState.strokeWidth
+                val opacity = if (tool == PenTool.HIGHLIGHTER) toolState.highlighterOpacity else 1.0f
+                activeStroke = VectorStroke(
+                    id = UUID.randomUUID().toString(),
+                    tool = tool,
+                    colorArgb = toolState.colorArgb,
+                    baseWidth = width,
+                    opacity = opacity,
+                    points = activeStrokePoints.toList(),
+                )
+                resetHoldToSnapTimer(wx, wy)
+                invalidate()
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                val live = activeStroke ?: return true
+                // Consume all historical stylus samples (120Hz/240Hz Xiaomi Smart Pen!)
+                val histSize = event.historySize
+                for (h in 0 until histSize) {
+                    val (hx, hy) = screenToWorld(event.getHistoricalX(0, h), event.getHistoricalY(0, h))
+                    val hp = if (isStylus) event.getHistoricalPressure(0, h).coerceIn(0.05f, 1.5f) else 0.55f
+                    val ht = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, 0, h).coerceIn(0f, 1.5f)
+                    val hTime = event.getHistoricalEventTime(h)
+                    val dt = (hTime - lastStrokeEventMs).toInt().coerceIn(0, 200)
+                    appendStrokePointIfMoved(hx, hy, hp, ht, dt)
+                    lastStrokeEventMs = hTime
+                }
+
+                val (wx, wy) = screenToWorld(event.x, event.y)
+                val pressure = extractPressure(event, isStylus)
+                val tilt = extractTilt(event)
+                val dt = (event.eventTime - lastStrokeEventMs).toInt().coerceIn(0, 200)
+                appendStrokePointIfMoved(wx, wy, pressure, tilt, dt)
+                lastStrokeEventMs = event.eventTime
+
+                if (!strokeSnappedInGesture) {
+                    activeStroke = live.copy(points = activeStrokePoints.toList())
+                    if (hypot(wx - dwellAnchorX, wy - dwellAnchorY) > 6.5f) {
+                        resetHoldToSnapTimer(wx, wy)
+                    }
+                }
+                invalidate()
+            }
+
+            MotionEvent.ACTION_UP -> {
+                removeCallbacks(holdSnapRunnable)
+                var committed = activeStroke
+                if (committed != null && committed.points.isNotEmpty()) {
+                    // Optional Highlighter Auto-Straight Line for clean PDF lecture highlighting
+                    if (committed.tool == PenTool.HIGHLIGHTER &&
+                        toolState.highlighterAutoStraight &&
+                        !committed.isAutoShape &&
+                        committed.points.size >= 4
+                    ) {
+                        val snapped = ShapeRecognizer.recognize(committed.points)
+                        if (snapped != null && snapped.type == RecognizedShapeType.LINE) {
+                            committed = committed.copy(points = snapped.points, isAutoShape = true)
+                        }
+                    }
+                    activeStroke = null
+                    activeStrokePoints.clear()
+                    onStrokeCommitted?.invoke(committed)
+                } else {
+                    activeStroke = null
+                    activeStrokePoints.clear()
+                }
+                invalidate()
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                cancelActiveDrawingWithoutCommit()
+            }
+        }
+        return true
+    }
+
+    private fun handleEraserTouch(event: MotionEvent, eraserTool: PenTool): Boolean {
+        val (wx, wy) = screenToWorld(event.x, event.y)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                isErasing = true
+                eraserUndoPushedForGesture = false
+                lastEraserWorldX = wx
+                lastEraserWorldY = wy
+                applyEraserAt(wx, wy, eraserTool)
+                invalidate()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (isErasing) {
+                    for (h in 0 until event.historySize) {
+                        val (hx, hy) = screenToWorld(event.getHistoricalX(0, h), event.getHistoricalY(0, h))
+                        applyEraserAt(hx, hy, eraserTool)
+                    }
+                    lastEraserWorldX = wx
+                    lastEraserWorldY = wy
+                    applyEraserAt(wx, wy, eraserTool)
+                    invalidate()
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                isErasing = false
+                eraserUndoPushedForGesture = false
+                lastEraserWorldX = Float.NaN
+                lastEraserWorldY = Float.NaN
+                invalidate()
+            }
+        }
+        return true
+    }
+
+    private fun applyEraserAt(wx: Float, wy: Float, eraserTool: PenTool) {
+        val radius = toolState.eraserRadius
+        var changed = false
+        val nextStrokes = mutableListOf<VectorStroke>()
+
+        if (eraserTool == PenTool.ERASER_STROKE) {
+            for (stroke in page.strokes) {
+                if (StrokeGeometry.hitTestStroke(stroke, wx, wy, radius)) {
+                    changed = true
+                } else {
+                    nextStrokes.add(stroke)
+                }
+            }
+        } else {
+            for (stroke in page.strokes) {
+                val split = StrokeGeometry.eraseStrokeInRadius(stroke, wx, wy, radius)
+                if (split != null) {
+                    changed = true
+                    nextStrokes.addAll(split)
+                } else {
+                    nextStrokes.add(stroke)
+                }
+            }
+        }
+
+        if (changed) {
+            val updated = page.copy(strokes = nextStrokes)
+            val shouldRecordUndo = !eraserUndoPushedForGesture
+            eraserUndoPushedForGesture = true
+            page = updated
+            staticCacheDirty = true
+            onPageMutated?.invoke(updated, shouldRecordUndo)
+        }
+    }
+
+    private fun handleLassoTouch(event: MotionEvent): Boolean {
+        val (wx, wy) = screenToWorld(event.x, event.y)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                val existingBounds = lassoSelection.bounds
+                if (!lassoSelection.isEmpty && existingBounds != null && existingBounds.contains(wx, wy, padding = 18f)) {
+                    // Drag inside existing selection -> smoothly move selected strokes/text/images
+                    isDraggingSelection = true
+                    dragUndoPushedForGesture = false
+                    lastDragWorldX = wx
+                    lastDragWorldY = wy
+                } else {
+                    // Start a fresh lasso polygon loop
+                    isDrawingLasso = true
+                    lassoPolygon.clear()
+                    lassoPolygon.add(StrokePoint(wx, wy))
+                    if (!lassoSelection.isEmpty) {
+                        lassoSelection = LassoSelection()
+                        onLassoSelectionChanged?.invoke(lassoSelection)
+                    }
+                }
+                invalidate()
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (isDraggingSelection) {
+                    val dx = wx - lastDragWorldX
+                    val dy = wy - lastDragWorldY
+                    if (hypot(dx, dy) >= 0.5f) {
+                        val (updatedPage, updatedSelection) = LassoController.translate(page, lassoSelection, dx, dy)
+                        val shouldRecordUndo = !dragUndoPushedForGesture
+                        dragUndoPushedForGesture = true
+                        page = updatedPage
+                        lassoSelection = updatedSelection
+                        staticCacheDirty = true
+                        onPageMutated?.invoke(updatedPage, shouldRecordUndo)
+                        onLassoSelectionChanged?.invoke(updatedSelection)
+                        lastDragWorldX = wx
+                        lastDragWorldY = wy
+                        invalidate()
+                    }
+                } else if (isDrawingLasso) {
+                    val last = lassoPolygon.lastOrNull()
+                    if (last == null || hypot(wx - last.x, wy - last.y) >= 4f) {
+                        lassoPolygon.add(StrokePoint(wx, wy))
+                        invalidate()
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (isDrawingLasso) {
+                    isDrawingLasso = false
+                    if (lassoPolygon.size >= 3) {
+                        val sel = LassoController.selectByPolygon(page, lassoPolygon)
+                        lassoSelection = sel
+                        onLassoSelectionChanged?.invoke(sel)
+                    }
+                    lassoPolygon.clear()
+                }
+                isDraggingSelection = false
+                dragUndoPushedForGesture = false
+                invalidate()
+            }
+        }
+        return true
+    }
+
+    private fun appendStrokePointIfMoved(x: Float, y: Float, pressure: Float, tilt: Float, dtMs: Int) {
+        val last = activeStrokePoints.lastOrNull()
+        if (last == null || hypot(x - last.x, y - last.y) >= 1.1f) {
+            activeStrokePoints.add(StrokePoint(x, y, pressure, tilt, dtMs))
+        }
+    }
+
+    private fun resetHoldToSnapTimer(wx: Float, wy: Float) {
+        removeCallbacks(holdSnapRunnable)
+        dwellAnchorX = wx
+        dwellAnchorY = wy
+        if (toolState.autoShapeHoldToSnap && !strokeSnappedInGesture) {
+            postDelayed(holdSnapRunnable, HOLD_TO_SNAP_DELAY_MS)
+        }
+    }
+
+    private fun performHoldToSnap() {
+        val live = activeStroke ?: return
+        if (strokeSnappedInGesture || live.points.size < 6) return
+        val recognized = ShapeRecognizer.recognize(live.points) ?: return
+        activeStroke = live.copy(
+            points = recognized.points,
+            isAutoShape = true,
+        )
+        strokeSnappedInGesture = true
+        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        onAutoShapeSnapped?.invoke(recognized.type)
+        invalidate()
+    }
+
+    private fun cancelActiveDrawingWithoutCommit() {
+        removeCallbacks(holdSnapRunnable)
+        if (activeStroke != null || isDrawingLasso || isErasing) {
+            activeStroke = null
+            activeStrokePoints.clear()
+            isDrawingLasso = false
+            lassoPolygon.clear()
+            isErasing = false
+            invalidate()
+        }
+    }
+
+    private fun screenToWorld(sx: Float, sy: Float): Pair<Float, Float> {
+        return ((sx - panX) / zoomScale) to ((sy - panY) / zoomScale)
+    }
+
+    private fun extractPressure(event: MotionEvent, isStylus: Boolean): Float {
+        if (!isStylus) return 0.55f
+        val p = event.pressure
+        return if (p <= 0f) 0.5f else p.coerceIn(0.05f, 1.5f)
+    }
+
+    private fun extractTilt(event: MotionEvent): Float {
+        return runCatching {
+            event.getAxisValue(MotionEvent.AXIS_TILT).coerceIn(0f, 1.5f)
+        }.getOrDefault(0f)
+    }
+
+    private fun focalX(event: MotionEvent): Float {
+        var sum = 0f
+        for (i in 0 until event.pointerCount) sum += event.getX(i)
+        return sum / event.pointerCount.coerceAtLeast(1)
+    }
+
+    private fun focalY(event: MotionEvent): Float {
+        var sum = 0f
+        for (i in 0 until event.pointerCount) sum += event.getY(i)
+        return sum / event.pointerCount.coerceAtLeast(1)
+    }
+
+    private fun focalExcluding(event: MotionEvent, excludeIdx: Int): Pair<Float, Float> {
+        var sx = 0f
+        var sy = 0f
+        var count = 0
+        for (i in 0 until event.pointerCount) {
+            if (i == excludeIdx) continue
+            sx += event.getX(i)
+            sy += event.getY(i)
+            count++
+        }
+        if (count == 0) return event.x to event.y
+        return (sx / count) to (sy / count)
+    }
+
+    companion object {
+        private const val HOLD_TO_SNAP_DELAY_MS = 400L
+    }
+}

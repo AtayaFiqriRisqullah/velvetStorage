@@ -1,0 +1,1241 @@
+package com.velvetstorage.notes.ui.editor
+
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.Brush
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Create
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FormatColorText
+import androidx.compose.material.icons.filled.Gesture
+import androidx.compose.material.icons.filled.Highlight
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.ViewSidebar
+import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material.icons.filled.ZoomOut
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.FileProvider
+import com.velvetstorage.notes.data.model.InfiniteExportMode
+import com.velvetstorage.notes.data.model.PageMode
+import com.velvetstorage.notes.data.model.PaperColor
+import com.velvetstorage.notes.data.model.PaperTemplate
+import com.velvetstorage.notes.data.model.PenTool
+import com.velvetstorage.notes.engine.CanvasInteractionMode
+import com.velvetstorage.notes.engine.HandwritingCanvasView
+import com.velvetstorage.notes.ui.theme.VelvetColors
+import kotlinx.coroutines.delay
+import java.io.File
+
+@Composable
+fun EditorScreen(
+    viewModel: EditorViewModel,
+    onNavigateBack: () -> Unit,
+) {
+    val state by viewModel.uiState.collectAsState()
+    val context = LocalContext.current
+
+    var canvasViewRef by remember { mutableStateOf<HandwritingCanvasView?>(null) }
+    var showPenSettingsPopup by remember { mutableStateOf(false) }
+    var showInsertImageChoice by remember { mutableStateOf(false) }
+    var showDocOptionsDialog by remember { mutableStateOf(false) }
+    var showLassoRecolorDialog by remember { mutableStateOf(false) }
+    var pendingTextCoords by remember { mutableStateOf<Pair<Float, Float>?>(null) }
+    var pendingCameraPhotoFile by remember { mutableStateOf<File?>(null) }
+
+    // Gallery image picker
+    val galleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            }.getOrNull()?.let { bmp ->
+                val (cx, cy) = canvasViewRef?.getViewportCenterWorld() ?: (280f to 320f)
+                viewModel.insertBitmapImage(bmp, cx, cy)
+            }
+        }
+    }
+
+    // Whiteboard Camera photo launcher
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture(),
+    ) { success ->
+        val file = pendingCameraPhotoFile
+        if (success && file != null && file.isFile) {
+            runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()?.let { bmp ->
+                val (cx, cy) = canvasViewRef?.getViewportCenterWorld() ?: (280f to 320f)
+                viewModel.insertBitmapImage(bmp, cx, cy)
+            }
+            file.delete()
+        }
+    }
+
+    // Auto-dismiss transient toast banner
+    LaunchedEffect(state.toastMessage) {
+        if (!state.toastMessage.isNullOrBlank()) {
+            delay(2300L)
+            viewModel.clearToast()
+        }
+    }
+
+    val handleExit: () -> Unit = {
+        viewModel.saveAndExportNow(triggerImmediateDriveSync = false) {
+            onNavigateBack()
+        }
+    }
+
+    BackHandler(onBack = handleExit)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0A1220)),
+    ) {
+        if (state.isLoading || state.document == null || state.currentPage == null) {
+            CircularProgressIndicator(
+                color = VelvetColors.P3RCyan,
+                modifier = Modifier.align(Alignment.Center),
+            )
+            return@Box
+        }
+
+        val doc = state.document!!
+        val page = state.currentPage!!
+
+        // 1. 95%+ Distraction-Free 120Hz Native Stylus Canvas
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                HandwritingCanvasView(ctx).apply {
+                    onStrokeCommitted = { stroke -> viewModel.commitStroke(stroke) }
+                    onPageMutated = { updatedPage, recordUndo ->
+                        viewModel.mutateCurrentPage(updatedPage, recordUndo)
+                    }
+                    onLassoSelectionChanged = { sel -> viewModel.updateLassoSelection(sel) }
+                    onRequestInsertTextAt = { wx, wy -> pendingTextCoords = wx to wy }
+                    onTwoFingerUndo = { viewModel.undo() }
+                    onThreeFingerRedo = { viewModel.redo() }
+                    onZoomChanged = { z -> viewModel.updateZoomPercent(z) }
+                    onAutoShapeSnapped = { shape -> viewModel.notifyAutoShapeSnapped(shape) }
+                    canvasViewRef = this
+                }
+            },
+            update = { view ->
+                canvasViewRef = view
+                view.bindState(
+                    newPage = page,
+                    newMode = doc.mode,
+                    newTemplate = doc.template,
+                    newToolState = state.toolState,
+                    newLasso = state.lassoSelection,
+                    newPdfBitmap = state.pdfPageBitmap,
+                    newAssetsDir = viewModel.assetsDir,
+                )
+            },
+        )
+
+        // 2. Top Floating Collapsible Pill Toolbar (Xiaomi Notes style)
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 10.dp, start = 12.dp, end = 12.dp),
+        ) {
+            if (state.toolbarCollapsed) {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = VelvetColors.BgAbyss.copy(alpha = 0.88f),
+                    border = BorderStroke(1.dp, VelvetColors.P3RCyan.copy(alpha = 0.65f)),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                    ) {
+                        IconButton(onClick = handleExit, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "Kembali", tint = Color.White, modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(
+                            onClick = viewModel::undo,
+                            enabled = state.canUndo,
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Undo,
+                                "Undo",
+                                tint = if (state.canUndo) Color.White else VelvetColors.TextMuted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = viewModel::toggleToolbarCollapsed,
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Icon(Icons.Default.ExpandMore, "Buka Toolbar", tint = VelvetColors.P3RCyan, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                }
+            } else {
+                FloatingEditorToolbar(
+                    title = doc.title,
+                    toolState = state.toolState,
+                    favoriteColors = state.favoriteColors,
+                    canUndo = state.canUndo,
+                    canRedo = state.canRedo,
+                    isSaving = state.isSaving,
+                    onBack = handleExit,
+                    onSelectPen = { tool ->
+                        if (state.toolState.interactionMode == CanvasInteractionMode.DRAW && state.toolState.penTool == tool) {
+                            showPenSettingsPopup = !showPenSettingsPopup
+                        } else {
+                            viewModel.selectPenTool(tool)
+                        }
+                    },
+                    onOpenPenSettings = { showPenSettingsPopup = !showPenSettingsPopup },
+                    onSelectLasso = { viewModel.selectInteractionMode(CanvasInteractionMode.LASSO) },
+                    onSelectText = { viewModel.selectInteractionMode(CanvasInteractionMode.TEXT_PLACE) },
+                    onInsertImage = { showInsertImageChoice = true },
+                    onSelectColor = { color ->
+                        viewModel.selectColor(color)
+                        if (state.toolState.interactionMode != CanvasInteractionMode.DRAW ||
+                            state.toolState.penTool == PenTool.ERASER_STROKE ||
+                            state.toolState.penTool == PenTool.ERASER_AREA
+                        ) {
+                            viewModel.selectPenTool(PenTool.BALLPOINT)
+                        }
+                    },
+                    onUndo = viewModel::undo,
+                    onRedo = viewModel::redo,
+                    onTogglePalmRejection = viewModel::toggleStylusOnlyDraw,
+                    onToggleAutoShape = viewModel::toggleAutoShape,
+                    onOpenDocOptions = { showDocOptionsDialog = true },
+                    onCollapse = viewModel::toggleToolbarCollapsed,
+                )
+            }
+        }
+
+        // 3. Pen / Color / Width Popover Card right below the Floating Pill
+        AnimatedVisibility(
+            visible = showPenSettingsPopup && !state.toolbarCollapsed,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 74.dp, start = 16.dp, end = 16.dp),
+        ) {
+            PenSettingsPopover(
+                toolState = state.toolState,
+                isDarkPaper = doc.template.paperColor.isDark,
+                onSelectTool = { viewModel.selectPenTool(it) },
+                onSelectColor = { viewModel.selectColor(it) },
+                onWidthChange = { viewModel.updateStrokeWidth(it) },
+                onToggleHighlighterStraight = viewModel::toggleHighlighterAutoStraight,
+                onDismiss = { showPenSettingsPopup = false },
+            )
+        }
+
+        // 4. Collapsible Right-Side Page Navigator Strip (for Paged & PDF Lecture Decks)
+        if (doc.mode != PageMode.INFINITE && state.showPageStrip) {
+            Surface(
+                color = VelvetColors.BgAbyss.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, VelvetColors.BorderSubtle),
+                shape = RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(126.dp)
+                    .fillMaxHeight(0.68f),
+            ) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("Halaman", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        IconButton(onClick = viewModel::togglePageStrip, modifier = Modifier.size(24.dp)) {
+                            Icon(Icons.Default.ChevronRight, null, tint = VelvetColors.TextSecondary, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    HorizontalDivider(color = VelvetColors.BorderSubtle, modifier = Modifier.padding(vertical = 6.dp))
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        items(doc.pages, key = { it.index }) { p ->
+                            val selected = p.index == state.currentPageIndex
+                            Surface(
+                                onClick = { viewModel.goToPage(p.index) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) VelvetColors.BgSelected else VelvetColors.BgPanel,
+                                border = BorderStroke(
+                                    width = if (selected) 2.dp else 1.dp,
+                                    color = if (selected) VelvetColors.P3RCyan else VelvetColors.BorderSubtle,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    Text(
+                                        text = if (p.pdfPageIndex != null) "Slide ${p.pdfPageIndex + 1}" else "Hal ${p.index + 1}",
+                                        color = if (selected) VelvetColors.P3RIce else Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                    )
+                                    val count = p.strokes.size + p.textBoxes.size + p.images.size
+                                    if (count > 0) {
+                                        Text(
+                                            text = "$count coretan",
+                                            color = VelvetColors.P3RCyan,
+                                            fontSize = 10.sp,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Button(
+                        onClick = viewModel::addNewPageAfterCurrent,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VelvetColors.P3RCyan,
+                            contentColor = VelvetColors.P3RNavy,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Default.Add, null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Tambah", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        // 5. Lasso Floating Action Strip when items are selected
+        AnimatedVisibility(
+            visible = !state.lassoSelection.isEmpty,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 72.dp, start = 16.dp, end = 16.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = VelvetColors.BgAbyss.copy(alpha = 0.94f),
+                border = BorderStroke(1.2.dp, VelvetColors.P3RCyan),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "${state.lassoSelection.itemCount} dipilih (geser langsung)",
+                        color = VelvetColors.P3RIce,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(end = 6.dp),
+                    )
+                    IconButton(onClick = { viewModel.scaleLassoSelection(0.85f) }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.ZoomOut, "Perkecil", tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = { viewModel.scaleLassoSelection(1.18f) }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.ZoomIn, "Perbesar", tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = { showLassoRecolorDialog = true }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.FormatColorText, "Ganti Warna", tint = VelvetColors.P3RCyan, modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = viewModel::duplicateLassoSelection, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.ContentCopy, "Duplikat", tint = VelvetColors.Mint, modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = viewModel::deleteLassoSelection, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.Delete, "Hapus", tint = VelvetColors.P3RCrimson, modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(
+                        onClick = { viewModel.selectInteractionMode(CanvasInteractionMode.DRAW) },
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(Icons.Default.Check, "Selesai", tint = VelvetColors.P3RCyan, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+
+        // 6. Bottom-Right Page / Zoom Navigator Pill
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = VelvetColors.BgAbyss.copy(alpha = 0.88f),
+            border = BorderStroke(1.dp, VelvetColors.BorderSubtle),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(14.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = "${state.zoomPercent}%",
+                    color = VelvetColors.TextSecondary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            if (doc.mode == PageMode.INFINITE) {
+                                canvasViewRef?.centerOnInfiniteContent()
+                            } else {
+                                canvasViewRef?.fitPageToView()
+                            }
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+
+                if (doc.mode != PageMode.INFINITE) {
+                    IconButton(
+                        onClick = { viewModel.goToPage(state.currentPageIndex - 1) },
+                        enabled = state.currentPageIndex > 0,
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.KeyboardArrowLeft,
+                            "Halaman Sebelumnya",
+                            tint = if (state.currentPageIndex > 0) Color.White else VelvetColors.TextMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Text(
+                        text = "${state.currentPageIndex + 1} / ${doc.pages.size}",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    IconButton(
+                        onClick = { viewModel.goToPage(state.currentPageIndex + 1) },
+                        enabled = state.currentPageIndex < doc.pages.lastIndex,
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.KeyboardArrowRight,
+                            "Halaman Berikutnya",
+                            tint = if (state.currentPageIndex < doc.pages.lastIndex) Color.White else VelvetColors.TextMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = viewModel::addNewPageAfterCurrent,
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(Icons.Default.Add, "Tambah Halaman", tint = VelvetColors.P3RCyan, modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(
+                        onClick = viewModel::togglePageStrip,
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.ViewSidebar,
+                            "Navigator Halaman",
+                            tint = if (state.showPageStrip) VelvetColors.P3RCyan else VelvetColors.TextSecondary,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 7. Transient Feedback Pill (Auto-Shape snap, Palm Rejection toggle, Save status)
+        AnimatedVisibility(
+            visible = !state.toastMessage.isNullOrBlank(),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(16.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = VelvetColors.BgPanel.copy(alpha = 0.95f),
+                border = BorderStroke(1.dp, VelvetColors.P3RCyan),
+            ) {
+                Text(
+                    text = state.toastMessage.orEmpty(),
+                    color = VelvetColors.P3RIce,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                )
+            }
+        }
+    }
+
+    // Dialog: Insert Typed Text Box
+    pendingTextCoords?.let { (wx, wy) ->
+        InsertTextDialog(
+            onDismiss = { pendingTextCoords = null },
+            onConfirm = { text, fontSize, isBold ->
+                pendingTextCoords = null
+                viewModel.insertTextBox(text, wx, wy, fontSize, isBold)
+            },
+        )
+    }
+
+    // Dialog: Insert Whiteboard Camera Photo vs Gallery Image
+    if (showInsertImageChoice) {
+        AlertDialog(
+            onDismissRequest = { showInsertImageChoice = false },
+            containerColor = VelvetColors.BgPanel,
+            title = { Text("Sisipkan Gambar / Foto Papan Tulis", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Surface(
+                        onClick = {
+                            showInsertImageChoice = false
+                            val cacheDir = File(context.cacheDir, "camera").apply { mkdirs() }
+                            val photoFile = File(cacheDir, "whiteboard_${System.currentTimeMillis()}.jpg")
+                            pendingCameraPhotoFile = photoFile
+                            val photoUri = FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.fileprovider",
+                                photoFile,
+                            )
+                            cameraLauncher.launch(photoUri)
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = VelvetColors.BgCard,
+                        border = BorderStroke(1.dp, VelvetColors.P3RCyan.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(Icons.Default.CameraAlt, null, tint = VelvetColors.P3RCyan)
+                            Column {
+                                Text("Ambil Foto Papan Tulis (Kamera)", color = Color.White, fontWeight = FontWeight.Bold)
+                                Text("Foto langsung dari kamera tablet/HP", color = VelvetColors.TextSecondary, fontSize = 12.sp)
+                            }
+                        }
+                    }
+
+                    Surface(
+                        onClick = {
+                            showInsertImageChoice = false
+                            galleryLauncher.launch("image/*")
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = VelvetColors.BgCard,
+                        border = BorderStroke(1.dp, VelvetColors.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(Icons.Default.PhotoLibrary, null, tint = VelvetColors.P3RAqua)
+                            Column {
+                                Text("Pilih dari Galeri", color = Color.White, fontWeight = FontWeight.Bold)
+                                Text("Tempel diagram, screenshot, atau foto materi", color = VelvetColors.TextSecondary, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showInsertImageChoice = false }) {
+                    Text("Tutup", color = VelvetColors.TextSecondary)
+                }
+            },
+        )
+    }
+
+    // Dialog: Lasso Recolor Swatches
+    if (showLassoRecolorDialog) {
+        val doc = state.document
+        val palette = if (doc?.template?.paperColor?.isDark == true) {
+            VelvetColors.InkPresetsDarkPaper
+        } else {
+            VelvetColors.InkPresetsLightPaper
+        }
+        AlertDialog(
+            onDismissRequest = { showLassoRecolorDialog = false },
+            containerColor = VelvetColors.BgPanel,
+            title = { Text("Ganti Warna Coretan Terpilih", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                ) {
+                    palette.forEach { argb ->
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(Color(argb))
+                                .border(2.dp, Color.White, CircleShape)
+                                .clickable {
+                                    viewModel.recolorLassoSelection(argb)
+                                    showLassoRecolorDialog = false
+                                },
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showLassoRecolorDialog = false }) {
+                    Text("Batal", color = VelvetColors.TextSecondary)
+                }
+            },
+        )
+    }
+
+    // Dialog: Document Template, Paper Color, Export & Drive Sync
+    if (showDocOptionsDialog && state.document != null) {
+        val doc = state.document!!
+        DocumentOptionsDialog(
+            document = doc,
+            onUpdateTemplate = { style, color -> viewModel.updateTemplate(style, color) },
+            onToggleMidnightLightExport = viewModel::toggleExportMidnightAsLight,
+            onSetInfiniteExportMode = viewModel::setInfiniteExportMode,
+            onSaveAndSync = {
+                showDocOptionsDialog = false
+                viewModel.saveAndExportNow(triggerImmediateDriveSync = true)
+            },
+            onSharePdf = {
+                showDocOptionsDialog = false
+                viewModel.saveAndExportNow(triggerImmediateDriveSync = false) { ok ->
+                    if (ok) {
+                        val pdfFile = viewModel.getExportedPdfFile()
+                        if (pdfFile != null && pdfFile.isFile) {
+                            val uri = FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.fileprovider",
+                                pdfFile,
+                            )
+                            val share = Intent(Intent.ACTION_SEND).apply {
+                                type = "application/pdf"
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                putExtra(Intent.EXTRA_SUBJECT, doc.title)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            context.startActivity(Intent.createChooser(share, "Bagikan PDF"))
+                        }
+                    }
+                }
+            },
+            onDismiss = { showDocOptionsDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun FloatingEditorToolbar(
+    title: String,
+    toolState: com.velvetstorage.notes.engine.CanvasToolState,
+    favoriteColors: List<Int>,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    isSaving: Boolean,
+    onBack: () -> Unit,
+    onSelectPen: (PenTool) -> Unit,
+    onOpenPenSettings: () -> Unit,
+    onSelectLasso: () -> Unit,
+    onSelectText: () -> Unit,
+    onInsertImage: () -> Unit,
+    onSelectColor: (Int) -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onTogglePalmRejection: () -> Unit,
+    onToggleAutoShape: () -> Unit,
+    onOpenDocOptions: () -> Unit,
+    onCollapse: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(28.dp),
+        color = VelvetColors.BgAbyss.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, VelvetColors.BorderHighlight.copy(alpha = 0.7f)),
+        shadowElevation = 8.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, "Kembali & Simpan", tint = Color.White, modifier = Modifier.size(20.dp))
+            }
+
+            // Pen Tools
+            val isDraw = toolState.interactionMode == CanvasInteractionMode.DRAW
+            val isPenActive = isDraw && toolState.penTool in listOf(PenTool.BALLPOINT, PenTool.FOUNTAIN, PenTool.PENCIL)
+            ToolbarIconToggle(
+                icon = when (toolState.penTool) {
+                    PenTool.FOUNTAIN -> Icons.Default.Brush
+                    PenTool.PENCIL -> Icons.Default.Create
+                    else -> Icons.Default.Edit
+                },
+                label = "Pena",
+                active = isPenActive,
+                onClick = {
+                    val activePen = if (toolState.penTool in listOf(PenTool.BALLPOINT, PenTool.FOUNTAIN, PenTool.PENCIL)) {
+                        toolState.penTool
+                    } else PenTool.BALLPOINT
+                    onSelectPen(activePen)
+                },
+            )
+            ToolbarIconToggle(
+                icon = Icons.Default.Highlight,
+                label = "Stabilo",
+                active = isDraw && toolState.penTool == PenTool.HIGHLIGHTER,
+                onClick = { onSelectPen(PenTool.HIGHLIGHTER) },
+            )
+            ToolbarIconToggle(
+                icon = Icons.Default.CleaningServices,
+                label = "Penghapus",
+                active = isDraw && toolState.penTool in listOf(PenTool.ERASER_STROKE, PenTool.ERASER_AREA),
+                onClick = {
+                    val eraser = if (toolState.penTool == PenTool.ERASER_AREA) PenTool.ERASER_AREA else PenTool.ERASER_STROKE
+                    onSelectPen(eraser)
+                },
+            )
+            ToolbarIconToggle(
+                icon = Icons.Default.Gesture,
+                label = "Lasso",
+                active = toolState.interactionMode == CanvasInteractionMode.LASSO,
+                onClick = onSelectLasso,
+            )
+            ToolbarIconToggle(
+                icon = Icons.Default.TextFields,
+                label = "Teks",
+                active = toolState.interactionMode == CanvasInteractionMode.TEXT_PLACE,
+                onClick = onSelectText,
+            )
+            ToolbarIconToggle(
+                icon = Icons.Default.Image,
+                label = "Foto",
+                active = false,
+                onClick = onInsertImage,
+            )
+
+            VerticalPillDivider()
+
+            // 3 Quick Favorite Ink Color Swatches + Tune/Palette
+            favoriteColors.forEach { argb ->
+                val isSelected = toolState.colorArgb == argb && isDraw && toolState.penTool != PenTool.HIGHLIGHTER
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = 2.dp)
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(Color(argb))
+                        .border(
+                            width = if (isSelected) 2.5.dp else 1.dp,
+                            color = if (isSelected) VelvetColors.P3RCyan else Color.White.copy(alpha = 0.55f),
+                            shape = CircleShape,
+                        )
+                        .clickable { onSelectColor(argb) },
+                )
+            }
+            IconButton(onClick = onOpenPenSettings, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.Tune, "Atur Pena & Warna", tint = VelvetColors.P3RAqua, modifier = Modifier.size(18.dp))
+            }
+
+            VerticalPillDivider()
+
+            // Undo & Redo
+            IconButton(onClick = onUndo, enabled = canUndo, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    Icons.AutoMirrored.Filled.Undo,
+                    "Undo",
+                    tint = if (canUndo) Color.White else VelvetColors.TextMuted,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+            IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    Icons.AutoMirrored.Filled.Redo,
+                    "Redo",
+                    tint = if (canRedo) Color.White else VelvetColors.TextMuted,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+
+            VerticalPillDivider()
+
+            // Quick Palm Rejection (Stylus Only) & Auto-Shape Toggles
+            ToolbarIconToggle(
+                icon = if (toolState.stylusOnlyDraw) Icons.Default.Draw else Icons.Default.TouchApp,
+                label = if (toolState.stylusOnlyDraw) "Stylus Only" else "Touch+Stylus",
+                active = toolState.stylusOnlyDraw,
+                onClick = onTogglePalmRejection,
+            )
+            ToolbarIconToggle(
+                icon = Icons.Default.AutoFixHigh,
+                label = "Auto-Shape",
+                active = toolState.autoShapeHoldToSnap,
+                onClick = onToggleAutoShape,
+            )
+
+            // Document Options (Template, Paper Color, Share PDF, Sync Now)
+            IconButton(onClick = onOpenDocOptions, modifier = Modifier.size(34.dp)) {
+                if (isSaving) {
+                    CircularProgressIndicator(
+                        color = VelvetColors.P3RCyan,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp),
+                    )
+                } else {
+                    Icon(Icons.Default.MoreVert, "Template & Sync", tint = Color.White, modifier = Modifier.size(19.dp))
+                }
+            }
+            IconButton(onClick = onCollapse, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Default.ExpandLess, "Sembunyikan Toolbar", tint = VelvetColors.TextSecondary, modifier = Modifier.size(19.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolbarIconToggle(
+    icon: ImageVector,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = if (active) VelvetColors.P3RCyan else Color.Transparent,
+        modifier = Modifier.size(36.dp),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (active) VelvetColors.P3RNavy else Color.White,
+                modifier = Modifier.size(19.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun VerticalPillDivider() {
+    Box(
+        modifier = Modifier
+            .padding(horizontal = 4.dp)
+            .width(1.dp)
+            .height(22.dp)
+            .background(VelvetColors.BorderSubtle),
+    )
+}
+
+@Composable
+private fun PenSettingsPopover(
+    toolState: com.velvetstorage.notes.engine.CanvasToolState,
+    isDarkPaper: Boolean,
+    onSelectTool: (PenTool) -> Unit,
+    onSelectColor: (Int) -> Unit,
+    onWidthChange: (Float) -> Unit,
+    onToggleHighlighterStraight: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = VelvetColors.BgPanel.copy(alpha = 0.97f),
+        border = BorderStroke(1.dp, VelvetColors.P3RCyan.copy(alpha = 0.7f)),
+        shadowElevation = 10.dp,
+        modifier = Modifier.fillMaxWidth(0.92f),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // 5 Pen & 2 Eraser Tool Chips
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+            ) {
+                PenTool.entries.forEach { t ->
+                    FilterChip(
+                        selected = toolState.penTool == t,
+                        onClick = { onSelectTool(t) },
+                        label = { Text(t.label, fontSize = 12.sp) },
+                    )
+                }
+            }
+
+            // Stroke / Eraser Width Slider
+            val (sliderVal, sliderRange, unitLabel) = when (toolState.penTool) {
+                PenTool.HIGHLIGHTER -> Triple(toolState.highlighterWidth, 6f..42f, "Lebar Stabilo")
+                PenTool.ERASER_STROKE, PenTool.ERASER_AREA -> Triple(toolState.eraserRadius, 6f..48f, "Ukuran Penghapus")
+                else -> Triple(toolState.strokeWidth, 1.0f..14.0f, "Ketebalan Pena")
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "$unitLabel: ${"%.1f".format(sliderVal)}pt",
+                    color = VelvetColors.TextSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.width(136.dp),
+                )
+                Slider(
+                    value = sliderVal,
+                    onValueChange = onWidthChange,
+                    valueRange = sliderRange,
+                    colors = SliderDefaults.colors(
+                        thumbColor = VelvetColors.P3RCyan,
+                        activeTrackColor = VelvetColors.P3RCyan,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            // Color Palette (for Ink or Highlighter)
+            if (toolState.penTool != PenTool.ERASER_STROKE && toolState.penTool != PenTool.ERASER_AREA) {
+                val swatches = when {
+                    toolState.penTool == PenTool.HIGHLIGHTER -> VelvetColors.HighlighterPresets
+                    isDarkPaper -> VelvetColors.InkPresetsDarkPaper
+                    else -> VelvetColors.InkPresetsLightPaper
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                ) {
+                    swatches.forEach { argb ->
+                        val active = toolState.colorArgb == argb
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(Color(argb))
+                                .border(
+                                    width = if (active) 3.dp else 1.dp,
+                                    color = if (active) VelvetColors.P3RCyan else Color.White.copy(alpha = 0.5f),
+                                    shape = CircleShape,
+                                )
+                                .clickable { onSelectColor(argb) },
+                        )
+                    }
+                }
+            }
+
+            if (toolState.penTool == PenTool.HIGHLIGHTER) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "Auto-Luruskan Garis Stabilo (untuk PDF)",
+                        color = VelvetColors.TextPrimary,
+                        fontSize = 12.5.sp,
+                    )
+                    Switch(
+                        checked = toolState.highlighterAutoStraight,
+                        onCheckedChange = { onToggleHighlighterStraight() },
+                    )
+                }
+            }
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = onDismiss) {
+                    Text("Selesai", color = VelvetColors.P3RCyan, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InsertTextDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (text: String, fontSizeSp: Float, isBold: Boolean) -> Unit,
+) {
+    var text by remember { mutableStateOf("") }
+    var fontSize by remember { mutableFloatStateOf(16f) }
+    var isBold by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = VelvetColors.BgPanel,
+        title = { Text("Sisipkan Kotak Teks", color = Color.White, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    placeholder = { Text("Ketik judul, rumus, atau catatan...") },
+                    minLines = 2,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Ukuran: ${fontSize.toInt()}pt", color = VelvetColors.TextSecondary, fontSize = 12.sp)
+                    Spacer(Modifier.width(10.dp))
+                    Slider(
+                        value = fontSize,
+                        onValueChange = { fontSize = it },
+                        valueRange = 11f..36f,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = isBold, onCheckedChange = { isBold = it })
+                    Text("Cetak Tebal (Bold)", color = VelvetColors.TextPrimary, fontSize = 13.sp)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(text, fontSize, isBold) },
+                enabled = text.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VelvetColors.P3RCyan,
+                    contentColor = VelvetColors.P3RNavy,
+                ),
+            ) {
+                Text("Tempel", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Batal", color = VelvetColors.TextSecondary)
+            }
+        },
+    )
+}
+
+@Composable
+private fun DocumentOptionsDialog(
+    document: com.velvetstorage.notes.data.model.NoteDocument,
+    onUpdateTemplate: (PaperTemplate?, PaperColor?) -> Unit,
+    onToggleMidnightLightExport: () -> Unit,
+    onSetInfiniteExportMode: (InfiniteExportMode) -> Unit,
+    onSaveAndSync: () -> Unit,
+    onSharePdf: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = VelvetColors.BgPanel,
+        title = {
+            Column {
+                Text(document.title, color = Color.White, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(document.linkedPdfRelPath, color = VelvetColors.TextSecondary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (document.mode != PageMode.PDF_ANNOTATION) {
+                    Text("Template Kertas", color = VelvetColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
+                        PaperTemplate.entries.forEach { tpl ->
+                            FilterChip(
+                                selected = document.template.style == tpl,
+                                onClick = { onUpdateTemplate(tpl, null) },
+                                label = { Text(tpl.label, fontSize = 11.5.sp) },
+                            )
+                        }
+                    }
+
+                    Text("Warna Kertas", color = VelvetColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PaperColor.entries.forEach { pc ->
+                            val active = document.template.paperColor == pc
+                            Surface(
+                                onClick = { onUpdateTemplate(null, pc) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(pc.bgArgb),
+                                border = BorderStroke(
+                                    width = if (active) 2.5.dp else 1.dp,
+                                    color = if (active) VelvetColors.P3RCyan else VelvetColors.BorderSubtle,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    text = pc.label,
+                                    color = Color(pc.defaultInkArgb),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(8.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    if (document.template.paperColor.isDark) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "Ekspor PDF Midnight ke Kertas Putih",
+                                color = VelvetColors.TextPrimary,
+                                fontSize = 12.5.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = document.exportMidnightAsLight,
+                                onCheckedChange = { onToggleMidnightLightExport() },
+                            )
+                        }
+                    }
+                }
+
+                if (document.mode == PageMode.INFINITE) {
+                    Text("Ekspor PDF Kanvas Bebas", color = VelvetColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        InfiniteExportMode.entries.forEach { m ->
+                            FilterChip(
+                                selected = document.infiniteExportMode == m,
+                                onClick = { onSetInfiniteExportMode(m) },
+                                label = { Text(m.label, fontSize = 11.sp) },
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = VelvetColors.BorderSubtle)
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = onSaveAndSync,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VelvetColors.P3RCyan,
+                            contentColor = VelvetColors.P3RNavy,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.Sync, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Simpan & Sync", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    }
+                    Button(
+                        onClick = onSharePdf,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VelvetColors.BgSurface,
+                            contentColor = Color.White,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.Share, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Bagikan PDF", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Tutup", color = VelvetColors.TextSecondary)
+            }
+        },
+    )
+}

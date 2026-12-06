@@ -1,0 +1,761 @@
+package com.velvetstorage.notes.ui.settings
+
+import android.app.Activity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Logout
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.velvetstorage.notes.VelvetNotesApplication
+import com.velvetstorage.notes.data.drive.DriveFolderItem
+import com.velvetstorage.notes.data.drive.DriveSyncWorker
+import com.velvetstorage.notes.data.drive.TokenFetchResult
+import com.velvetstorage.notes.data.model.PaperColor
+import com.velvetstorage.notes.data.model.PaperTemplate
+import com.velvetstorage.notes.ui.theme.VelvetColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+    onNavigateBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val app = context.applicationContext as VelvetNotesApplication
+    val settings by app.settingsStore.settings.collectAsState()
+    val isSyncing by app.isSyncing.collectAsState()
+    val syncLogs by app.noteRepository.observeSyncLogs().collectAsState(initial = emptyList())
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    var showFolderPicker by remember { mutableStateOf(false) }
+    var showManualTokenDialog by remember { mutableStateOf(false) }
+
+    val consentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            scope.launch {
+                snackbarHostState.showSnackbar("Izin Google Drive diberikan! Sekarang pilih folder tujuan.")
+                showFolderPicker = true
+            }
+        }
+    }
+
+    val signInLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val parsed = app.googleAuthHelper.parseSignInResult(result.data)
+        scope.launch {
+            parsed.onSuccess { (email, _) ->
+                when (val tokenRes = app.googleAuthHelper.fetchAccessToken()) {
+                    is TokenFetchResult.Success -> {
+                        snackbarHostState.showSnackbar("Terhubung sebagai $email")
+                        showFolderPicker = true
+                    }
+                    is TokenFetchResult.NeedsConsent -> {
+                        consentLauncher.launch(tokenRes.consentIntent)
+                    }
+                    is TokenFetchResult.Error -> {
+                        snackbarHostState.showSnackbar("Akun tersimpan ($email), namun token gagal: ${tokenRes.message}")
+                    }
+                }
+            }.onFailure { err ->
+                snackbarHostState.showSnackbar(
+                    "Login Google gagal (${err.message ?: "periksa OAuth Client ID Android di Google Cloud"})."
+                )
+            }
+        }
+    }
+
+    Scaffold(
+        containerColor = VelvetColors.BgAbyss,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                title = { Text("Pengaturan Velvet Notes", color = Color.White, fontWeight = FontWeight.ExtraBold) },
+                navigationIcon = {
+                    IconButton(onClick = onNavigateBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "Kembali", tint = Color.White)
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = VelvetColors.BgPanel),
+            )
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            // 1. Google Drive Sync Card
+            SettingsCard(title = "Sinkronisasi Google Drive (Windows ↔ Android)") {
+                Text(
+                    text = "Pilih akun Google dan folder kuliah yang sama dengan Velvet Storage Windows. PDF catatan langsung tampil di Windows, sementara stroke vektor editable disimpan aman di folder tersembunyi .velvet/.",
+                    color = VelvetColors.TextSecondary,
+                    fontSize = 12.5.sp,
+                )
+
+                Surface(
+                    color = VelvetColors.BgAbyss,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, VelvetColors.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.AccountCircle, null, tint = VelvetColors.P3RCyan)
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = settings.googleAccountEmail.ifBlank {
+                                    if (settings.manualAccessToken.isNotBlank()) "Token OAuth2 Manual Aktif"
+                                    else "Belum terhubung ke akun Google"
+                                },
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.5.sp,
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.FolderOpen, null, tint = VelvetColors.P3RAqua)
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (settings.driveFolderName.isNotBlank()) {
+                                    "Folder Drive: ${settings.driveFolderName}"
+                                } else {
+                                    "Folder Drive: Belum dipilih"
+                                },
+                                color = VelvetColors.TextSecondary,
+                                fontSize = 13.sp,
+                            )
+                        }
+                        if (settings.lastSyncTimestampMs > 0L) {
+                            Text(
+                                text = "Sync terakhir: ${formatDate(settings.lastSyncTimestampMs)} — ${settings.lastSyncMessage}",
+                                color = VelvetColors.Mint,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                ) {
+                    Button(
+                        onClick = {
+                            val client = app.googleAuthHelper.buildSignInClient()
+                            client.signOut().addOnCompleteListener {
+                                signInLauncher.launch(client.signInIntent)
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VelvetColors.P3RCyan,
+                            contentColor = VelvetColors.P3RNavy,
+                        ),
+                    ) {
+                        Icon(Icons.Default.AccountCircle, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (settings.googleAccountEmail.isBlank()) "Login Google" else "Ganti Akun",
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            if (settings.googleAccountEmail.isBlank() && settings.manualAccessToken.isBlank()) {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Login akun Google atau masukkan token OAuth dulu.")
+                                }
+                            } else {
+                                showFolderPicker = true
+                            }
+                        },
+                        border = BorderStroke(1.dp, VelvetColors.P3RAqua),
+                    ) {
+                        Icon(Icons.Default.Folder, null, tint = VelvetColors.P3RAqua, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Pilih Folder Drive", color = VelvetColors.TextPrimary)
+                    }
+
+                    OutlinedButton(
+                        onClick = { showManualTokenDialog = true },
+                        border = BorderStroke(1.dp, VelvetColors.BorderSubtle),
+                    ) {
+                        Icon(Icons.Default.Key, null, tint = VelvetColors.TextSecondary, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Token Manual", color = VelvetColors.TextSecondary)
+                    }
+
+                    if (settings.googleAccountEmail.isNotBlank() || settings.manualAccessToken.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                app.googleAuthHelper.signOut()
+                                DriveSyncWorker.schedulePeriodic(context, enabled = false)
+                                scope.launch { snackbarHostState.showSnackbar("Akun Google Drive diputuskan.") }
+                            },
+                            border = BorderStroke(1.dp, VelvetColors.P3RCrimson.copy(alpha = 0.7f)),
+                        ) {
+                            Icon(Icons.Default.Logout, null, tint = VelvetColors.P3RCrimson, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Putuskan", color = VelvetColors.P3RCrimson)
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = VelvetColors.BorderSubtle)
+
+                ToggleSettingRow(
+                    title = "Auto-Sync Latar Belakang (WorkManager)",
+                    subtitle = "Otomatis sinkron setiap kali selesai mencatat & saat kembali online.",
+                    checked = settings.autoSyncEnabled,
+                    onCheckedChange = { enabled ->
+                        app.settingsStore.update { it.copy(autoSyncEnabled = enabled) }
+                        DriveSyncWorker.schedulePeriodic(
+                            context = context,
+                            enabled = enabled && settings.isDriveConfigured,
+                            intervalMinutes = settings.syncIntervalMinutes,
+                            wifiOnly = settings.wifiOnlySync,
+                        )
+                    },
+                )
+                ToggleSettingRow(
+                    title = "Sync Hanya via Wi-Fi",
+                    subtitle = "Hemat kuota seluler saat mengunggah PDF berfoto papan tulis.",
+                    checked = settings.wifiOnlySync,
+                    onCheckedChange = { wifiOnly ->
+                        app.settingsStore.update { it.copy(wifiOnlySync = wifiOnly) }
+                        if (settings.autoSyncEnabled && settings.isDriveConfigured) {
+                            DriveSyncWorker.schedulePeriodic(
+                                context = context,
+                                enabled = true,
+                                intervalMinutes = settings.syncIntervalMinutes,
+                                wifiOnly = wifiOnly,
+                            )
+                        }
+                    },
+                )
+
+                Button(
+                    onClick = {
+                        scope.launch {
+                            val summary = app.runDriveSyncNow()
+                            snackbarHostState.showSnackbar(summary.message)
+                        }
+                    },
+                    enabled = settings.isDriveConfigured && !isSyncing,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = VelvetColors.BgSelected,
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    if (isSyncing) {
+                        CircularProgressIndicator(
+                            color = VelvetColors.P3RCyan,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text("Menyinkronkan Google Drive...")
+                    } else {
+                        Icon(Icons.Default.CloudSync, null, tint = VelvetColors.P3RCyan)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Sinkronkan Sekarang", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            // 2. Stylus & Canvas Defaults Card
+            SettingsCard(title = "Stylus, Palm Rejection & Kanvas") {
+                ToggleSettingRow(
+                    title = "Palm Rejection Native (Hanya Stylus Menggambar)",
+                    subtitle = "Sentuhan jari & telapak tangan otomatis untuk geser/zoom, tidak meninggalkan coretan.",
+                    checked = settings.stylusOnlyDraw,
+                    onCheckedChange = { v -> app.settingsStore.update { it.copy(stylusOnlyDraw = v) } },
+                )
+                ToggleSettingRow(
+                    title = "Auto-Shape (Hold-to-Snap ~400ms)",
+                    subtitle = "Tahan ujung stylus setelah menggambar garis, panah, lingkaran, persegi, atau segitiga.",
+                    checked = settings.autoShapeHoldToSnap,
+                    onCheckedChange = { v -> app.settingsStore.update { it.copy(autoShapeHoldToSnap = v) } },
+                )
+                ToggleSettingRow(
+                    title = "Gestur Cepat 2-Jari Undo / 3-Jari Redo",
+                    subtitle = "Ketuk cepat 2 jari untuk Undo, 3 jari untuk Redo di atas kanvas.",
+                    checked = settings.multiFingerUndoRedo,
+                    onCheckedChange = { v -> app.settingsStore.update { it.copy(multiFingerUndoRedo = v) } },
+                )
+                ToggleSettingRow(
+                    title = "Stabilo Auto-Lurus untuk PDF",
+                    subtitle = "Otomatis merapikan coretan stabilo lurus saat menandai baris materi dosen.",
+                    checked = settings.highlighterAutoStraight,
+                    onCheckedChange = { v -> app.settingsStore.update { it.copy(highlighterAutoStraight = v) } },
+                )
+                ToggleSettingRow(
+                    title = "Ekspor Kertas Midnight Jadi PDF Putih",
+                    subtitle = "Nyaman menulis di tema gelap saat kelas, tapi PDF hasil ekspor tetap siap cetak putih.",
+                    checked = settings.exportMidnightAsLight,
+                    onCheckedChange = { v -> app.settingsStore.update { it.copy(exportMidnightAsLight = v) } },
+                )
+
+                HorizontalDivider(color = VelvetColors.BorderSubtle)
+
+                Text("Template Default Catatan Baru", color = VelvetColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                ) {
+                    PaperTemplate.entries.forEach { tpl ->
+                        FilterChip(
+                            selected = settings.defaultTemplate == tpl,
+                            onClick = { app.settingsStore.update { it.copy(defaultTemplate = tpl) } },
+                            label = { Text(tpl.label, fontSize = 12.sp) },
+                        )
+                    }
+                }
+
+                Text("Warna Kertas Default", color = VelvetColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PaperColor.entries.forEach { pc ->
+                        FilterChip(
+                            selected = settings.defaultPaperColor == pc,
+                            onClick = { app.settingsStore.update { it.copy(defaultPaperColor = pc) } },
+                            label = { Text(pc.label, fontSize = 12.sp) },
+                        )
+                    }
+                }
+            }
+
+            // 3. Recent Sync Activity Logs
+            if (syncLogs.isNotEmpty()) {
+                SettingsCard(title = "Riwayat Sinkronisasi Terakhir") {
+                    syncLogs.take(5).forEach { entry ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = entry.message,
+                                    color = if (entry.ok) VelvetColors.Mint else VelvetColors.P3RCrimson,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = formatDate(entry.timestampMs),
+                                    color = VelvetColors.TextMuted,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Developer / OAuth Info Box
+            SettingsCard(title = "Info Koneksi Google Cloud Android") {
+                Text(
+                    text = "Agar tombol Login Google langsung berfungsi di APK debug/release pribadi, tambahkan OAuth Client ID bertipe Android di Google Cloud Console pada proyek yang sama dengan Velvet Storage Windows:\n" +
+                        "• Package name: com.velvetstorage.notes\n" +
+                        "• Scope aktif: https://www.googleapis.com/auth/drive\n" +
+                        "• Atau gunakan tombol 'Token Manual' untuk pengujian cepat.",
+                    color = VelvetColors.TextSecondary,
+                    fontSize = 12.sp,
+                )
+            }
+        }
+    }
+
+    if (showFolderPicker) {
+        DriveFolderPickerDialog(
+            app = app,
+            onDismiss = { showFolderPicker = false },
+            onFolderSelected = { folderId, folderPath ->
+                showFolderPicker = false
+                app.settingsStore.update {
+                    it.copy(driveFolderId = folderId, driveFolderName = folderPath)
+                }
+                if (settings.autoSyncEnabled) {
+                    DriveSyncWorker.schedulePeriodic(
+                        context = context,
+                        enabled = true,
+                        intervalMinutes = settings.syncIntervalMinutes,
+                        wifiOnly = settings.wifiOnlySync,
+                    )
+                }
+                scope.launch {
+                    snackbarHostState.showSnackbar("Folder Drive tersimpan: $folderPath. Memulai sinkronisasi...")
+                    val summary = app.runDriveSyncNow()
+                    snackbarHostState.showSnackbar(summary.message)
+                }
+            },
+        )
+    }
+
+    if (showManualTokenDialog) {
+        var tokenInput by remember { mutableStateOf(settings.manualAccessToken) }
+        AlertDialog(
+            onDismissRequest = { showManualTokenDialog = false },
+            containerColor = VelvetColors.BgPanel,
+            title = { Text("Token OAuth2 Drive Manual", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Opsional untuk pengujian sideload tanpa konfigurasi SHA-1 Google Cloud. Kosongkan untuk kembali memakai Login Google.",
+                        color = VelvetColors.TextSecondary,
+                        fontSize = 12.sp,
+                    )
+                    OutlinedTextField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        label = { Text("Bearer Access Token") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        app.settingsStore.update { it.copy(manualAccessToken = tokenInput.trim()) }
+                        showManualTokenDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = VelvetColors.P3RCyan,
+                        contentColor = VelvetColors.P3RNavy,
+                    ),
+                ) {
+                    Text("Simpan", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showManualTokenDialog = false }) {
+                    Text("Batal", color = VelvetColors.TextSecondary)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun SettingsCard(
+    title: String,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        color = VelvetColors.BgPanel,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, VelvetColors.BorderSubtle),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = title,
+                color = VelvetColors.P3RCyan,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 15.sp,
+            )
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ToggleSettingRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(text = title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+            Text(text = subtitle, color = VelvetColors.TextSecondary, fontSize = 11.5.sp)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun DriveFolderPickerDialog(
+    app: VelvetNotesApplication,
+    onDismiss: () -> Unit,
+    onFolderSelected: (folderId: String, displayPath: String) -> Unit,
+) {
+    val stack = remember { mutableStateListOf("root" to "My Drive") }
+    var folders by remember { mutableStateOf<List<DriveFolderItem>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var showCreateFolder by remember { mutableStateOf(false) }
+    var newFolderName by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+
+    val currentPair = stack.last()
+    val breadcrumbPath = stack.joinToString(" / ") { it.second }
+
+    fun loadCurrent() {
+        scope.launch {
+            loading = true
+            errorMsg = null
+            try {
+                val client = app.createDriveClient()
+                val result = withContext(Dispatchers.IO) { client.listFolders(currentPair.first) }
+                folders = result
+            } catch (exc: Exception) {
+                errorMsg = exc.message ?: "Gagal memuat daftar folder Google Drive."
+            } finally {
+                loading = false
+            }
+        }
+    }
+
+    LaunchedEffect(currentPair.first) {
+        loadCurrent()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = VelvetColors.BgPanel,
+        title = {
+            Column {
+                Text("Pilih Folder Google Drive", color = Color.White, fontWeight = FontWeight.ExtraBold)
+                Text(
+                    text = breadcrumbPath,
+                    color = VelvetColors.P3RCyan,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (stack.size > 1) {
+                        TextButton(onClick = { stack.removeAt(stack.lastIndex) }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Naik 1 Level", color = VelvetColors.TextPrimary)
+                        }
+                    } else {
+                        Spacer(Modifier.width(1.dp))
+                    }
+                    TextButton(onClick = { showCreateFolder = !showCreateFolder }) {
+                        Icon(Icons.Default.CreateNewFolder, null, tint = VelvetColors.P3RAqua, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Folder Baru", color = VelvetColors.P3RAqua)
+                    }
+                }
+
+                if (showCreateFolder) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = newFolderName,
+                            onValueChange = { newFolderName = it },
+                            placeholder = { Text("Nama folder (mis. Kuliah)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = {
+                                val name = newFolderName.trim()
+                                if (name.isNotEmpty()) {
+                                    scope.launch {
+                                        runCatching {
+                                            withContext(Dispatchers.IO) {
+                                                app.createDriveClient().createFolder(name, currentPair.first)
+                                            }
+                                        }.onSuccess {
+                                            newFolderName = ""
+                                            showCreateFolder = false
+                                            loadCurrent()
+                                        }.onFailure { err ->
+                                            errorMsg = err.message
+                                        }
+                                    }
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VelvetColors.P3RCyan,
+                                contentColor = VelvetColors.P3RNavy,
+                            ),
+                        ) {
+                            Text("Buat", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                when {
+                    loading -> {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().height(160.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(color = VelvetColors.P3RCyan)
+                        }
+                    }
+                    errorMsg != null -> {
+                        Text(text = errorMsg.orEmpty(), color = VelvetColors.P3RCrimson, fontSize = 12.5.sp)
+                    }
+                    folders.isEmpty() -> {
+                        Text(
+                            text = "Tidak ada subfolder di dalam folder ini. Kamu bisa langsung memilih folder ini!",
+                            color = VelvetColors.TextSecondary,
+                            fontSize = 12.5.sp,
+                        )
+                    }
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            items(folders, key = { it.id }) { folder ->
+                                Surface(
+                                    color = VelvetColors.BgCard,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { stack.add(folder.id to folder.name) },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(Icons.Default.Folder, null, tint = VelvetColors.P3RCyan, modifier = Modifier.size(19.dp))
+                                        Spacer(Modifier.width(10.dp))
+                                        Text(
+                                            text = folder.name,
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onFolderSelected(currentPair.first, breadcrumbPath) },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VelvetColors.P3RCyan,
+                    contentColor = VelvetColors.P3RNavy,
+                ),
+            ) {
+                Text("Pilih Folder Ini", fontWeight = FontWeight.ExtraBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Batal", color = VelvetColors.TextSecondary)
+            }
+        },
+    )
+}
+
+private fun formatDate(ms: Long): String {
+    return SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date(ms))
+}
