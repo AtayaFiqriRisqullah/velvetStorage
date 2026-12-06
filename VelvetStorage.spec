@@ -7,19 +7,30 @@ Build with:
 import sys
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_dynamic_libs
+
 ROOT = Path(SPECPATH)
 ICON = str(ROOT / "assets" / "velvet_icon.ico") if sys.platform.startswith("win") else None
+PDFIUM_BINS = []
+try:
+    PDFIUM_BINS = collect_dynamic_libs("pypdfium2_raw")
+except Exception:
+    PDFIUM_BINS = []
 
 a = Analysis(
     ["main.py"],
     pathex=[str(ROOT)],
-    binaries=[],
+    binaries=PDFIUM_BINS,
     datas=[
         (str(ROOT / "assets"), "assets"),
     ],
     hiddenimports=[
         "PyQt6.QtMultimedia",
         "pypdf",
+        "pypdfium2",
+        "pypdfium2_raw",
+        "PIL",
+        "PIL.Image",
         "googleapiclient.discovery",
         "googleapiclient.http",
         "googleapiclient.errors",

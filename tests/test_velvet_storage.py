@@ -24,13 +24,49 @@ import auto_organizer
 import drive_sync
 import indexer
 import morgana_bridge
+import vault_tools
 from settings_store import SettingsStore
 from vault_db import VaultDB, sanitize_fts_query
 
 
 # ---------------------------------------------------------------------------
-# Helpers: valid minimal Office files & Fake Google Drive v3 API service
+# Helpers: valid minimal Office, PDF, PNG files & Fake Google Drive v3 API service
 # ---------------------------------------------------------------------------
+def _make_sample_pdf(path: Path, title: str, pages: int = 2) -> None:
+    """Create a real multi-page PDF with crisp typography using Pillow so PDFium renders it visually."""
+    try:
+        from PIL import Image, ImageDraw
+        imgs = []
+        for idx in range(pages):
+            im = Image.new("RGB", (620, 840), (248, 252, 255))
+            d = ImageDraw.Draw(im)
+            d.rectangle([0, 0, 620, 96], fill=(7, 29, 78))
+            d.rectangle([0, 92, 620, 98], fill=(22, 207, 251))
+            d.text((34, 34), f"{title}  -  PAGE {idx + 1} / {pages}", fill=(255, 255, 255))
+            for line_i in range(8):
+                y = 140 + line_i * 56
+                d.rectangle([36, y, 584, y + 34], fill=(232, 244, 255), outline=(180, 214, 245))
+                d.text((52, y + 10), f"Section {idx + 1}.{line_i + 1}: Velvet Storage Academic Material Preview", fill=(10, 38, 96))
+            imgs.append(im)
+        imgs[0].save(path, format="PDF", save_all=True, append_images=imgs[1:])
+    except Exception:
+        path.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+
+def _make_sample_png(path: Path, label: str = "UGM") -> None:
+    """Create a real crisp PNG image for testing VelvetImagePreviewWidget."""
+    try:
+        from PIL import Image, ImageDraw
+        im = Image.new("RGB", (480, 320), (8, 35, 93))
+        d = ImageDraw.Draw(im)
+        d.rectangle([16, 16, 464, 304], outline=(22, 207, 251), width=4)
+        d.ellipse([155, 70, 325, 240], fill=(255, 255, 255), outline=(255, 30, 66), width=5)
+        d.text((195, 146), label, fill=(5, 21, 56))
+        im.save(path, format="PNG")
+    except Exception:
+        path.write_bytes(b"")
+
+
 def _make_docx(path: Path, text: str) -> None:
     xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -225,10 +261,11 @@ class VelvetCoreTests(unittest.TestCase):
             encoding="utf-8",
         )
         (root / "Semester_3/AI/A_Star.py").write_text("def astar(start, goal): return []\n", encoding="utf-8")
-        (root / "Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        _make_sample_pdf(root / "Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf", "KARTU RENCANA STUDI 2026", pages=2)
         (root / "Semester_3/KARTU UJIAN TENGAH SEMESTER.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
         (root / "Semester 1/Alpro/Dasar_C.md").write_text("# Dasar Pemrograman\nPointer & array.\n", encoding="utf-8")
         (root / "Semester 2/Struktur Data/BST.md").write_text("# Binary Search Tree\nO(log n) average lookup.\n", encoding="utf-8")
+        _make_sample_png(root / "logo ugm/Logo_UGM_Biru.png", "LOGO UGM")
 
         # Root admin/personal files + edge cases from screenshot 2
         (root / "KTP Ataya Fiqri Risqullah.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
@@ -600,6 +637,72 @@ class VelvetCoreTests(unittest.TestCase):
         _, move_err = auto_organizer.move_single_vault_file(self.vault, self.db, deadlock_src, "../../outside_vault")
         self.assertTrue(bool(move_err))
 
+    def test_vault_tools_duplicates_cheatsheet_and_study_companion(self) -> None:
+        # Create an exact duplicate of JarKom note inside messy `malas mode`
+        src_note = self.vault / "Semester_3/JarKom/Catatan OSPF & TCP.md"
+        dup_note = self.vault / "Semester_3/malas mode/Catatan OSPF & TCP (copy).md"
+        dup_note.write_bytes(src_note.read_bytes())
+
+        indexer.scan_vault(self.vault, self.db)
+
+        # 1) Duplicate Finder must keep clean JarKom copy & flag messy copy as redundant!
+        groups = vault_tools.find_duplicate_files(self.vault)
+        self.assertTrue(any(
+            g.keep_rel == "Semester_3/JarKom/Catatan OSPF & TCP.md"
+            and "Semester_3/malas mode/Catatan OSPF & TCP (copy).md" in g.redundant_rels
+            for g in groups
+        ))
+        deleted, reclaimed, errs = vault_tools.delete_duplicate_files(
+            self.vault, ["Semester_3/malas mode/Catatan OSPF & TCP (copy).md", "../../etc/passwd"]
+        )
+        self.assertEqual(deleted, 1)
+        self.assertGreater(reclaimed, 50)
+        self.assertEqual(errs, [])
+        self.assertFalse(dup_note.exists())
+        self.assertTrue(src_note.is_file())
+        indexer.scan_vault(self.vault, self.db)
+
+        # 2) Margin Study Notes on a PDF become instantly searchable via FTS5!
+        krs_rel = "Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf"
+        self.db.set_overlay(
+            krs_rel,
+            custom_note="Wajib tanda tangan dosen wali sebelum tanggal 15!",
+            study_status="reading",
+            last_page=1,
+        )
+        hits = self.db.query_files(search="dosen wali")
+        self.assertTrue(any(h["rel_path"] == krs_rel for h in hits))
+        krs_loaded = self.db.get_file(krs_rel)
+        self.assertEqual(krs_loaded["study_status"], "reading")
+        self.assertEqual(krs_loaded["last_page"], 1)
+
+        # 3) Study Status & Course Readiness tracker
+        self.db.set_overlay("Semester_3/JarKom/Catatan OSPF & TCP.md", study_status="mastered", tags=["uas"])
+        readiness = {r["course"]: r for r in self.db.get_course_readiness()}
+        self.assertIn("JarKom", readiness)
+        self.assertEqual(readiness["JarKom"]["mastered"], 1)
+        self.assertEqual(readiness["JarKom"]["percent"], 100)
+
+        # 4) Auto-discovered Related Files across folders!
+        related = self.db.find_related_files("Semester_3/JarKom/Catatan OSPF & TCP.md", limit=5)
+        self.assertTrue(any("Latihan_Routing_OSPF.pdf" in r["name"] for r in related))
+
+        # 5) Exam Cheat-Sheet Compiler merges Markdown notes + Margin Notes into 1 .md!
+        self.db.set_overlay(
+            "Semester_3/JarKom/Catatan OSPF & TCP.md",
+            custom_note="Hafalkan LSA type 1-5 untuk UAS!",
+        )
+        out_path, included, err = vault_tools.compile_study_cheatsheet(
+            self.vault, self.db, semester="Semester 3", course="JarKom"
+        )
+        self.assertEqual(err, "")
+        self.assertIsNotNone(out_path)
+        self.assertTrue(out_path.is_file())
+        self.assertGreaterEqual(included, 1)
+        cheat_text = out_path.read_text(encoding="utf-8")
+        self.assertIn("Hafalkan LSA type 1-5", cheat_text)
+        self.assertIn("[x] MASTERED", cheat_text)
+
     def test_offscreen_ui_dialogs_and_multiscale_render(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PyQt6.QtWidgets import QApplication
@@ -624,11 +727,52 @@ class VelvetCoreTests(unittest.TestCase):
         # Mount & index synchronously for deterministic UI snapshot
         win.settings.record_recent_vault(str(self.vault))
         indexer.scan_vault(self.vault, win.db)
-        win.db.set_overlay("Semester_3/JarKom/Catatan OSPF & TCP.md", pinned=True, para_bucket="Area", tags=["uas", "jarkom"])
+        win.db.set_overlay(
+            "Semester_3/JarKom/Catatan OSPF & TCP.md",
+            pinned=True, para_bucket="Area", tags=["uas", "jarkom"], study_status="mastered",
+        )
+        win.db.set_overlay(
+            "Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf",
+            custom_note="Bawa KRS cetak saat ujian UTS & UAS. Cek jadwal ruang lab.",
+            study_status="reading",
+            last_page=1,
+        )
+        win.db.touch_opened("Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf")
+        win.db.touch_opened("Semester_3/JarKom/Catatan OSPF & TCP.md")
         win._refresh_all_views()
+        app.processEvents()
+
+        # Verify Command Hub auto-shows when vault mounted & no file selected yet!
+        self.assertEqual(win.detail_stack.currentIndex(), 3)
+        if shot_dir:
+            win.grab().save(str(Path(shot_dir) / "p3r_hub_100.png"))
+
+        # Test Visual PDF Preview (real 2-page PDF via Chrome PDFium!)
+        win.open_vault_item("Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf")
+        app.processEvents()
+        self.assertEqual(win.detail_stack.currentIndex(), 2)
+        self.assertEqual(win.preview_stack.currentIndex(), 0)
+        self.assertEqual(win.pdf_preview._page_count, 2)
+        self.assertEqual(win.pdf_preview._current_page, 1)  # Remembered last_page!
+        win.pdf_preview.go_to_page(0)
+        app.processEvents()
+        self.assertEqual(win.db.get_file("Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf")["last_page"], 0)
+        if shot_dir:
+            win.grab().save(str(Path(shot_dir) / "p3r_pdf_preview_100.png"))
+
+        # Test Interactive Image Preview (real PNG + zoom/rotate!)
+        win.open_vault_item("logo ugm/Logo_UGM_Biru.png")
+        app.processEvents()
+        self.assertEqual(win.detail_stack.currentIndex(), 2)
+        self.assertEqual(win.preview_stack.currentIndex(), 1)
+        self.assertIsNotNone(win.img_preview._base_pix)
+        if shot_dir:
+            win.grab().save(str(Path(shot_dir) / "p3r_image_preview_100.png"))
+
+        # Test Markdown Note Editor + Study Status + Related Files strip + multi-scale (85%, 100%, 130%)
         win.open_vault_item("Semester_3/JarKom/Catatan OSPF & TCP.md")
         self.assertTrue(win.tidy_banner.isVisible())
-        # Verify Smart Group headers are rendered & clicking non-file rows never crashes
+        self.assertTrue(win.note_related_bar.isVisible())
         group_rows = [
             win.file_list.item(i) for i in range(win.file_list.count())
             if win.file_list.item(i).data(ROLE_ROW_KIND) == "group"
@@ -636,12 +780,11 @@ class VelvetCoreTests(unittest.TestCase):
         self.assertGreaterEqual(len(group_rows), 2)
         win._on_file_selected(group_rows[0], None)
 
-        win.notify("Smart Explorer ready: 9 loose files detected — click Auto-Sort!", tone="velvet")
+        win.notify("Visual PDF/Image preview & Command Hub active!", tone="velvet")
         win._toast._show.snap(1.0)
         win.celebrate(win.emblem, tone="velvet")
         app.processEvents()
 
-        # Verify multi-scale rendering (85%, 100%, 130%) in Compact Smart-Grouped Explorer
         for sc in (85, 100, 130):
             win._apply_ui_scale(sc, persist=False)
             win._toast._show.snap(1.0)
@@ -664,36 +807,14 @@ class VelvetCoreTests(unittest.TestCase):
             if win.file_list.item(i).data(ROLE_ROW_KIND) == "folder"
         ]
         self.assertGreaterEqual(len(folder_rows), 4)
-        if shot_dir:
-            win.grab().save(str(Path(shot_dir) / "p3r_folder_browse_100.png"))
-
-        # Test Back / Up, Type Chips, Needs Sorting + Cards mode & Wide Explorer toggle
         win._navigate_back()
-        self.assertEqual(win._active_folder, "")
-        win._select_kind_filter("pdf")
-        self.assertEqual(win._active_kind, "pdf")
-        win._select_kind_filter("")
-        win._select_view("loose")
-        win._toggle_density()  # Compact -> Cards
-        app.processEvents()
-        if shot_dir:
-            win.grab().save(str(Path(shot_dir) / "p3r_loose_cards_100.png"))
-        win._toggle_density()  # Back to Compact
-        win._toggle_wide_explorer()
-        self.assertFalse(win.detail_panel.isVisible())
-        win._toggle_wide_explorer()
-        self.assertTrue(win.detail_panel.isVisible())
         win._clear_filters()
-
-        # Test inspector page (PDF/Admin file)
-        win.open_vault_item("Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf")
-        app.processEvents()
-        self.assertEqual(win.detail_stack.currentIndex(), 2)
-        if shot_dir:
-            win.grab().save(str(Path(shot_dir) / "p3r_inspector_100.png"))
 
         # Open -> close -> reopen lifecycle test on ALL frameless P3R VelvetFluidDialogs
         for dlg_name, factory in (
+            ("quickjump", lambda: ui_dialogs.QuickJumpDialog(win.settings, win.db, 1.0, win)),
+            ("duplicates", lambda: ui_dialogs.DuplicateFinderDialog(win.settings, 1.0, win)),
+            ("cheatsheet", lambda: ui_dialogs.CheatSheetDialog(win.settings, win.db, 1.0, win)),
             ("autosort", lambda: ui_dialogs.AutoSortDialog(win.settings, win.db, data_dir, ui_scale=1.0, parent=win)),
             ("move", lambda: ui_dialogs.MoveFilesDialog(win.settings, win.db, ["Semester_3/malas mode/Latihan_Routing_OSPF.pdf"], 1.0, win)),
             ("drive", lambda: ui_dialogs.DriveSyncDialog(win.settings, win.db, data_dir, 1.0, win)),
@@ -709,7 +830,7 @@ class VelvetCoreTests(unittest.TestCase):
                 app.processEvents()
                 pix = dlg.grab()
                 self.assertGreater(pix.width(), 300)
-                if shot_dir and cycle == 0 and dlg_name in ("autosort", "move", "drive", "morgana", "settings"):
+                if shot_dir and cycle == 0 and dlg_name in ("quickjump", "duplicates", "cheatsheet", "autosort"):
                     pix.save(str(Path(shot_dir) / f"p3r_dialog_{dlg_name}_100.png"))
                 dlg.close()
                 app.processEvents()

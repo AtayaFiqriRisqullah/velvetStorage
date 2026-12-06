@@ -65,6 +65,12 @@ from indexer import (
     scan_vault,
     to_roman,
 )
+from preview_widgets import (
+    VelvetCommandHubWidget,
+    VelvetImagePreviewWidget,
+    VelvetPdfPreviewWidget,
+    copy_file_to_clipboard,
+)
 from settings_store import SettingsStore, UI_SCALE_PRESETS
 from theme import (
     app_qss,
@@ -76,13 +82,16 @@ from theme import (
 from ui_dialogs import (
     AskVaultDialog,
     AutoSortDialog,
+    CheatSheetDialog,
     DriveSyncDialog,
+    DuplicateFinderDialog,
     MorganaBridgeDialog,
     MoveFilesDialog,
     QuickCaptureDialog,
+    QuickJumpDialog,
     SettingsDialog,
 )
-from vault_db import PARA_BUCKETS, VaultDB
+from vault_db import PARA_BUCKETS, STUDY_STATUSES, VaultDB
 from velvet_widgets import (
     P3RBreadcrumbBar,
     P3RDateMoonHud,
@@ -175,6 +184,7 @@ class VelvetMainWindow(QMainWindow):
         self._current_item: dict | None = None
         self._pending_open_rel = ""
         self._note_dirty = False
+        self._margin_dirty = False
         self._loading_editor = False
         self._scan_busy = False
         self._drive_busy = False
@@ -208,6 +218,11 @@ class VelvetMainWindow(QMainWindow):
         self._autosave_timer.setSingleShot(True)
         self._autosave_timer.setInterval(600)
         self._autosave_timer.timeout.connect(self._save_active_note)
+
+        self._margin_timer = QTimer(self)
+        self._margin_timer.setSingleShot(True)
+        self._margin_timer.setInterval(550)
+        self._margin_timer.timeout.connect(self._save_margin_note)
 
         self._auto_index_timer = QTimer(self)
         self._auto_index_timer.timeout.connect(self._trigger_scan_quiet)
@@ -277,7 +292,7 @@ class VelvetMainWindow(QMainWindow):
         self.header = VelvetHeaderBanner()
         h_lay = QHBoxLayout(self.header)
         h_lay.setContentsMargins(14, 8, 12, 8)
-        h_lay.setSpacing(7)
+        h_lay.setSpacing(6)
 
         self.emblem = VelvetButterflyEmblem(38)
         self.emblem.setToolTip("Velvet Storage — Persona 3 Reload Edition")
@@ -295,20 +310,28 @@ class VelvetMainWindow(QMainWindow):
         brand_col.addWidget(self.lbl_vault_sub)
         h_lay.addLayout(brand_col)
 
-        h_lay.addSpacing(34)
-        self.btn_switch_vault = self._fbtn("Folder", variant="soft", icon="folder")
+        h_lay.addSpacing(30)
+        self.btn_switch_vault = self._fbtn("", variant="soft", icon="folder")
         self.btn_switch_vault.setToolTip("Open / Switch Local Folder (e.g. D:\\Kuliah)")
         self.btn_switch_vault.clicked.connect(self._choose_vault_folder)
         h_lay.addWidget(self.btn_switch_vault)
 
+        self.btn_hub = self._fbtn("Hub", variant="soft", icon="hub", display=True)
+        self.btn_hub.setToolTip("Velvet Command Hub — Quick Essentials, Resume Reading & Study Progress (Ctrl+H)")
+        self.btn_hub.clicked.connect(self._show_command_hub)
+        h_lay.addWidget(self.btn_hub)
+
         self.omnibox = QLineEdit()
         self.omnibox.setObjectName("omnibox")
-        self.omnibox.setMinimumWidth(sp(145, self.ui_scale, 110))
+        self.omnibox.setMinimumWidth(sp(135, self.ui_scale, 100))
         self.omnibox.setClearButtonEnabled(True)
-        self.omnibox.setPlaceholderText("Search notes, PDFs, KRS, JarKom, tags... (Ctrl+K)")
+        self.omnibox.setPlaceholderText("Search notes, PDFs, margin notes... (Ctrl+K / Ctrl+P)")
         self.omnibox.textChanged.connect(lambda: self._search_debounce.start())
         h_lay.addWidget(self.omnibox, 1)
 
+        self.btn_jump = self._fbtn("", variant="soft", icon="jump")
+        self.btn_jump.setToolTip("Spotlight Quick Jump & Instant Copy File (Ctrl+P)")
+        self.btn_jump.clicked.connect(self._open_quick_jump)
         self.btn_autosort = self._fbtn("Auto-Sort", variant="gold", icon="sort", display=True)
         self.btn_autosort.setToolTip("Smart Auto-Sort messy files with preview & 1-click Undo (Ctrl+Shift+S)")
         self.btn_autosort.clicked.connect(lambda: self._open_auto_sort_dialog())
@@ -330,6 +353,7 @@ class VelvetMainWindow(QMainWindow):
         self.btn_settings.clicked.connect(self._open_settings)
 
         for b in (
+            self.btn_jump,
             self.btn_autosort,
             self.btn_new_note,
             self.btn_capture,
@@ -627,10 +651,11 @@ class VelvetMainWindow(QMainWindow):
         self._build_welcome_page()
         self._build_note_editor_page()
         self._build_inspector_page()
+        self._build_command_hub_page()
         d_lay.addWidget(self.detail_stack, 1)
         self.splitter.addWidget(self.detail_panel)
 
-        self.splitter.setSizes([250, 480, 570])
+        self.splitter.setSizes([245, 455, 600])
         root_lay.addWidget(self.splitter, 1)
 
         # --- Bottom Persona 3 Reload Context & Status Strip ---
@@ -702,8 +727,8 @@ class VelvetMainWindow(QMainWindow):
 
         sub = QLabel(
             "Mount your existing Windows folder (such as D:\\Kuliah) in-place.\n"
-            "Velvet Storage auto-detects Semesters, Courses & KRS/Admin docs, indexes PDFs & Office files,\n"
-            "syncs automatically with Google Drive, and connects straight to Morgana Companion."
+            "Instant visual PDF & Image previews, Margin Study Notes on any PDF, 1-click Copy File,\n"
+            "Smart Auto-Sorting with Undo, Google Drive Auto-Sync & Morgana Companion link."
         )
         sub.setObjectName("muted")
         sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -728,7 +753,7 @@ class VelvetMainWindow(QMainWindow):
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
+        lay.setSpacing(7)
 
         top = QHBoxLayout()
         self.note_title_lbl = QLabel("Untitled.md")
@@ -744,8 +769,11 @@ class VelvetMainWindow(QMainWindow):
 
         meta = QHBoxLayout()
         meta.setSpacing(6)
-        self.btn_note_pin = self._fbtn("Pin", variant="soft", icon="pin", px=11)
+        self.btn_note_pin = self._fbtn("Pin", variant="soft", icon="pin", px=10)
         self.btn_note_pin.clicked.connect(self._toggle_current_pin)
+        self.btn_note_study = self._fbtn("Unread", variant="soft", icon="study", px=10)
+        self.btn_note_study.setToolTip("Cycle Study Status: Unread -> Reading -> Mastered")
+        self.btn_note_study.clicked.connect(self._cycle_study_status)
         self.cmb_note_para = VelvetComboBox()
         self.cmb_note_para.addItems(["(PARA)", "Project", "Area", "Resource", "Archive"])
         self.cmb_note_para.currentIndexChanged.connect(self._on_note_meta_changed)
@@ -756,27 +784,31 @@ class VelvetMainWindow(QMainWindow):
         self.cmb_note_mode.addItems(["Split", "Edit", "Preview"])
         self.cmb_note_mode.currentIndexChanged.connect(self._update_note_view_mode)
         meta.addWidget(self.btn_note_pin)
+        meta.addWidget(self.btn_note_study)
         meta.addWidget(self.cmb_note_para)
         meta.addWidget(self.edit_note_tags, 1)
         meta.addWidget(self.cmb_note_mode)
         lay.addLayout(meta)
 
         act = QHBoxLayout()
-        act.setSpacing(6)
-        btn_open = self._fbtn("Open", variant="soft", icon="open", px=11)
+        act.setSpacing(5)
+        btn_open = self._fbtn("Open", variant="soft", icon="open", px=10)
         btn_open.clicked.connect(self._open_selected_external)
-        btn_exp = self._fbtn("Explorer", variant="soft", icon="folder", px=11)
+        btn_copy = self._fbtn("Copy File", variant="soft", icon="copy", px=10)
+        btn_copy.setToolTip("Copy actual file to clipboard (Ctrl+V in WhatsApp, Chrome, Explorer)")
+        btn_copy.clicked.connect(lambda: self._copy_file_clipboard())
+        btn_exp = self._fbtn("Explorer", variant="soft", icon="folder", px=10)
         btn_exp.clicked.connect(self._reveal_selected_explorer)
-        btn_move = self._fbtn("Move", variant="soft", icon="move", px=11)
+        btn_move = self._fbtn("Move", variant="soft", icon="move", px=10)
         btn_move.setToolTip("Move this note to another folder")
         btn_move.clicked.connect(lambda: self._move_selected_files([self._current_item["rel_path"]] if self._current_item else []))
-        btn_sum = self._fbtn("AI Summarize", variant="gold", icon="sparkle", px=11)
+        btn_sum = self._fbtn("AI Summary", variant="gold", icon="sparkle", px=10)
         btn_sum.clicked.connect(lambda: self._distill_current("summary"))
-        btn_quiz = self._fbtn("AI Quiz", variant="soft", icon="quiz", px=11)
+        btn_quiz = self._fbtn("Quiz", variant="soft", icon="quiz", px=10)
         btn_quiz.clicked.connect(lambda: self._distill_current("quiz"))
-        btn_morg = self._fbtn("Send to Morgana", variant="morgana", icon="morgana", px=11)
+        btn_morg = self._fbtn("Morgana", variant="morgana", icon="morgana", px=10)
         btn_morg.clicked.connect(lambda: self._open_morgana_dialog(self._current_item))
-        for b in (btn_open, btn_exp, btn_move, btn_sum, btn_quiz, btn_morg):
+        for b in (btn_open, btn_copy, btn_exp, btn_move, btn_sum, btn_quiz, btn_morg):
             act.addWidget(b)
         act.addStretch()
         lay.addLayout(act)
@@ -793,13 +825,28 @@ class VelvetMainWindow(QMainWindow):
         self.note_splitter.setSizes([310, 310])
         lay.addWidget(self.note_splitter, 1)
 
+        # Auto-discovered Related Files Strip
+        self.note_related_bar = QFrame()
+        self.note_related_bar.setObjectName("velvetCard")
+        nrl = QHBoxLayout(self.note_related_bar)
+        nrl.setContentsMargins(8, 4, 8, 4)
+        nrl.setSpacing(5)
+        nr_lbl = QLabel("RELATED:")
+        nr_lbl.setObjectName("sectionLabel")
+        nrl.addWidget(nr_lbl)
+        self._note_rel_lay = QHBoxLayout()
+        self._note_rel_lay.setSpacing(4)
+        nrl.addLayout(self._note_rel_lay, 1)
+        self.note_related_bar.setVisible(False)
+        lay.addWidget(self.note_related_bar)
+
         self.detail_stack.addWidget(page)  # index 1
 
     def _build_inspector_page(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
+        lay.setSpacing(6)
 
         top = QHBoxLayout()
         self.insp_title = QLabel("Document")
@@ -818,8 +865,11 @@ class VelvetMainWindow(QMainWindow):
 
         meta = QHBoxLayout()
         meta.setSpacing(6)
-        self.btn_insp_pin = self._fbtn("Pin", variant="soft", icon="pin", px=11)
+        self.btn_insp_pin = self._fbtn("Pin", variant="soft", icon="pin", px=10)
         self.btn_insp_pin.clicked.connect(self._toggle_current_pin)
+        self.btn_insp_study = self._fbtn("Unread", variant="soft", icon="study", px=10)
+        self.btn_insp_study.setToolTip("Cycle Study Status: Unread -> Reading -> Mastered")
+        self.btn_insp_study.clicked.connect(self._cycle_study_status)
         self.cmb_insp_para = VelvetComboBox()
         self.cmb_insp_para.addItems(["(PARA)", "Project", "Area", "Resource", "Archive"])
         self.cmb_insp_para.currentIndexChanged.connect(self._on_insp_meta_changed)
@@ -827,49 +877,114 @@ class VelvetMainWindow(QMainWindow):
         self.edit_insp_tags.setPlaceholderText("tags: krs, uas, important...")
         self.edit_insp_tags.editingFinished.connect(self._on_insp_meta_changed)
         meta.addWidget(self.btn_insp_pin)
+        meta.addWidget(self.btn_insp_study)
         meta.addWidget(self.cmb_insp_para)
         meta.addWidget(self.edit_insp_tags, 1)
         lay.addLayout(meta)
 
         act = QHBoxLayout()
-        act.setSpacing(6)
-        btn_open = self._fbtn("Open File", variant="primary", icon="open", px=11)
+        act.setSpacing(5)
+        btn_open = self._fbtn("Open", variant="primary", icon="open", px=10)
         btn_open.clicked.connect(self._open_selected_external)
-        btn_exp = self._fbtn("Explorer", variant="soft", icon="folder", px=11)
+        btn_copy = self._fbtn("Copy File", variant="gold", icon="copy", px=10)
+        btn_copy.setToolTip("Copy actual file to clipboard (Ctrl+V in WhatsApp, Chrome, Explorer)")
+        btn_copy.clicked.connect(lambda: self._copy_file_clipboard())
+        btn_exp = self._fbtn("Explorer", variant="soft", icon="folder", px=10)
         btn_exp.clicked.connect(self._reveal_selected_explorer)
-        btn_move = self._fbtn("Move", variant="soft", icon="move", px=11)
+        btn_move = self._fbtn("Move", variant="soft", icon="move", px=10)
         btn_move.setToolTip("Move this file to another folder")
         btn_move.clicked.connect(lambda: self._move_selected_files([self._current_item["rel_path"]] if self._current_item else []))
-        btn_sum = self._fbtn("AI Summarize", variant="gold", icon="sparkle", px=11)
+        btn_sum = self._fbtn("AI Summary", variant="soft", icon="sparkle", px=10)
         btn_sum.clicked.connect(lambda: self._distill_current("summary"))
-        btn_quiz = self._fbtn("AI Quiz", variant="soft", icon="quiz", px=11)
+        btn_quiz = self._fbtn("Quiz", variant="soft", icon="quiz", px=10)
         btn_quiz.clicked.connect(lambda: self._distill_current("quiz"))
-        btn_morg = self._fbtn("Send to Morgana", variant="morgana", icon="morgana", px=11)
+        btn_morg = self._fbtn("Morgana", variant="morgana", icon="morgana", px=10)
         btn_morg.clicked.connect(lambda: self._open_morgana_dialog(self._current_item))
-        for b in (btn_open, btn_exp, btn_move, btn_sum, btn_quiz, btn_morg):
+        for b in (btn_open, btn_copy, btn_exp, btn_move, btn_sum, btn_quiz, btn_morg):
             act.addWidget(b)
         act.addStretch()
         lay.addLayout(act)
 
-        lay.addWidget(VelvetDivider())
+        # Vertical Splitter: Visual PDF / Image / Doc Preview (Top) + Per-File Study Notes & Related (Bottom)
+        self.insp_splitter = QSplitter(Qt.Orientation.Vertical)
 
-        self.insp_img_lbl = QLabel()
-        self.insp_img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.insp_img_lbl.setMinimumHeight(200)
-        self.insp_img_lbl.setVisible(False)
-        lay.addWidget(self.insp_img_lbl)
+        self.preview_stack = QStackedWidget()
+        self.pdf_preview = VelvetPdfPreviewWidget(ui_scale=self.ui_scale)
+        self.pdf_preview.page_changed.connect(self._on_pdf_page_changed)
+        self.pdf_preview.status_feedback.connect(lambda msg, tone: self.notify(msg, tone=tone))
+        self.preview_stack.addWidget(self.pdf_preview)  # 0: Visual PDF Reader
+
+        self.img_preview = VelvetImagePreviewWidget(ui_scale=self.ui_scale)
+        self.img_preview.status_feedback.connect(lambda msg, tone: self.notify(msg, tone=tone))
+        self.preview_stack.addWidget(self.img_preview)  # 1: Interactive Image Viewer
 
         self.insp_text = QTextBrowser()
         self.insp_text.setOpenExternalLinks(True)
-        lay.addWidget(self.insp_text, 1)
+        self.preview_stack.addWidget(self.insp_text)    # 2: Office / Code / Text Viewer
+        self.insp_splitter.addWidget(self.preview_stack)
+
+        # Bottom Second-Brain Study Drawer (Per-File Margin Notes + Auto-Related Files!)
+        study_drawer = QFrame()
+        study_drawer.setObjectName("velvetCard")
+        sd_lay = QVBoxLayout(study_drawer)
+        sd_lay.setContentsMargins(10, 6, 10, 6)
+        sd_lay.setSpacing(5)
+
+        sd_hdr = QHBoxLayout()
+        sd_lbl = QLabel("MY STUDY NOTES ON THIS FILE  (SEARCHABLE VIA CTRL+P / INCLUDED IN CHEAT-SHEET)")
+        sd_lbl.setObjectName("sectionLabel")
+        self.lbl_margin_state = QLabel("Saved")
+        self.lbl_margin_state.setObjectName("muted")
+        sd_hdr.addWidget(sd_lbl, 1)
+        sd_hdr.addWidget(self.lbl_margin_state)
+        sd_lay.addLayout(sd_hdr)
+
+        self.insp_margin_note = QPlainTextEdit()
+        self.insp_margin_note.setPlaceholderText(
+            "Jot down exam hints, page bookmarks, formulas, or reminders attached to this PDF/image/file..."
+        )
+        self.insp_margin_note.setMaximumHeight(sp(115, self.ui_scale, 76))
+        self.insp_margin_note.textChanged.connect(self._on_margin_note_changed)
+        sd_lay.addWidget(self.insp_margin_note, 1)
+
+        self.insp_related_row = QWidget()
+        irl = QHBoxLayout(self.insp_related_row)
+        irl.setContentsMargins(0, 0, 0, 0)
+        irl.setSpacing(5)
+        ir_lbl = QLabel("RELATED:")
+        ir_lbl.setObjectName("sectionLabel")
+        irl.addWidget(ir_lbl)
+        self._insp_rel_lay = QHBoxLayout()
+        self._insp_rel_lay.setSpacing(4)
+        irl.addLayout(self._insp_rel_lay, 1)
+        self.insp_related_row.setVisible(False)
+        sd_lay.addWidget(self.insp_related_row)
+
+        self.insp_splitter.addWidget(study_drawer)
+        self.insp_splitter.setSizes([470, 145])
+        lay.addWidget(self.insp_splitter, 1)
 
         self.detail_stack.addWidget(page)  # index 2
 
+    def _build_command_hub_page(self) -> None:
+        self.command_hub = VelvetCommandHubWidget(ui_scale=self.ui_scale)
+        self.command_hub.open_file_requested.connect(lambda rp: self.open_vault_item(rp, reveal_panel=True))
+        self.command_hub.copy_file_requested.connect(self._copy_file_clipboard)
+        self.command_hub.open_course_requested.connect(self._jump_to_course)
+        self.command_hub.quick_jump_requested.connect(self._open_quick_jump)
+        self.command_hub.auto_sort_requested.connect(lambda: self._open_auto_sort_dialog())
+        self.command_hub.duplicates_requested.connect(self._open_duplicate_finder)
+        self.command_hub.cheatsheet_requested.connect(self._open_cheatsheet_compiler)
+        self.detail_stack.addWidget(self.command_hub)  # index 3
+
     def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+K"), self, activated=self._focus_search)
+        QShortcut(QKeySequence("Ctrl+P"), self, activated=self._open_quick_jump)
+        QShortcut(QKeySequence("Ctrl+H"), self, activated=self._show_command_hub)
         QShortcut(QKeySequence("Ctrl+N"), self, activated=self._create_note_prompt)
         QShortcut(QKeySequence("Ctrl+Shift+V"), self, activated=self._open_quick_capture)
         QShortcut(QKeySequence("Ctrl+Shift+S"), self, activated=lambda: self._open_auto_sort_dialog())
+        QShortcut(QKeySequence("Ctrl+Shift+C"), self, activated=lambda: self._copy_file_clipboard())
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self._save_active_note)
         QShortcut(QKeySequence("Alt+Left"), self, activated=self._navigate_back)
         QShortcut(QKeySequence("Alt+Up"), self, activated=self._navigate_up)
@@ -916,14 +1031,17 @@ class VelvetMainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._save_active_note()
+        self._save_margin_note()
         if not self._quitting and self.settings["minimize_to_tray"] and self.tray and self.tray.isVisible():
             event.ignore()
             self.hide()
             return
         self._search_debounce.stop()
         self._autosave_timer.stop()
+        self._margin_timer.stop()
         self._auto_index_timer.stop()
         self._auto_drive_timer.stop()
+        self.pdf_preview.clear()
         self.p3r_hud.stop_timers()
         self._toast.stop_all()
         self._sparkles.stop_all()
@@ -955,12 +1073,16 @@ class VelvetMainWindow(QMainWindow):
         self.emblem.set_emblem_size(sp(38, self.ui_scale, 28))
         self.p3r_hud.set_scale(self.ui_scale)
         self.breadcrumb.set_scale(self.ui_scale)
+        self.pdf_preview.set_scale(self.ui_scale)
+        self.img_preview.set_scale(self.ui_scale)
+        self.command_hub.set_scale(self.ui_scale)
         self.lbl_vault_sub.setMaximumWidth(sp(175, self.ui_scale, 130))
-        self.omnibox.setMinimumWidth(sp(145, self.ui_scale, 110))
+        self.omnibox.setMinimumWidth(sp(135, self.ui_scale, 100))
         self.rail.setMinimumWidth(sp(230, self.ui_scale, 196))
         self.list_panel.setMinimumWidth(sp(370, self.ui_scale, 300))
         self.header.set_banner_width(sp(218, self.ui_scale, 182))
         self.note_editor.setFont(velvet_mono_font(13, self.ui_scale))
+        self.insp_margin_note.setMaximumHeight(sp(115, self.ui_scale, 76))
         self._card_delegate.set_scale(self.ui_scale)
         self.file_list.doItemsLayout()
         for btn in self._fluid_buttons:
@@ -1115,6 +1237,8 @@ class VelvetMainWindow(QMainWindow):
             short_lbl = f"VAULT // {vp.name.upper()}" if vp.name else vault
             self.lbl_vault_sub.setText(short_lbl)
             self.lbl_vault_sub.setToolTip(vault)
+            if self._current_item is None and self.detail_stack.currentIndex() == 0:
+                self.detail_stack.setCurrentIndex(3)
         else:
             self.lbl_vault_sub.setText("SECOND BRAIN // P3R")
             self.lbl_vault_sub.setToolTip("No local vault mounted — click Folder")
@@ -1123,6 +1247,43 @@ class VelvetMainWindow(QMainWindow):
         self._refresh_sidebar()
         self._refresh_file_list()
         self._refresh_status_strip()
+        self._refresh_command_hub()
+
+    def _refresh_command_hub(self) -> None:
+        vault = self.settings["vault_path"]
+        if not vault or not Path(vault).is_dir():
+            return
+        self.command_hub.refresh(
+            stats=self.db.stats_summary(),
+            essentials=self.db.get_quick_essentials(limit=6),
+            recent=self.db.get_recently_opened(limit=5),
+            readiness=self.db.get_course_readiness(),
+        )
+
+    def _show_command_hub(self) -> None:
+        vault = self.settings["vault_path"]
+        if not vault or not Path(vault).is_dir():
+            self._choose_vault_folder()
+            return
+        self._save_active_note()
+        self._save_margin_note()
+        if self._wide_mode:
+            self._wide_mode = False
+            self.detail_panel.setVisible(True)
+            self.btn_wide.set_active(False)
+        self._refresh_command_hub()
+        self.detail_stack.setCurrentIndex(3)
+        self.btn_hub.set_active(True, active_variant="gold")
+
+    def _jump_to_course(self, semester: str, course: str) -> None:
+        self._push_nav_history()
+        self._active_view = "all"
+        self._active_folder = ""
+        self._active_category = ""
+        self._active_semester = semester
+        self._active_course = course
+        self._refresh_sidebar()
+        self._refresh_file_list()
 
     def _refresh_sidebar(self) -> None:
         stats = self.db.stats_summary()
@@ -1808,6 +1969,7 @@ class VelvetMainWindow(QMainWindow):
 
     def _on_file_selected(self, current: QListWidgetItem | None, _prev) -> None:
         self._save_active_note()
+        self._save_margin_note()
         if not current or current.data(ROLE_ROW_KIND) != "file":
             return
         rel = current.data(ROLE_REL_PATH)
@@ -1817,12 +1979,15 @@ class VelvetMainWindow(QMainWindow):
         self.open_vault_item(str(rel))
 
     def open_vault_item(self, rel_path: str, *, reveal_panel: bool = False) -> None:
+        self._save_active_note()
+        self._save_margin_note()
         item = self.db.get_file(rel_path)
         if not item:
             return
         self._current_item = item
         self.db.touch_opened(rel_path)
         self.settings.set(save=False, last_selected_rel_path=rel_path)
+        self.btn_hub.set_active(False)
 
         # Keep center file_list highlight synced with currently opened item
         cur = self.file_list.currentItem()
@@ -1844,11 +2009,52 @@ class VelvetMainWindow(QMainWindow):
         abs_path = resolve_safe_vault_path(Path(vault), rel_path) if vault else None
 
         if item["ext"] in NOTE_EXTENSIONS and abs_path and abs_path.is_file():
+            self.pdf_preview.clear()
             self._load_note_editor(item, abs_path)
             self.detail_stack.setCurrentIndex(1)
         else:
             self._load_inspector(item, abs_path)
             self.detail_stack.setCurrentIndex(2)
+
+    @staticmethod
+    def _sync_study_button(btn: VelvetFluidButton, status: str) -> None:
+        st = status if status in STUDY_STATUSES else "unread"
+        if st == "mastered":
+            btn.setText("Mastered")
+            btn.set_active(True, active_variant="mint")
+        elif st == "reading":
+            btn.setText("Reading")
+            btn.set_active(True, active_variant="gold")
+        else:
+            btn.setText("Unread")
+            btn.set_active(False)
+
+    def _populate_related_chips(self, container_widget: QWidget, lay: QHBoxLayout, rel_path: str) -> None:
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        related = self.db.find_related_files(rel_path, limit=4)
+        if not related:
+            container_widget.setVisible(False)
+            return
+        for rit in related:
+            lbl = rit["name"]
+            if len(lbl) > 26:
+                lbl = lbl[:24] + "…"
+            b = QPushButton(f"↗ {lbl.replace('&', '&&')}")
+            b.setObjectName("pillBtn")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(f"Open related file: {rit['rel_path']}")
+            b.clicked.connect(
+                lambda _=False, target=rit["rel_path"]: (audio_manager.play_sfx("select"), self.open_vault_item(target, reveal_panel=True))
+            )
+            lay.addWidget(b)
+        lay.addStretch(1)
+        container_widget.setVisible(True)
 
     def _load_note_editor(self, item: dict, abs_path: Path) -> None:
         self._loading_editor = True
@@ -1862,6 +2068,7 @@ class VelvetMainWindow(QMainWindow):
         self.note_course_badge.setText(badge_txt)
         self.btn_note_pin.setText("Pinned" if item["pinned"] else "Pin")
         self.btn_note_pin.set_active(bool(item["pinned"]), active_variant="gold")
+        self._sync_study_button(self.btn_note_study, item.get("study_status", "unread"))
 
         para_idx = PARA_BUCKETS.index(item["para_bucket"]) if item["para_bucket"] in PARA_BUCKETS else 0
         self.cmb_note_para.setCurrentIndex(para_idx)
@@ -1874,6 +2081,7 @@ class VelvetMainWindow(QMainWindow):
         self.note_editor.setPlainText(text)
         self._render_note_preview()
         self.note_save_lbl.setText(f"Saved · {len(text.split())} words")
+        self._populate_related_chips(self.note_related_bar, self._note_rel_lay, item["rel_path"])
         self._loading_editor = False
 
     def _on_note_text_changed(self) -> None:
@@ -1934,6 +2142,7 @@ class VelvetMainWindow(QMainWindow):
 
     def _load_inspector(self, item: dict, abs_path: Path | None) -> None:
         self._loading_editor = True
+        self._margin_dirty = False
         self.insp_title.setText(item["name"])
         sync_st = (item["sync_status"] or "unsynced").upper()
         self.insp_sync_badge.setText(sync_st)
@@ -1952,41 +2161,106 @@ class VelvetMainWindow(QMainWindow):
 
         self.btn_insp_pin.setText("Pinned" if item["pinned"] else "Pin")
         self.btn_insp_pin.set_active(bool(item["pinned"]), active_variant="gold")
+        self._sync_study_button(self.btn_insp_study, item.get("study_status", "unread"))
 
         para_idx = PARA_BUCKETS.index(item["para_bucket"]) if item["para_bucket"] in PARA_BUCKETS else 0
         self.cmb_insp_para.setCurrentIndex(para_idx)
         self.edit_insp_tags.setText(", ".join(item["tags"]))
 
-        if item["ext"] in IMAGE_EXTENSIONS and abs_path and abs_path.is_file():
-            pix = QPixmap(str(abs_path))
-            if not pix.isNull():
-                scaled = pix.scaled(
-                    QSize(sp(520, self.ui_scale, 340), sp(320, self.ui_scale, 220)),
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                self.insp_img_lbl.setPixmap(scaled)
-                self.insp_img_lbl.setVisible(True)
-            else:
-                self.insp_img_lbl.setVisible(False)
+        # Choose the right high-impact interactive previewer!
+        if item["ext"] == ".pdf":
+            self.preview_stack.setCurrentIndex(0)
+            self.pdf_preview.load_pdf(
+                abs_path,
+                start_page=int(item.get("last_page") or 0),
+                extracted_text=item.get("extracted_text") or "",
+                summary_text=item.get("summary") or "",
+            )
+        elif item["ext"] in IMAGE_EXTENSIONS:
+            self.pdf_preview.clear()
+            self.preview_stack.setCurrentIndex(1)
+            self.img_preview.load_image(abs_path)
         else:
-            self.insp_img_lbl.setVisible(False)
+            self.pdf_preview.clear()
+            self.preview_stack.setCurrentIndex(2)
+            sections: list[str] = []
+            if item.get("summary"):
+                sections.append(f"## Velvet AI Summary\n\n{item['summary']}\n\n---")
+            extracted = (item.get("extracted_text") or "").strip()
+            if extracted:
+                sections.append(f"## Indexed Content Preview\n\n{extracted[:12000]}")
+            elif item["size"] == 0:
+                sections.append("*This file is 0 bytes (empty file).*")
+            else:
+                sections.append("*No searchable text extracted from this binary/media file. Click **Open** to launch in Windows.*")
+            doc = QTextDocument()
+            doc.setMarkdown("\n\n".join(sections))
+            self.insp_text.setHtml(markdown_preview_html(doc.toHtml(), self.ui_scale))
 
-        sections: list[str] = []
-        if item.get("summary"):
-            sections.append(f"## Velvet AI Summary\n\n{item['summary']}\n\n---")
-        extracted = (item.get("extracted_text") or "").strip()
-        if extracted:
-            sections.append(f"## Indexed Content Preview\n\n{extracted[:9000]}")
-        elif item["size"] == 0:
-            sections.append("*This file is 0 bytes (empty file).*")
-        elif item["ext"] not in IMAGE_EXTENSIONS:
-            sections.append("*No searchable text extracted from this binary/media file. Click **Open File** to view it in Windows.*")
-
-        doc = QTextDocument()
-        doc.setMarkdown("\n\n".join(sections))
-        self.insp_text.setHtml(markdown_preview_html(doc.toHtml(), self.ui_scale))
+        # Populate per-file Margin Study Notes & Auto-Discovered Related Files
+        self.insp_margin_note.setPlainText(item.get("custom_note") or "")
+        self.lbl_margin_state.setText("Saved" if item.get("custom_note") else "Empty")
+        self._populate_related_chips(self.insp_related_row, self._insp_rel_lay, item["rel_path"])
         self._loading_editor = False
+
+    def _on_pdf_page_changed(self, page_idx: int) -> None:
+        if not self._current_item or self._current_item.get("ext") != ".pdf":
+            return
+        rel = self._current_item["rel_path"]
+        self.db.set_overlay(rel, last_page=page_idx)
+        self._current_item["last_page"] = page_idx
+
+    def _on_margin_note_changed(self) -> None:
+        if self._loading_editor or not self._current_item:
+            return
+        self._margin_dirty = True
+        self.lbl_margin_state.setText("Saving...")
+        self._margin_timer.start()
+
+    def _save_margin_note(self) -> None:
+        if not self._margin_dirty or not self._current_item:
+            return
+        rel = self._current_item["rel_path"]
+        txt = self.insp_margin_note.toPlainText().strip()
+        self.db.set_overlay(rel, custom_note=txt)
+        self._current_item["custom_note"] = txt
+        self._margin_dirty = False
+        self.lbl_margin_state.setText("Saved & indexed" if txt else "Cleared")
+        self._refresh_file_list()
+
+    def _cycle_study_status(self) -> None:
+        if not self._current_item:
+            return
+        rel = self._current_item["rel_path"]
+        cur = self._current_item.get("study_status") or "unread"
+        idx = STUDY_STATUSES.index(cur) if cur in STUDY_STATUSES else 0
+        nxt = STUDY_STATUSES[(idx + 1) % len(STUDY_STATUSES)]
+        self.db.set_overlay(rel, study_status=nxt)
+        self._current_item["study_status"] = nxt
+        self._sync_study_button(self.btn_note_study, nxt)
+        self._sync_study_button(self.btn_insp_study, nxt)
+        self._refresh_sidebar()
+        self._refresh_file_list()
+        self._refresh_command_hub()
+        if nxt == "mastered":
+            audio_manager.play_sfx("pin")
+            anchor = self.btn_note_study if self.detail_stack.currentIndex() == 1 else self.btn_insp_study
+            self.celebrate(anchor, tone="velvet")
+            self.notify(f"Marked '{self._current_item['name']}' as MASTERED!", tone="ok", quiet=True)
+        else:
+            self.notify(f"Study status -> {nxt.upper()}", tone="velvet", ms=1400)
+
+    def _copy_file_clipboard(self, explicit_rel: str = "") -> None:
+        rel = explicit_rel or (self._current_item["rel_path"] if self._current_item else "")
+        vault = self.settings["vault_path"]
+        if not rel or not vault:
+            return
+        abs_p = resolve_safe_vault_path(Path(vault), rel)
+        if abs_p and copy_file_to_clipboard(abs_p):
+            audio_manager.play_sfx("sync_done")
+            self.notify(f"Copied '{abs_p.name}' — press Ctrl+V in WhatsApp, Chrome, or Explorer!", tone="ok", quiet=True)
+        else:
+            self.notify("Could not copy file to clipboard.", tone="err")
 
     def _toggle_current_pin(self) -> None:
         if not self._current_item:
@@ -1997,8 +2271,12 @@ class VelvetMainWindow(QMainWindow):
         self._current_item = self.db.get_file(rel)
         self._refresh_sidebar()
         self._refresh_file_list()
+        self._refresh_command_hub()
         if self._current_item:
-            self.open_vault_item(rel)
+            self.btn_note_pin.setText("Pinned" if new_pin else "Pin")
+            self.btn_note_pin.set_active(new_pin, active_variant="gold")
+            self.btn_insp_pin.setText("Pinned" if new_pin else "Pin")
+            self.btn_insp_pin.set_active(new_pin, active_variant="gold")
         if new_pin:
             audio_manager.play_sfx("pin")
             anchor = self.btn_note_pin if self.detail_stack.currentIndex() == 1 else self.btn_insp_pin
@@ -2033,8 +2311,49 @@ class VelvetMainWindow(QMainWindow):
         self._refresh_file_list()
 
     # ------------------------------------------------------------------
-    # Smart Auto-Sort, Undo & File Operations
+    # Power Tools (Spotlight Quick Jump, Duplicate Cleaner, Cheat-Sheet) & Auto-Sort
     # ------------------------------------------------------------------
+    def _open_quick_jump(self) -> None:
+        vault = self.settings["vault_path"]
+        if not vault or not Path(vault).is_dir():
+            self._choose_vault_folder()
+            return
+        self._save_active_note()
+        self._save_margin_note()
+        dlg = QuickJumpDialog(self.settings, self.db, self.ui_scale, self)
+        dlg.open_file_requested.connect(lambda rp: self.open_vault_item(rp, reveal_panel=True))
+        dlg.exec()
+
+    def _open_duplicate_finder(self) -> None:
+        vault = self.settings["vault_path"]
+        if not vault or not Path(vault).is_dir():
+            self._choose_vault_folder()
+            return
+        self._save_active_note()
+        self._save_margin_note()
+        self.pdf_preview.clear()
+        dlg = DuplicateFinderDialog(self.settings, self.ui_scale, self)
+        dlg.vault_mutated.connect(lambda: self._trigger_scan(force=False, announce=False))
+        dlg.exec()
+
+    def _open_cheatsheet_compiler(self) -> None:
+        vault = self.settings["vault_path"]
+        if not vault or not Path(vault).is_dir():
+            self._choose_vault_folder()
+            return
+        self._save_active_note()
+        self._save_margin_note()
+        dlg = CheatSheetDialog(self.settings, self.db, self.ui_scale, self)
+
+        def _on_done(rel: str) -> None:
+            self._pending_open_rel = rel
+            self.celebrate(self.btn_hub, tone="velvet")
+            self.notify("Exam Cheat-Sheet compiled!", tone="ok", quiet=True)
+            self._trigger_scan(force=False, announce=False)
+
+        dlg.cheatsheet_created.connect(_on_done)
+        dlg.exec()
+
     def _open_auto_sort_dialog(
         self,
         *,
@@ -2046,6 +2365,8 @@ class VelvetMainWindow(QMainWindow):
             self._choose_vault_folder()
             return
         self._save_active_note()
+        self._save_margin_note()
+        self.pdf_preview.clear()
         dlg = AutoSortDialog(
             self.settings,
             self.db,
@@ -2065,7 +2386,7 @@ class VelvetMainWindow(QMainWindow):
             cur_abs = resolve_safe_vault_path(Path(vault), self._current_item["rel_path"])
             if not cur_abs or not cur_abs.is_file():
                 self._current_item = None
-                self.detail_stack.setCurrentIndex(0)
+                self.detail_stack.setCurrentIndex(3)
         self.celebrate(self.btn_autosort, tone="velvet")
         self.header.pulse_shimmer()
         self.notify(rep.message or f"Organized {rep.moved} file(s) cleanly!", tone="ok", quiet=True)
@@ -2076,6 +2397,8 @@ class VelvetMainWindow(QMainWindow):
         if not vault or not Path(vault).is_dir():
             return
         self._save_active_note()
+        self._save_margin_note()
+        self.pdf_preview.clear()
         rep = auto_organizer.undo_last_sort(Path(vault), self.db, self.data_dir / "sort_history.json")
         if rep.ok and rep.moved > 0:
             audio_manager.play_sfx("sync_done")
@@ -2098,6 +2421,8 @@ class VelvetMainWindow(QMainWindow):
         if not paths:
             return
         self._save_active_note()
+        self._save_margin_note()
+        self.pdf_preview.clear()
         dlg = MoveFilesDialog(self.settings, self.db, paths, self.ui_scale, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -2247,13 +2572,16 @@ class VelvetMainWindow(QMainWindow):
             menu.addAction(f"Move {len(selected_paths)} Selected Files...", lambda: self._move_selected_files(selected_paths))
             menu.addSeparator()
         else:
+            menu.addAction("Copy File (Ctrl+V Ready)", lambda: self._copy_file_clipboard(rel))
             menu.addAction("Open in Default Windows App", self._open_selected_external)
             menu.addAction("Show in Windows Explorer", self._reveal_selected_explorer)
+            menu.addSeparator()
+            menu.addAction(f"Cycle Study Status ({(item.get('study_status') or 'unread').title()})", self._cycle_study_status)
+            menu.addAction("Unpin Favorite" if item["pinned"] else "Pin Favorite", self._toggle_current_pin)
             menu.addSeparator()
             menu.addAction("Auto-Sort This File...", lambda: self._open_auto_sort_dialog(only_rel_paths=[rel]))
             menu.addAction("Move to Folder...", lambda: self._move_selected_files([rel]))
             menu.addSeparator()
-            menu.addAction("Unpin Favorite" if item["pinned"] else "Pin Favorite", self._toggle_current_pin)
             menu.addAction("AI Summarize -> .md", lambda: self._distill_current("summary"))
             menu.addAction("Send Study Task to Morgana...", lambda: self._open_morgana_dialog(item))
             menu.addSeparator()
@@ -2286,6 +2614,7 @@ class VelvetMainWindow(QMainWindow):
         if new_abs.exists():
             self.notify("A file with that name already exists.", tone="warn")
             return
+        self.pdf_preview.clear()
         try:
             old_abs.rename(new_abs)
             new_rel = new_abs.relative_to(vault.resolve()).as_posix()
@@ -2308,10 +2637,11 @@ class VelvetMainWindow(QMainWindow):
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
+        self.pdf_preview.clear()
         try:
             abs_p.unlink()
             self._current_item = None
-            self.detail_stack.setCurrentIndex(0)
+            self.detail_stack.setCurrentIndex(3)
             self.notify(f"Deleted '{item['name']}'", tone="warn")
             self._trigger_scan(force=False)
         except OSError as exc:

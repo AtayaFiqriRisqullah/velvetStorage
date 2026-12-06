@@ -330,6 +330,60 @@ def draw_velvet_icon(p: QPainter, kind: str, rect: QRectF, color: QColor) -> Non
     elif kind == "compact":
         for dy in (-0.52, 0.0, 0.52):
             p.drawLine(QPointF(cx - r * 0.82, cy + r * dy), QPointF(cx + r * 0.82, cy + r * dy))
+    elif kind == "copy":
+        p.drawRoundedRect(QRectF(cx - r * 0.30, cy - r * 0.82, r * 1.12, r * 1.25), 1.4, 1.4)
+        p.drawPolyline(QPolygonF([
+            QPointF(cx - r * 0.30, cy - r * 0.38),
+            QPointF(cx - r * 0.82, cy - r * 0.38),
+            QPointF(cx - r * 0.82, cy + r * 0.84),
+            QPointF(cx + r * 0.35, cy + r * 0.84),
+            QPointF(cx + r * 0.35, cy + r * 0.45),
+        ]))
+    elif kind == "hub":
+        p.drawRoundedRect(QRectF(cx - r * 0.85, cy - r * 0.85, r * 0.72, r * 0.72), 1.2, 1.2)
+        p.drawRoundedRect(QRectF(cx + r * 0.13, cy - r * 0.85, r * 0.72, r * 0.72), 1.2, 1.2)
+        p.drawRoundedRect(QRectF(cx - r * 0.85, cy + r * 0.13, r * 0.72, r * 0.72), 1.2, 1.2)
+        p.drawRoundedRect(QRectF(cx + r * 0.13, cy + r * 0.13, r * 0.72, r * 0.72), 1.2, 1.2)
+    elif kind == "zoom_in":
+        p.drawEllipse(QPointF(cx - r * 0.15, cy - r * 0.15), r * 0.62, r * 0.62)
+        p.drawLine(QPointF(cx + r * 0.30, cy + r * 0.30), QPointF(cx + r * 0.82, cy + r * 0.82))
+        p.drawLine(QPointF(cx - r * 0.42, cy - r * 0.15), QPointF(cx + r * 0.12, cy - r * 0.15))
+        p.drawLine(QPointF(cx - r * 0.15, cy - r * 0.42), QPointF(cx - r * 0.15, cy + r * 0.12))
+    elif kind == "zoom_out":
+        p.drawEllipse(QPointF(cx - r * 0.15, cy - r * 0.15), r * 0.62, r * 0.62)
+        p.drawLine(QPointF(cx + r * 0.30, cy + r * 0.30), QPointF(cx + r * 0.82, cy + r * 0.82))
+        p.drawLine(QPointF(cx - r * 0.42, cy - r * 0.15), QPointF(cx + r * 0.12, cy - r * 0.15))
+    elif kind == "rotate":
+        p.drawArc(QRectF(cx - r * 0.72, cy - r * 0.72, r * 1.44, r * 1.44), 35 * 16, 260 * 16)
+        p.drawPolyline(QPolygonF([
+            QPointF(cx + r * 0.25, cy - r * 0.85),
+            QPointF(cx + r * 0.78, cy - r * 0.55),
+            QPointF(cx + r * 0.38, cy - r * 0.15),
+        ]))
+    elif kind == "duplicates":
+        p.drawRoundedRect(QRectF(cx - r * 0.85, cy - r * 0.68, r * 1.05, r * 1.05), 1.3, 1.3)
+        p.drawRoundedRect(QRectF(cx - r * 0.20, cy - r * 0.35, r * 1.05, r * 1.05), 1.3, 1.3)
+    elif kind == "cheatsheet":
+        p.drawRoundedRect(QRectF(cx - r * 0.75, cy - r * 0.88, r * 1.50, r * 1.76), 1.5, 1.5)
+        for dy in (-0.38, 0.0, 0.38):
+            p.drawLine(QPointF(cx - r * 0.42, cy + r * dy), QPointF(cx + r * 0.42, cy + r * dy))
+    elif kind == "jump":
+        p.drawEllipse(QPointF(cx - r * 0.16, cy - r * 0.16), r * 0.62, r * 0.62)
+        p.drawLine(QPointF(cx + r * 0.30, cy + r * 0.30), QPointF(cx + r * 0.86, cy + r * 0.86))
+    elif kind == "study":
+        p.drawPolygon(QPolygonF([
+            QPointF(cx, cy - r * 0.75),
+            QPointF(cx + r * 0.90, cy - r * 0.28),
+            QPointF(cx, cy + r * 0.18),
+            QPointF(cx - r * 0.90, cy - r * 0.28),
+        ]))
+        p.drawPolyline(QPolygonF([
+            QPointF(cx - r * 0.52, cy - r * 0.02),
+            QPointF(cx - r * 0.52, cy + r * 0.52),
+            QPointF(cx, cy + r * 0.78),
+            QPointF(cx + r * 0.52, cy + r * 0.52),
+            QPointF(cx + r * 0.52, cy - r * 0.02),
+        ]))
     p.restore()
 
 
@@ -2293,7 +2347,22 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
             right_edge -= 18.0 * sc
 
         if self._compact:
-            # Show 1 crisp semantic pill on line 1 right side for instant scanning
+            # Show study status pill (if mastered/reading) + 1 semantic pill on line 1 right side
+            st = str(item.get("study_status") or "unread")
+            if st in ("mastered", "reading"):
+                st_lbl = "DONE" if st == "mastered" else "READ"
+                st_bg = (QColor("#0B4F4A") if selected else C_MINT_BG) if st == "mastered" else (C_NAVY if selected else QColor("#0C3A78"))
+                st_fg = (C_WHITE if selected else C_MINT) if st == "mastered" else (C_ICE if selected else C_AQUA)
+                sw = cfm.horizontalAdvance(st_lbl) + 8.0 * sc
+                sr = QRectF(right_edge - sw, top_y + 0.5, sw, kh - 1.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(st_bg)
+                painter.drawRoundedRect(sr, 2.5, 2.5)
+                painter.setFont(self._chip_font)
+                painter.setPen(st_fg)
+                painter.drawText(sr, Qt.AlignmentFlag.AlignCenter.value, st_lbl)
+                right_edge -= sw + 5.0 * sc
+
             pill_lbl, p_bg, p_fg = "", None, None
             course = str(item.get("course") or "")
             roman = str(item.get("_roman") or "")
@@ -2328,13 +2397,19 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
             title_txt,
         )
 
-        # Line 2: folder path + size (+ right-aligned date in compact mode)
+        # Line 2: folder path + size (+ note indicator + right-aligned date in compact mode)
         sub_y = top_y + kh + (2.5 if self._compact else 4.0) * sc
         sfm = QFontMetrics(self._sub_font)
         painter.setFont(self._sub_font)
         loc = str(item.get("folder_rel") or "(Vault Root)")
         size_str = str(item.get("_size_str") or "")
-        sub_txt = f"{loc}  ·  {size_str}" if size_str else loc
+        has_note = bool((item.get("custom_note") or "").strip())
+        sub_parts = [loc]
+        if size_str:
+            sub_parts.append(size_str)
+        if has_note:
+            sub_parts.append("Note")
+        sub_txt = "  ·  ".join(sub_parts)
         date_w = (dfm.horizontalAdvance(date_txt) + 10.0) if date_txt else 0.0
         painter.setPen(QColor("#113A82") if selected else C_SUB)
         max_sub_w = max(40.0, card.right() - x0 - (date_w + 10.0 * sc if self._compact else 10.0 * sc))
@@ -2368,6 +2443,11 @@ class VelvetFileCardDelegate(QStyledItemDelegate):
 
             cx = x0
             chips: list[tuple[str, QColor, QColor]] = []
+            st = str(item.get("study_status") or "unread")
+            if st == "mastered":
+                chips.append(("MASTERED", QColor("#0B4F4A") if selected else C_MINT_BG, C_WHITE if selected else C_MINT))
+            elif st == "reading":
+                chips.append(("READING", C_NAVY if selected else QColor("#0C3A78"), C_ICE if selected else C_AQUA))
             roman = str(item.get("_roman") or "")
             course = str(item.get("course") or "")
             if roman and course:

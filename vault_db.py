@@ -17,6 +17,7 @@ from pathlib import Path
 log = logging.getLogger("velvet.db")
 
 PARA_BUCKETS: tuple[str, ...] = ("", "Project", "Area", "Resource", "Archive")
+STUDY_STATUSES: tuple[str, ...] = ("unread", "reading", "mastered")
 MAX_SYNC_LOGS = 300
 _FTS_TOKEN_RE = re.compile(r"[0-9A-Za-z_\u00C0-\u024F]+")
 
@@ -100,14 +101,21 @@ class VaultDB:
 
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS meta_overlay (
-                    rel_path    TEXT PRIMARY KEY,
-                    pinned      INTEGER NOT NULL DEFAULT 0,
-                    para_bucket TEXT NOT NULL DEFAULT '',
-                    tags        TEXT NOT NULL DEFAULT '',
-                    custom_note TEXT NOT NULL DEFAULT '',
-                    last_opened TEXT NOT NULL DEFAULT ''
+                    rel_path     TEXT PRIMARY KEY,
+                    pinned       INTEGER NOT NULL DEFAULT 0,
+                    para_bucket  TEXT NOT NULL DEFAULT '',
+                    tags         TEXT NOT NULL DEFAULT '',
+                    custom_note  TEXT NOT NULL DEFAULT '',
+                    last_opened  TEXT NOT NULL DEFAULT '',
+                    study_status TEXT NOT NULL DEFAULT 'unread',
+                    last_page    INTEGER NOT NULL DEFAULT 0
                 );
             """)
+            meta_cols = {r["name"] for r in cur.execute("PRAGMA table_info(meta_overlay)").fetchall()}
+            if "study_status" not in meta_cols:
+                cur.execute("ALTER TABLE meta_overlay ADD COLUMN study_status TEXT NOT NULL DEFAULT 'unread'")
+            if "last_page" not in meta_cols:
+                cur.execute("ALTER TABLE meta_overlay ADD COLUMN last_page INTEGER NOT NULL DEFAULT 0")
 
             cur.execute("""
                 CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
@@ -234,7 +242,9 @@ class VaultDB:
         row = self._conn.execute(
             """
             SELECT f.rel_path, f.name, f.folder_rel, f.semester, f.course,
-                   f.extracted_text, f.summary, COALESCE(m.tags, '') AS tags
+                   f.extracted_text, f.summary,
+                   COALESCE(m.tags, '') AS tags,
+                   COALESCE(m.custom_note, '') AS custom_note
             FROM files f
             LEFT JOIN meta_overlay m ON m.rel_path = f.rel_path
             WHERE f.rel_path = ?
@@ -243,6 +253,7 @@ class VaultDB:
         ).fetchone()
         self._conn.execute("DELETE FROM files_fts WHERE rel_path = ?", (rel_path,))
         if row:
+            combined_notes = "\n".join(p for p in (row["summary"], row["custom_note"]) if p)
             self._conn.execute(
                 """
                 INSERT INTO files_fts (
@@ -258,7 +269,7 @@ class VaultDB:
                     row["course"],
                     row["tags"],
                     row["extracted_text"],
-                    row["summary"],
+                    combined_notes,
                 ),
             )
 
@@ -292,7 +303,7 @@ class VaultDB:
             self._conn.commit()
 
     # ------------------------------------------------------------------
-    # Second Brain overlay (pins, PARA, tags, custom notes)
+    # Second Brain overlay (pins, PARA, tags, study notes, progress & PDF page)
     # ------------------------------------------------------------------
     def set_overlay(
         self,
@@ -302,10 +313,16 @@ class VaultDB:
         para_bucket: str | None = None,
         tags: list[str] | str | None = None,
         custom_note: str | None = None,
+        study_status: str | None = None,
+        last_page: int | None = None,
     ) -> dict:
         with self._lock:
             cur = self._conn.execute(
-                "SELECT pinned, para_bucket, tags, custom_note, last_opened FROM meta_overlay WHERE rel_path = ?",
+                """
+                SELECT pinned, para_bucket, tags, custom_note, last_opened,
+                       study_status, last_page
+                FROM meta_overlay WHERE rel_path = ?
+                """,
                 (rel_path,),
             ).fetchone()
             cur_pinned = int(cur["pinned"]) if cur else 0
@@ -313,6 +330,8 @@ class VaultDB:
             cur_tags = cur["tags"] if cur else ""
             cur_note = cur["custom_note"] if cur else ""
             cur_opened = cur["last_opened"] if cur else ""
+            cur_status = cur["study_status"] if cur else "unread"
+            cur_page = int(cur["last_page"] or 0) if cur else 0
 
             new_pinned = (1 if pinned else 0) if pinned is not None else cur_pinned
             new_para = (
@@ -321,18 +340,27 @@ class VaultDB:
             )
             new_tags = normalize_tags(tags) if tags is not None else cur_tags
             new_note = custom_note.strip() if custom_note is not None else cur_note
+            new_status = (
+                study_status if (study_status is not None and study_status in STUDY_STATUSES)
+                else cur_status
+            )
+            new_page = max(0, int(last_page)) if last_page is not None else cur_page
 
             self._conn.execute(
                 """
-                INSERT INTO meta_overlay (rel_path, pinned, para_bucket, tags, custom_note, last_opened)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO meta_overlay (
+                    rel_path, pinned, para_bucket, tags, custom_note,
+                    last_opened, study_status, last_page
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(rel_path) DO UPDATE SET
                     pinned=excluded.pinned,
                     para_bucket=excluded.para_bucket,
                     tags=excluded.tags,
-                    custom_note=excluded.custom_note
+                    custom_note=excluded.custom_note,
+                    study_status=excluded.study_status,
+                    last_page=excluded.last_page
                 """,
-                (rel_path, new_pinned, new_para, new_tags, new_note, cur_opened),
+                (rel_path, new_pinned, new_para, new_tags, new_note, cur_opened, new_status, new_page),
             )
             self._refresh_fts_row(rel_path)
             self._conn.commit()
@@ -343,6 +371,8 @@ class VaultDB:
                 "tags": [t for t in new_tags.split(",") if t],
                 "custom_note": new_note,
                 "last_opened": cur_opened,
+                "study_status": new_status,
+                "last_page": new_page,
             }
 
     def touch_opened(self, rel_path: str) -> None:
@@ -398,6 +428,8 @@ class VaultDB:
             "tags": [t for t in tags_raw.split(",") if t],
             "custom_note": r["custom_note"] or "",
             "last_opened": r["last_opened"] or "",
+            "study_status": (r["study_status"] or "unread") if "study_status" in keys else "unread",
+            "last_page": int(r["last_page"] or 0) if "last_page" in keys else 0,
             "sync_status": r["sync_status"] or "unsynced",
             "drive_file_id": r["drive_file_id"] or "",
             "snippet": r["snippet"] if "snippet" in keys else "",
@@ -413,6 +445,8 @@ class VaultDB:
                        COALESCE(m.tags, '') AS tags,
                        COALESCE(m.custom_note, '') AS custom_note,
                        COALESCE(m.last_opened, '') AS last_opened,
+                       COALESCE(m.study_status, 'unread') AS study_status,
+                       COALESCE(m.last_page, 0) AS last_page,
                        COALESCE(d.status, 'unsynced') AS sync_status,
                        COALESCE(d.drive_file_id, '') AS drive_file_id
                 FROM files f
@@ -509,6 +543,8 @@ class VaultDB:
                            COALESCE(m.tags, '') AS tags,
                            COALESCE(m.custom_note, '') AS custom_note,
                            COALESCE(m.last_opened, '') AS last_opened,
+                           COALESCE(m.study_status, 'unread') AS study_status,
+                           COALESCE(m.last_page, 0) AS last_page,
                            COALESCE(d.status, 'unsynced') AS sync_status,
                            COALESCE(d.drive_file_id, '') AS drive_file_id,
                            snippet(files_fts, 6, '[', ']', '...', 18) AS snippet
@@ -542,6 +578,8 @@ class VaultDB:
                        COALESCE(m.tags, '') AS tags,
                        COALESCE(m.custom_note, '') AS custom_note,
                        COALESCE(m.last_opened, '') AS last_opened,
+                       COALESCE(m.study_status, 'unread') AS study_status,
+                       COALESCE(m.last_page, 0) AS last_page,
                        COALESCE(d.status, 'unsynced') AS sync_status,
                        COALESCE(d.drive_file_id, '') AS drive_file_id,
                        '' AS snippet
@@ -554,6 +592,155 @@ class VaultDB:
             """
             rows = self._conn.execute(sql, [*params, limit]).fetchall()
             return [self._row_to_item(r) for r in rows]
+
+    def get_recently_opened(self, limit: int = 6) -> list[dict]:
+        """Return files recently opened inside Velvet Storage (Continue Studying cards)."""
+        limit = max(1, min(30, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT f.*,
+                       COALESCE(m.pinned, 0) AS pinned,
+                       COALESCE(m.para_bucket, '') AS para_bucket,
+                       COALESCE(m.tags, '') AS tags,
+                       COALESCE(m.custom_note, '') AS custom_note,
+                       COALESCE(m.last_opened, '') AS last_opened,
+                       COALESCE(m.study_status, 'unread') AS study_status,
+                       COALESCE(m.last_page, 0) AS last_page,
+                       COALESCE(d.status, 'unsynced') AS sync_status,
+                       COALESCE(d.drive_file_id, '') AS drive_file_id,
+                       '' AS snippet
+                FROM files f
+                JOIN meta_overlay m ON m.rel_path = f.rel_path
+                LEFT JOIN drive_sync_state d ON d.rel_path = f.rel_path
+                WHERE m.last_opened != ''
+                ORDER BY m.last_opened DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [self._row_to_item(r) for r in rows]
+
+    def get_quick_essentials(self, limit: int = 8) -> list[dict]:
+        """Return pinned items and Admin/Essential documents (KTP, CV, KRS, Jadwal) for 1-click access."""
+        limit = max(1, min(30, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT f.*,
+                       COALESCE(m.pinned, 0) AS pinned,
+                       COALESCE(m.para_bucket, '') AS para_bucket,
+                       COALESCE(m.tags, '') AS tags,
+                       COALESCE(m.custom_note, '') AS custom_note,
+                       COALESCE(m.last_opened, '') AS last_opened,
+                       COALESCE(m.study_status, 'unread') AS study_status,
+                       COALESCE(m.last_page, 0) AS last_page,
+                       COALESCE(d.status, 'unsynced') AS sync_status,
+                       COALESCE(d.drive_file_id, '') AS drive_file_id,
+                       '' AS snippet
+                FROM files f
+                LEFT JOIN meta_overlay m ON m.rel_path = f.rel_path
+                LEFT JOIN drive_sync_state d ON d.rel_path = f.rel_path
+                WHERE COALESCE(m.pinned, 0) = 1 OR f.is_admin = 1
+                ORDER BY COALESCE(m.pinned, 0) DESC, f.is_admin DESC, f.mtime DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [self._row_to_item(r) for r in rows]
+
+    def get_course_readiness(self) -> list[dict]:
+        """Return study progress stats per detected course (`total`, `mastered`, `reading`, `percent`)."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT f.semester, f.semester_num, f.course,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN COALESCE(m.study_status, 'unread') = 'mastered' THEN 1 ELSE 0 END) AS mastered,
+                       SUM(CASE WHEN COALESCE(m.study_status, 'unread') = 'reading' THEN 1 ELSE 0 END) AS reading,
+                       SUM(CASE WHEN COALESCE(m.custom_note, '') != '' THEN 1 ELSE 0 END) AS annotated
+                FROM files f
+                LEFT JOIN meta_overlay m ON m.rel_path = f.rel_path
+                WHERE f.course != '' AND f.is_messy = 0
+                GROUP BY f.semester, f.semester_num, f.course
+                ORDER BY f.semester_num DESC, total DESC, f.course ASC
+                """
+            ).fetchall()
+        out: list[dict] = []
+        for r in rows:
+            tot = max(1, int(r["total"]))
+            mast = int(r["mastered"] or 0)
+            read = int(r["reading"] or 0)
+            pct = int(round(((mast + 0.45 * read) / tot) * 100.0))
+            out.append({
+                "semester": r["semester"],
+                "semester_num": int(r["semester_num"]),
+                "course": r["course"],
+                "total": int(r["total"]),
+                "mastered": mast,
+                "reading": read,
+                "annotated": int(r["annotated"] or 0),
+                "percent": min(100, pct),
+            })
+        return out
+
+    def find_related_files(self, rel_path: str, limit: int = 5) -> list[dict]:
+        """Discover related files across ALL folders via shared keywords, course, or tags."""
+        src = self.get_file(rel_path)
+        if not src:
+            return []
+        found: dict[str, dict] = {}
+
+        # 1) Keyword-driven cross-folder discovery via FTS5 (finds e.g. `Latihan_Routing_OSPF.pdf` from `Catatan OSPF & TCP.md`!)
+        stop = {
+            "catatan", "tugas", "modul", "materi", "semester", "file", "pdf", "docx", "pptx",
+            "xlsx", "notes", "note", "final", "revisi", "baru", "lama", "dan", "yang", "untuk",
+            "dari", "pada", "with", "the", "and", "for", "kuliah",
+        }
+        raw_tokens = _FTS_TOKEN_RE.findall(f"{Path(src['name']).stem} {' '.join(src['tags'])}")
+        sig_tokens = [t.lower() for t in raw_tokens if len(t) >= 3 and t.lower() not in stop]
+        if sig_tokens:
+            or_q = " OR ".join(f'"{t}"*' for t in sig_tokens[:5])
+            with self._lock:
+                try:
+                    rows = self._conn.execute(
+                        """
+                        SELECT f.*,
+                               COALESCE(m.pinned, 0) AS pinned,
+                               COALESCE(m.para_bucket, '') AS para_bucket,
+                               COALESCE(m.tags, '') AS tags,
+                               COALESCE(m.custom_note, '') AS custom_note,
+                               COALESCE(m.last_opened, '') AS last_opened,
+                               COALESCE(m.study_status, 'unread') AS study_status,
+                               COALESCE(m.last_page, 0) AS last_page,
+                               COALESCE(d.status, 'unsynced') AS sync_status,
+                               COALESCE(d.drive_file_id, '') AS drive_file_id,
+                               '' AS snippet
+                        FROM files_fts
+                        JOIN files f ON f.rel_path = files_fts.rel_path
+                        LEFT JOIN meta_overlay m ON m.rel_path = f.rel_path
+                        LEFT JOIN drive_sync_state d ON d.rel_path = f.rel_path
+                        WHERE files_fts MATCH ? AND f.rel_path != ?
+                        ORDER BY bm25(files_fts, 0.0, 8.0, 2.0, 3.0, 4.0, 6.0, 1.0, 4.0)
+                        LIMIT ?
+                        """,
+                        (or_q, rel_path, limit + 2),
+                    ).fetchall()
+                    for r in rows:
+                        it = self._row_to_item(r)
+                        found[it["rel_path"]] = it
+                except sqlite3.OperationalError:
+                    pass
+
+        # 2) Same course siblings if we still have room
+        if len(found) < limit and src.get("course"):
+            for it in self.query_files(semester=src["semester"], course=src["course"], limit=limit + 2):
+                if it["rel_path"] != rel_path and it["rel_path"] not in found:
+                    found[it["rel_path"]] = it
+                if len(found) >= limit:
+                    break
+
+        return list(found.values())[:limit]
 
     def get_academic_tree(self) -> list[dict]:
         """Return detected Semesters and their Courses with file counts."""
@@ -651,6 +838,12 @@ class VaultDB:
             pinned = self._conn.execute(
                 "SELECT COUNT(*) FROM meta_overlay m JOIN files f ON f.rel_path=m.rel_path WHERE m.pinned=1"
             ).fetchone()[0]
+            mastered = self._conn.execute(
+                "SELECT COUNT(*) FROM meta_overlay m JOIN files f ON f.rel_path=m.rel_path WHERE m.study_status='mastered'"
+            ).fetchone()[0]
+            reading = self._conn.execute(
+                "SELECT COUNT(*) FROM meta_overlay m JOIN files f ON f.rel_path=m.rel_path WHERE m.study_status='reading'"
+            ).fetchone()[0]
             synced = self._conn.execute(
                 "SELECT COUNT(*) FROM drive_sync_state WHERE status='synced'"
             ).fetchone()[0]
@@ -664,6 +857,8 @@ class VaultDB:
             "admin_docs": int(admin),
             "loose": int(loose),
             "pinned": int(pinned),
+            "mastered": int(mastered),
+            "reading": int(reading),
             "synced": int(synced),
             "courses": int(courses),
         }

@@ -46,7 +46,9 @@ import audio_manager
 import auto_organizer
 import drive_sync
 import morgana_bridge
-from indexer import create_markdown_note, list_vault_folders
+import vault_tools
+from indexer import create_markdown_note, list_vault_folders, resolve_safe_vault_path
+from preview_widgets import copy_file_to_clipboard
 from settings_store import GEMINI_MODELS, SettingsStore, UI_SCALE_PRESETS
 from theme import sp
 from vault_db import VaultDB
@@ -1774,3 +1776,387 @@ class MoveFilesDialog(VelvetFluidDialog):
     def _confirm(self) -> None:
         self.target_folder = self.edit_dest.text().replace("\\", "/").strip("/")
         self.accept()
+
+
+# ===========================================================================
+# 9. Spotlight Quick-Jump Palette (`Ctrl+P` — Instant Search + Copy File!)
+# ===========================================================================
+class QuickJumpDialog(VelvetFluidDialog):
+    """Raycast/Spotlight-style instant file & full-text jump palette (beats Windows Explorer search!)."""
+
+    open_file_requested = pyqtSignal(str)
+    copy_file_requested = pyqtSignal(str)
+
+    def __init__(
+        self,
+        settings: SettingsStore,
+        db: VaultDB,
+        ui_scale: float = 1.0,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__("VELVET QUICK JUMP", QSize(720, 520), ui_scale, parent, accent_badge="CTRL+P")
+        self.settings = settings
+        self.db = db
+        self.selected_rel_path = ""
+        sc = self.ui_scale
+
+        self.edit_q = QLineEdit()
+        self.edit_q.setObjectName("omnibox")
+        self.edit_q.setPlaceholderText("Type filename, PDF content, margin note, KRS, OSPF, deadlock... (↑↓ Enter)")
+        self.edit_q.textChanged.connect(self._run_search)
+        self.edit_q.returnPressed.connect(self._open_selected)
+        self.edit_q.installEventFilter(self)
+        self.body.addWidget(self.edit_q)
+
+        self.lbl_hint = QLabel("Searches filenames, PDF/DOCX/XLSX contents, tags & personal Margin Notes instantaneously.")
+        self.lbl_hint.setObjectName("muted")
+        self.body.addWidget(self.lbl_hint)
+
+        self.results_list = QListWidget()
+        self.results_list.itemDoubleClicked.connect(lambda _it: self._open_selected())
+        self.body.addWidget(self.results_list, 1)
+
+        foot = QHBoxLayout()
+        btn_copy = VelvetFluidButton("Copy File (Ctrl+V Ready)", variant="gold", icon="copy", scale=sc, sfx="none")
+        btn_copy.setToolTip("Copy actual file to clipboard so you can Ctrl+V straight into WhatsApp/Chrome/Explorer")
+        btn_copy.clicked.connect(self._copy_selected)
+        btn_ext = VelvetFluidButton("Open in App", variant="soft", icon="open", scale=sc)
+        btn_ext.clicked.connect(self._open_external)
+        btn_open = VelvetFluidButton("Preview Now", variant="primary", icon="jump", scale=sc)
+        btn_open.clicked.connect(self._open_selected)
+        foot.addWidget(btn_copy)
+        foot.addWidget(btn_ext)
+        foot.addStretch(1)
+        foot.addWidget(btn_open)
+        self.body.addLayout(foot)
+
+        self._run_search()
+        self.edit_q.setFocus()
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if obj is self.edit_q and event.type() == event.Type.KeyPress:
+            key = event.key()
+            if key == Qt.Key.Key_Down:
+                row = min(self.results_list.count() - 1, self.results_list.currentRow() + 1)
+                if row >= 0:
+                    self.results_list.setCurrentRow(row)
+                return True
+            if key == Qt.Key.Key_Up:
+                row = max(0, self.results_list.currentRow() - 1)
+                if row >= 0:
+                    self.results_list.setCurrentRow(row)
+                return True
+            if key == Qt.Key.Key_Escape:
+                self.reject()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _run_search(self) -> None:
+        q = self.edit_q.text().strip()
+        if q:
+            items = self.db.query_files(search=q, limit=40)
+            self.lbl_hint.setText(f"{len(items)} instant match{'es' if len(items) != 1 else ''} for '{q}'")
+        else:
+            rec = self.db.get_recently_opened(limit=8)
+            ess = self.db.get_quick_essentials(limit=12)
+            seen: set[str] = set()
+            items = []
+            for it in (*rec, *ess):
+                if it["rel_path"] not in seen:
+                    seen.add(it["rel_path"])
+                    items.append(it)
+            if not items:
+                items = self.db.query_files(limit=25)
+            self.lbl_hint.setText("Recent & Quick Essentials — start typing to search inside every PDF, doc, and note!")
+
+        self.results_list.clear()
+        for it in items:
+            loc = it.get("folder_rel") or "(Vault Root)"
+            st = (it.get("study_status") or "unread").upper()
+            st_tag = f" · {st}" if st != "UNREAD" else ""
+            snip = (it.get("snippet") or "").replace("\n", " ").strip()
+            line2 = f"   {loc}{st_tag}" + (f"  —  {snip[:95]}" if snip else "")
+            li = QListWidgetItem(f"[{it['ext'].lstrip('.').upper() or 'FILE'}]  {it['name']}\n{line2}")
+            li.setData(Qt.ItemDataRole.UserRole, it["rel_path"])
+            self.results_list.addItem(li)
+        if self.results_list.count() > 0:
+            self.results_list.setCurrentRow(0)
+
+    def _current_rel(self) -> str:
+        cur = self.results_list.currentItem()
+        return str(cur.data(Qt.ItemDataRole.UserRole) or "") if cur else ""
+
+    def _open_selected(self) -> None:
+        rel = self._current_rel()
+        if not rel:
+            return
+        self.selected_rel_path = rel
+        self.open_file_requested.emit(rel)
+        self.accept()
+
+    def _copy_selected(self) -> None:
+        rel = self._current_rel()
+        vault = self.settings["vault_path"]
+        if not rel or not vault:
+            return
+        abs_p = resolve_safe_vault_path(Path(vault), rel)
+        if abs_p and copy_file_to_clipboard(abs_p):
+            audio_manager.play_sfx("sync_done")
+            self.copy_file_requested.emit(rel)
+            self.notify(f"Copied '{abs_p.name}' — press Ctrl+V in WhatsApp/Chrome/Explorer!", tone="ok", quiet=True)
+        else:
+            self.notify("Could not copy file to clipboard.", tone="err")
+
+    def _open_external(self) -> None:
+        rel = self._current_rel()
+        vault = self.settings["vault_path"]
+        if not rel or not vault:
+            return
+        abs_p = resolve_safe_vault_path(Path(vault), rel)
+        if abs_p:
+            ok, err = app_paths.open_with_default_app(abs_p)
+            if not ok:
+                self.notify(err, tone="err")
+            else:
+                self.accept()
+
+
+# ===========================================================================
+# 10. Duplicate File Finder Dialog (Reclaim Space in Messy Vaults!)
+# ===========================================================================
+class DuplicateFinderDialog(VelvetFluidDialog):
+    """Find byte-identical duplicate files across folders and safely remove redundant copies."""
+
+    vault_mutated = pyqtSignal()
+
+    def __init__(
+        self,
+        settings: SettingsStore,
+        ui_scale: float = 1.0,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__("DUPLICATE FILE CLEANER", QSize(740, 560), ui_scale, parent, accent_badge="SHA-256")
+        self.settings = settings
+        self._groups: list[vault_tools.DuplicateGroup] = []
+        sc = self.ui_scale
+
+        top = _card("velvetGoldCard")
+        tl = QVBoxLayout(top)
+        tl.setContentsMargins(sp(12, sc), sp(10, sc), sp(12, sc), sp(10, sc))
+        self.lbl_summary = QLabel("Scanning vault for byte-identical duplicate files...")
+        self.lbl_summary.setObjectName("muted")
+        self.lbl_summary.setWordWrap(True)
+        tl.addWidget(self.lbl_summary)
+        self.body.addWidget(top)
+
+        self.dup_list = QListWidget()
+        self.dup_list.itemChanged.connect(self._update_delete_btn)
+        self.body.addWidget(self.dup_list, 1)
+
+        foot = QHBoxLayout()
+        btn_rescan = VelvetFluidButton("Rescan", variant="soft", icon="refresh", scale=sc)
+        btn_rescan.clicked.connect(self._scan)
+        foot.addWidget(btn_rescan)
+        foot.addStretch(1)
+        btn_close = VelvetFluidButton("Close", variant="soft", scale=sc)
+        btn_close.clicked.connect(self.reject)
+        self.btn_del = VelvetFluidButton("Delete Selected Duplicates", variant="danger", icon="reset", scale=sc)
+        self.btn_del.clicked.connect(self._delete_checked)
+        foot.addWidget(btn_close)
+        foot.addWidget(self.btn_del)
+        self.body.addLayout(foot)
+
+        self._scan()
+
+    @staticmethod
+    def _fmt_bytes(n: int) -> str:
+        if n < 1024:
+            return f"{n} B"
+        if n < 1024 * 1024:
+            return f"{n / 1024:.1f} KB"
+        return f"{n / (1024 * 1024):.2f} MB"
+
+    def _scan(self) -> None:
+        vault = self.settings["vault_path"]
+        self.dup_list.blockSignals(True)
+        self.dup_list.clear()
+        self._groups = []
+        if vault and Path(vault).is_dir():
+            self._groups = vault_tools.find_duplicate_files(Path(vault), self.settings["ignore_patterns"])
+
+        total_wasted = sum(g.wasted_bytes for g in self._groups)
+        total_dups = sum(len(g.redundant_rels) for g in self._groups)
+        if not self._groups:
+            self.lbl_summary.setText("Zero byte-identical duplicate files found — your vault storage is super clean!")
+        else:
+            self.lbl_summary.setText(
+                f"Found {len(self._groups)} duplicate group(s) ({total_dups} redundant copy/copies, "
+                f"{self._fmt_bytes(total_wasted)} reclaimable). "
+                "The cleanest copy in each group is automatically kept safe; checked copies will be deleted."
+            )
+            for grp in self._groups:
+                keep_li = QListWidgetItem(f"[KEEP SAFE]  {grp.keep_rel}  ({self._fmt_bytes(grp.size)})")
+                keep_li.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self.dup_list.addItem(keep_li)
+                for dup_rel in grp.redundant_rels:
+                    li = QListWidgetItem(f"   [DUPLICATE]  {dup_rel}")
+                    li.setFlags(li.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    li.setCheckState(Qt.CheckState.Checked)
+                    li.setData(Qt.ItemDataRole.UserRole, (dup_rel, grp.size))
+                    self.dup_list.addItem(li)
+
+        self.dup_list.blockSignals(False)
+        self._update_delete_btn()
+
+    def _checked_items(self) -> list[tuple[str, int]]:
+        out: list[tuple[str, int]] = []
+        for i in range(self.dup_list.count()):
+            li = self.dup_list.item(i)
+            data = li.data(Qt.ItemDataRole.UserRole)
+            if data and li.checkState() == Qt.CheckState.Checked:
+                out.append(data)
+        return out
+
+    def _update_delete_btn(self) -> None:
+        checked = self._checked_items()
+        sz = sum(x[1] for x in checked)
+        self.btn_del.setEnabled(len(checked) > 0)
+        self.btn_del.setText(
+            f"Delete {len(checked)} Duplicate(s) ({self._fmt_bytes(sz)})" if checked else "Nothing Selected"
+        )
+
+    def _delete_checked(self) -> None:
+        checked = self._checked_items()
+        vault = self.settings["vault_path"]
+        if not checked or not vault:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Delete Duplicate Copies",
+            f"Permanently delete {len(checked)} duplicate file(s)?\nThe cleanest original copy of each group is preserved.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        deleted, reclaimed, errs = vault_tools.delete_duplicate_files(Path(vault), [x[0] for x in checked])
+        if deleted:
+            audio_manager.play_sfx("sync_done")
+            self.vault_mutated.emit()
+            self.notify(f"Removed {deleted} duplicate(s), freed {self._fmt_bytes(reclaimed)}!", tone="ok", quiet=True)
+        if errs:
+            self.notify(f"Some files could not be deleted: {errs[0]}", tone="warn")
+        self._scan()
+
+
+# ===========================================================================
+# 11. Exam Cheat-Sheet Compiler Dialog (Merge Course Notes + PDF Margin Notes!)
+# ===========================================================================
+class CheatSheetDialog(VelvetFluidDialog):
+    """Compile all Markdown notes, PDF/Slide Margin Notes & AI Summaries for a Course or Tag into 1 `.md`."""
+
+    cheatsheet_created = pyqtSignal(str)
+
+    def __init__(
+        self,
+        settings: SettingsStore,
+        db: VaultDB,
+        ui_scale: float = 1.0,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__("EXAM CHEAT-SHEET COMPILER", QSize(620, 440), ui_scale, parent, accent_badge="STUDY PACK")
+        self.settings = settings
+        self.db = db
+        sc = self.ui_scale
+
+        intro = QLabel(
+            "Select a Course or #Tag to merge all Markdown notes, personal Margin Study Notes "
+            "attached to PDFs/slides, and AI Summaries into one clean Exam Cheat-Sheet (.md)."
+        )
+        intro.setObjectName("muted")
+        intro.setWordWrap(True)
+        self.body.addWidget(intro)
+
+        form = QFormLayout()
+        self.cmb_scope = VelvetComboBox()
+        for sem in db.get_academic_tree():
+            for c in sem["courses"]:
+                self.cmb_scope.addItem(
+                    f"[Course] {sem['semester']} · {c['name']} ({c['count']} files)",
+                    ("course", sem["semester"], c["name"]),
+                )
+        for tag, cnt in db.get_all_tags():
+            self.cmb_scope.addItem(f"[Tag] #{tag} ({cnt} files)", ("tag", tag, ""))
+        self.cmb_scope.currentIndexChanged.connect(self._update_preview)
+        form.addRow("Course or Tag:", self.cmb_scope)
+
+        self.edit_title = QLineEdit()
+        self.edit_title.setPlaceholderText("e.g. Cheat-Sheet UAS JarKom")
+        form.addRow("Output Note Title:", self.edit_title)
+        self.body.addLayout(form)
+
+        self.preview_box = QPlainTextEdit()
+        self.preview_box.setReadOnly(True)
+        self.body.addWidget(self.preview_box, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        btn_cancel = VelvetFluidButton("Cancel", variant="soft", scale=sc)
+        btn_cancel.clicked.connect(self.reject)
+        self.btn_go = VelvetFluidButton("Compile Cheat-Sheet (.md)", variant="primary", icon="cheatsheet", scale=sc)
+        self.btn_go.clicked.connect(self._compile)
+        foot.addWidget(btn_cancel)
+        foot.addWidget(self.btn_go)
+        self.body.addLayout(foot)
+
+        self._update_preview()
+
+    def _update_preview(self) -> None:
+        data = self.cmb_scope.currentData()
+        if not data:
+            self.preview_box.setPlainText("No courses or tags detected yet. Open a vault or add tags first.")
+            self.btn_go.setEnabled(False)
+            return
+        self.btn_go.setEnabled(True)
+        kind, a, b = data
+        if kind == "course":
+            items = self.db.query_files(semester=a, course=b, limit=200)
+            self.edit_title.setText(f"Cheat-Sheet - {b}")
+        else:
+            items = self.db.query_files(tag=a, limit=200)
+            self.edit_title.setText(f"Cheat-Sheet - #{a}")
+
+        lines = [f"Matched {len(items)} file(s):"]
+        for it in items:
+            flags = []
+            if it["doc_kind"] == "note":
+                flags.append("Markdown")
+            if (it.get("custom_note") or "").strip():
+                flags.append("Margin Note")
+            if (it.get("summary") or "").strip():
+                flags.append("AI Summary")
+            st = (it.get("study_status") or "unread").upper()
+            lines.append(f"• {it['name']}  [{st}]" + (f"  ({', '.join(flags)})" if flags else ""))
+        self.preview_box.setPlainText("\n".join(lines))
+
+    def _compile(self) -> None:
+        vault = self.settings["vault_path"]
+        data = self.cmb_scope.currentData()
+        if not vault or not Path(vault).is_dir() or not data:
+            return
+        kind, a, b = data
+        created, included, err = vault_tools.compile_study_cheatsheet(
+            Path(vault),
+            self.db,
+            title=self.edit_title.text().strip(),
+            semester=a if kind == "course" else "",
+            course=b if kind == "course" else "",
+            tag=a if kind == "tag" else "",
+        )
+        if err or created is None:
+            self.notify(err or "Failed to compile cheat-sheet.", tone="err")
+            return
+        rel = created.relative_to(Path(vault).resolve()).as_posix()
+        audio_manager.play_sfx("sync_done")
+        self.cheatsheet_created.emit(rel)
+        self.accept()
+

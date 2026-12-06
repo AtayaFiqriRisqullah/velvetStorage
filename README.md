@@ -6,6 +6,14 @@ Modern **Persona Velvet Room**-inspired **Second Brain & Academic Knowledge Vaul
 
 ## Features
 
+- **Built-In Visual PDF Reader & Interactive Image Viewer (No External App Switching)**
+  - **Chrome-Grade Visual PDF Preview (`pypdfium2`)**: Renders crisp PDF pages right inside Velvet Storage with `Prev`/`Next`, page-number jump, `Zoom -/+` & `Fit`, `Ctrl+Wheel` zoom, `Visual / Text` toggle, **1-click Copy Page Image**, **zero Windows file locking** (you can move/rename/auto-sort an open PDF immediately), and **automatic last-page memory** per PDF.
+  - **Interactive Image Viewer**: EXIF auto-oriented preview for PNG/JPG/WEBP/BMP/GIF with `Zoom -/+`, `Fit`, `100%`, `Rotate 90°`, and **1-click Copy Image** to paste straight into WhatsApp, Word, or Slides.
+- **Why Velvet Storage Beats Windows File Explorer Daily**
+  - **Velvet Command Hub (`Ctrl+H`)**: Actionable home dashboard with a **Quick Essentials Dock** (`KTP`, `CV`, `KRS`, `Jadwal`, Pinned docs) featuring **1-click Copy File** (puts real OS file data on your clipboard so `Ctrl+V` pastes directly into WhatsApp Desktop, Chrome upload dialogs, Discord, or Gmail!), **Continue Studying** resume cards (restoring exact PDF pages), and **Course Study Readiness** progress bars.
+  - **Spotlight Quick Jump (`Ctrl+P`)**: Instant full-text search across filenames, PDF/Office/Markdown contents, tags, and personal Margin Notes with `↑`/`↓` keyboard navigation, instant preview, and 1-click **Copy File**.
+  - **Per-File Margin Study Notes & Study Progress Tracker**: Attach searchable personal study annotations (`Unread` → `Reading` → `Mastered`) to *any* PDF, image, slide, or Word doc without altering the original file, plus auto-discovered **Related Files** chips across folders.
+  - **Duplicate File Cleaner (SHA-256)** & **1-Click Exam Cheat-Sheet Compiler**: Reclaim wasted space from duplicate downloads across messy folders, and merge all Markdown notes + PDF Margin Notes + AI Summaries for any Course or `#tag` into one clean study cheat-sheet `.md`.
 - **Smart Auto-Sorting & 1-Click Undo (`Ctrl+Shift+S`)**
   - **Zero-Touch Smart Grouping**: Automatically classifies messy folders (such as root dumps or `malas mode`) into clean scannable sections (`Needs Sorting`, `Admin & Essentials`, `Academic & Courses`, `Notes & Study`, `Slides & PDFs`, `Code & Projects`, etc.) immediately on scan.
   - **Safe Physical Auto-Sort with Preview & 1-Click Undo**: Match loose files against your existing `Semester X/<Course>/` folders using both filenames and extracted text (e.g., routing `Latihan_Routing_OSPF.pdf` → `Semester_3/JarKom` and `KTP/KRS/CV` → `Admin & Essentials/...`), choose from 4 strategies (`Smart College & Second Brain`, `By File Type`, `By PARA Method`, `Tidy Current Folder Only`), customize any target folder, preserve SQLite pins/tags/PARA/Drive states across moves, and **Undo** any sort batch in 1 click (`sort_history.json`).
@@ -18,7 +26,7 @@ Modern **Persona Velvet Room**-inspired **Second Brain & Academic Knowledge Vaul
   - Auto-surfaces **Admin & Essentials** documents (`KRS`, `KUTS`, `KTP`, `CV/Resume`, `Jadwal`, `Beasiswa`, `RPKPS`, `Surat`) in a dedicated smart view.
   - Smart guardrails automatically skip executables (`*.exe`, `*.dll`), Office temp locks (`~$*`), `.git`, `node_modules`, and oversized binaries (e.g. >100 MB) from indexing & sync while gracefully handling 0-byte or unreadable PDFs.
 - **Instant SQLite FTS5 Full-Text Search (`Ctrl+K`)**
-  - Searches across filenames, folder paths, tags, Markdown notes, source code, **PDFs** (`pypdf`), and **Office Open XML** (`.docx`, `.pptx`, `.xlsx`) using incremental `(mtime, size)` caching.
+  - Searches across filenames, folder paths, tags, personal Margin Study Notes, Markdown notes, source code, **PDFs** (`pypdf`), and **Office Open XML** (`.docx`, `.pptx`, `.xlsx`) using incremental `(mtime, size)` caching.
 - **Second Brain (CODE + PARA) Overlay**
   - Built-in split **Markdown Editor + Velvet Preview** with debounced auto-save.
   - **Quick Capture (`Ctrl+Shift+V`)** directly into any Course folder or Inbox.
@@ -76,9 +84,10 @@ Run `build_exe.bat` (or `pyinstaller --noconfirm --clean VelvetStorage.spec`) to
 |---|---|
 | `app_paths.py` | PyInstaller paths, Windows Explorer/default app openers & Windows autostart |
 | `settings_store.py` | Atomic JSON configuration store with validation & safe defaults (Qt-free) |
-| `vault_db.py` | Thread-safe SQLite + FTS5 index, PARA/tags/pins overlay, Smart Categories & Drive ledger (Qt-free) |
+| `vault_db.py` | Thread-safe SQLite + FTS5 index, Study Progress/Margin Notes overlay & Drive ledger (Qt-free) |
 | `indexer.py` | Academic Semester/Course/Admin/Messy detector & PDF/DOCX/PPTX/XLSX/MD extractor (Qt-free) |
 | `auto_organizer.py` | Smart Auto-Sorter, Course/Admin matcher, Auto-Route suggester & 1-click Undo journal (Qt-free) |
+| `vault_tools.py` | 2-pass SHA-256 Duplicate File Cleaner & 1-Click Exam Cheat-Sheet Compiler (Qt-free) |
 | `drive_sync.py` | Google Drive OAuth2 account selector, folder picker & MD5 auto-sync engine (Qt-free) |
 | `ai_service.py` | Opt-in Gemini / OpenAI-compatible RAG Vault Q&A & document distiller (Qt-free) |
 | `morgana_bridge.py` | Direct Morgana Companion JSON bridge + loopback HTTP API server (Qt-free) |
@@ -86,5 +95,6 @@ Run `build_exe.bat` (or `pyinstaller --noconfirm --clean VelvetStorage.spec`) to
 | `motion.py` | Critically-damped `Spring` physics & 0%-CPU-at-rest `FrameTicker` |
 | `theme.py` | Persona 3 Reload oceanic/cyan/white/crimson palette, bundled fonts & scaled QSS |
 | `velvet_widgets.py` | P3R `QPainter` widgets: Date/Moon HUD, Breadcrumb Bar, Grouped/Compact File Delegate & dialogs |
-| `ui_dialogs.py` | Auto-Sort Organizer, Quick Move, Drive Sync, Morgana Link, Quick Capture, AI Q&A & Settings dialogs |
-| `main.py` | 3-pane Velvet Storage desktop window, Smart Explorer, Markdown editor, inspector & background workers |
+| `preview_widgets.py` | Chrome PDFium Visual PDF Reader, Interactive Image Viewer & Velvet Command Hub |
+| `ui_dialogs.py` | Quick Jump (`Ctrl+P`), Duplicate Cleaner, Cheat-Sheet, Auto-Sort, Drive, Morgana & Settings dialogs |
+| `main.py` | 3-pane Velvet Storage desktop window, Smart Explorer, Previewer, Study Drawer & background workers |
