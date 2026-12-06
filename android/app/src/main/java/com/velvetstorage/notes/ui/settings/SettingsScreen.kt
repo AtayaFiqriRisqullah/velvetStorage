@@ -1,6 +1,8 @@
 package com.velvetstorage.notes.ui.settings
 
 import android.app.Activity
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -25,16 +27,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Logout
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -108,12 +113,65 @@ fun SettingsScreen(
     val app = context.applicationContext as VelvetNotesApplication
     val settings by app.settingsStore.settings.collectAsState()
     val isSyncing by app.isSyncing.collectAsState()
+    val isBrowserLoggingIn by app.isBrowserLoginInProgress.collectAsState()
     val syncLogs by app.noteRepository.observeSyncLogs().collectAsState(initial = emptyList())
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
     var showFolderPicker by remember { mutableStateOf(false) }
+    var showOAuthClientDialog by remember { mutableStateOf(false) }
     var showManualTokenDialog by remember { mutableStateOf(false) }
+
+    val startBrowserLogin: () -> Unit = {
+        scope.launch {
+            val result = app.runBrowserOAuthLogin { authUrl ->
+                runCatching {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                }.onFailure { err ->
+                    scope.launch {
+                        snackbarHostState.showSnackbar("Gagal membuka browser: ${err.message}")
+                    }
+                }
+            }
+            result.onSuccess { acct ->
+                val who = acct.email.ifBlank { "Akun Google" }
+                snackbarHostState.showSnackbar("Berhasil login sebagai $who! Pilih folder Drive tujuan.")
+                showFolderPicker = true
+            }.onFailure { err ->
+                snackbarHostState.showSnackbar(err.message ?: "Login via Browser gagal.")
+            }
+        }
+    }
+
+    val credentialsJsonPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val raw = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    }.getOrNull()
+                }
+                if (raw.isNullOrBlank()) {
+                    snackbarHostState.showSnackbar("Gagal membaca file credentials.json.")
+                    return@launch
+                }
+                val parsed = app.googleAuthHelper.importCredentialsJson(raw)
+                parsed.onSuccess { creds ->
+                    val warn = if (creds.clientType == "web") {
+                        " (Catatan: disarankan tipe Desktop App seperti Windows)"
+                    } else ""
+                    snackbarHostState.showSnackbar("credentials.json berhasil dimuat!$warn Sekarang tekan 'Login via Browser'.")
+                }.onFailure { err ->
+                    snackbarHostState.showSnackbar(err.message ?: "Format credentials.json tidak valid.")
+                }
+            }
+        }
+    }
 
     val consentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -146,7 +204,7 @@ fun SettingsScreen(
                 }
             }.onFailure { err ->
                 snackbarHostState.showSnackbar(
-                    "Login Google gagal (${err.message ?: "periksa OAuth Client ID Android di Google Cloud"})."
+                    "Play Services error (${err.message}). Gunakan 'Pilih credentials.json' → 'Login via Browser' agar bebas error :10!"
                 )
             }
         }
@@ -288,7 +346,7 @@ fun SettingsScreen(
             // 2. Google Drive Sync Card
             SettingsCard(title = "Sinkronisasi Google Drive (Windows ↔ Android)") {
                 Text(
-                    text = "Pilih akun Google dan folder kuliah yang sama dengan Velvet Storage Windows. PDF catatan langsung tampil di Windows, sementara stroke vektor editable disimpan aman di folder tersembunyi .velvet/.",
+                    text = "Gunakan file credentials.json yang SAMA dengan Velvet Storage Windows lalu login lewat Browser (bebas error :10 / tidak perlu SHA-1!). PDF catatan langsung tampil di Windows, sementara stroke vektor disimpan di .velvet/.",
                     color = VelvetColors.TextSecondary,
                     fontSize = 12.5.sp,
                 )
@@ -304,12 +362,36 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = if (settings.hasOAuthClient) Icons.Default.CheckCircle else Icons.Default.UploadFile,
+                                contentDescription = null,
+                                tint = if (settings.hasOAuthClient) VelvetColors.Mint else VelvetColors.Amber,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (settings.hasOAuthClient) {
+                                    "credentials.json siap (${settings.oauthClientId.take(22)}...)"
+                                } else {
+                                    "Langkah 1: Pilih file credentials.json dari PC Windows"
+                                },
+                                color = if (settings.hasOAuthClient) VelvetColors.Mint else VelvetColors.Amber,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.5.sp,
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Default.AccountCircle, null, tint = VelvetColors.P3RCyan)
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 text = settings.googleAccountEmail.ifBlank {
-                                    if (settings.manualAccessToken.isNotBlank()) "Token OAuth2 Manual Aktif"
-                                    else "Belum terhubung ke akun Google"
+                                    when {
+                                        settings.oauthRefreshToken.isNotBlank() || settings.oauthAccessToken.isNotBlank() ->
+                                            "Akun Google Terhubung (Browser OAuth2)"
+                                        settings.manualAccessToken.isNotBlank() ->
+                                            "Token OAuth2 Manual Aktif"
+                                        else -> "Belum login akun Google"
+                                    }
                                 },
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
@@ -339,35 +421,73 @@ fun SettingsScreen(
                     }
                 }
 
+                // Primary Recommended Row: Import credentials.json -> Login via Browser -> Pilih Folder Drive
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                 ) {
+                    OutlinedButton(
+                        onClick = {
+                            credentialsJsonPicker.launch(arrayOf("application/json", "text/plain", "*/*"))
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (settings.hasOAuthClient) VelvetColors.Mint else VelvetColors.P3RCyan,
+                        ),
+                    ) {
+                        Icon(
+                            Icons.Default.UploadFile,
+                            null,
+                            tint = if (settings.hasOAuthClient) VelvetColors.Mint else VelvetColors.P3RCyan,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (settings.hasOAuthClient) "Ganti credentials.json" else "1. Pilih credentials.json",
+                            color = VelvetColors.TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+
                     Button(
                         onClick = {
-                            val client = app.googleAuthHelper.buildSignInClient()
-                            client.signOut().addOnCompleteListener {
-                                signInLauncher.launch(client.signInIntent)
+                            if (!settings.hasOAuthClient) {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Pilih file credentials.json (atau isi Client ID) terlebih dahulu.")
+                                }
+                            } else {
+                                startBrowserLogin()
                             }
                         },
+                        enabled = !isBrowserLoggingIn,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = VelvetColors.P3RCyan,
                             contentColor = VelvetColors.P3RNavy,
                         ),
                     ) {
-                        Icon(Icons.Default.AccountCircle, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            if (settings.googleAccountEmail.isBlank()) "Login Google" else "Ganti Akun",
-                            fontWeight = FontWeight.Bold,
-                        )
+                        if (isBrowserLoggingIn) {
+                            CircularProgressIndicator(
+                                color = VelvetColors.P3RNavy,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Menunggu Browser...", fontWeight = FontWeight.ExtraBold)
+                        } else {
+                            Icon(Icons.Default.Language, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (settings.isSignedIn) "Ganti Akun (Browser)" else "2. Login via Browser",
+                                fontWeight = FontWeight.ExtraBold,
+                            )
+                        }
                     }
 
                     OutlinedButton(
                         onClick = {
-                            if (settings.googleAccountEmail.isBlank() && settings.manualAccessToken.isBlank()) {
+                            if (!settings.isSignedIn) {
                                 scope.launch {
-                                    snackbarHostState.showSnackbar("Login akun Google atau masukkan token OAuth dulu.")
+                                    snackbarHostState.showSnackbar("Login akun Google terlebih dahulu.")
                                 }
                             } else {
                                 showFolderPicker = true
@@ -377,7 +497,36 @@ fun SettingsScreen(
                     ) {
                         Icon(Icons.Default.Folder, null, tint = VelvetColors.P3RAqua, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Pilih Folder Drive", color = VelvetColors.TextPrimary)
+                        Text("3. Pilih Folder Drive", color = VelvetColors.TextPrimary)
+                    }
+                }
+
+                // Secondary / Advanced options row
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                ) {
+                    OutlinedButton(
+                        onClick = { showOAuthClientDialog = true },
+                        border = BorderStroke(1.dp, VelvetColors.BorderSubtle),
+                    ) {
+                        Icon(Icons.Default.Key, null, tint = VelvetColors.TextSecondary, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Input Client ID Manual", color = VelvetColors.TextSecondary, fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val client = app.googleAuthHelper.buildSignInClient()
+                            client.signOut().addOnCompleteListener {
+                                signInLauncher.launch(client.signInIntent)
+                            }
+                        },
+                        border = BorderStroke(1.dp, VelvetColors.BorderSubtle),
+                    ) {
+                        Icon(Icons.Default.AccountCircle, null, tint = VelvetColors.TextSecondary, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Play Services (Opsional)", color = VelvetColors.TextSecondary, fontSize = 12.sp)
                     }
 
                     OutlinedButton(
@@ -386,10 +535,10 @@ fun SettingsScreen(
                     ) {
                         Icon(Icons.Default.Key, null, tint = VelvetColors.TextSecondary, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Token Manual", color = VelvetColors.TextSecondary)
+                        Text("Token Manual", color = VelvetColors.TextSecondary, fontSize = 12.sp)
                     }
 
-                    if (settings.googleAccountEmail.isNotBlank() || settings.manualAccessToken.isNotBlank()) {
+                    if (settings.isSignedIn) {
                         OutlinedButton(
                             onClick = {
                                 app.googleAuthHelper.signOut()
@@ -398,9 +547,9 @@ fun SettingsScreen(
                             },
                             border = BorderStroke(1.dp, VelvetColors.P3RCrimson.copy(alpha = 0.7f)),
                         ) {
-                            Icon(Icons.Default.Logout, null, tint = VelvetColors.P3RCrimson, modifier = Modifier.size(16.dp))
+                            Icon(Icons.AutoMirrored.Filled.Logout, null, tint = VelvetColors.P3RCrimson, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Putuskan", color = VelvetColors.P3RCrimson)
+                            Text("Putuskan", color = VelvetColors.P3RCrimson, fontSize = 12.sp)
                         }
                     }
                 }
@@ -556,13 +705,13 @@ fun SettingsScreen(
                 }
             }
 
-            // 5. Developer / OAuth Info Box
-            SettingsCard(title = "Info Koneksi Google Cloud Android") {
+            // 5. Easy Setup Guide Box
+            SettingsCard(title = "Cara Login Tanpa Error :10 (Disarankan)") {
                 Text(
-                    text = "Agar tombol Login Google langsung berfungsi di APK debug/release pribadi, tambahkan OAuth Client ID bertipe Android di Google Cloud Console pada proyek yang sama dengan Velvet Storage Windows:\n" +
-                        "• Package name: com.velvetstorage.notes\n" +
-                        "• Scope aktif: https://www.googleapis.com/auth/drive\n" +
-                        "• Atau gunakan tombol 'Token Manual' untuk pengujian cepat.",
+                    text = "1. Salin file credentials.json (OAuth Desktop App) yang sudah kamu pakai di Velvet Storage Windows ke tablet/HP ini (via WhatsApp/Telegram/USB/Drive).\n" +
+                        "2. Ketuk '1. Pilih credentials.json' di atas dan pilih file tersebut.\n" +
+                        "3. Ketuk '2. Login via Browser' → pilih akun Google di Chrome → ketuk Lanjutkan/Izinkan → otomatis kembali ke Velvet Notes.\n" +
+                        "4. Ketuk '3. Pilih Folder Drive' yang sama dengan Windows. Token otomatis di-refresh di latar belakang!",
                     color = VelvetColors.TextSecondary,
                     fontSize = 12.sp,
                 )
@@ -591,6 +740,62 @@ fun SettingsScreen(
                     snackbarHostState.showSnackbar("Folder Drive tersimpan: $folderPath. Memulai sinkronisasi...")
                     val summary = app.runDriveSyncNow()
                     snackbarHostState.showSnackbar(summary.message)
+                }
+            },
+        )
+    }
+
+    if (showOAuthClientDialog) {
+        var clientIdInput by remember { mutableStateOf(settings.oauthClientId) }
+        var clientSecretInput by remember { mutableStateOf(settings.oauthClientSecret) }
+        AlertDialog(
+            onDismissRequest = { showOAuthClientDialog = false },
+            containerColor = VelvetColors.BgPanel,
+            title = { Text("Input OAuth Client (Desktop App)", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Tempel client_id & client_secret dari Google Cloud Console (OAuth Desktop App, sama dengan credentials.json Windows).",
+                        color = VelvetColors.TextSecondary,
+                        fontSize = 12.sp,
+                    )
+                    OutlinedTextField(
+                        value = clientIdInput,
+                        onValueChange = { clientIdInput = it },
+                        label = { Text("Client ID (*.apps.googleusercontent.com)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = clientSecretInput,
+                        onValueChange = { clientSecretInput = it },
+                        label = { Text("Client Secret (opsional/sesuai JSON)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        app.googleAuthHelper.saveManualOAuthClient(clientIdInput, clientSecretInput)
+                        showOAuthClientDialog = false
+                        scope.launch {
+                            snackbarHostState.showSnackbar("Client OAuth disimpan! Tekan '2. Login via Browser'.")
+                        }
+                    },
+                    enabled = clientIdInput.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = VelvetColors.P3RCyan,
+                        contentColor = VelvetColors.P3RNavy,
+                    ),
+                ) {
+                    Text("Simpan", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showOAuthClientDialog = false }) {
+                    Text("Batal", color = VelvetColors.TextSecondary)
                 }
             },
         )

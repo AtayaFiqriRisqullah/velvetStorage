@@ -340,6 +340,10 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingPdfIntent(app: VelvetNotesApplication, intent: Intent?) {
         if (intent?.action != Intent.ACTION_VIEW) return
         val uri: Uri = intent.data ?: return
+        if (uri.scheme.equals("velvetnotes", ignoreCase = true)) {
+            // Browser OAuth2 redirect returned cleanly to Settings
+            return
+        }
         lifecycleScope.launch {
             val imported = app.noteRepository.importLecturePdf(
                 contentResolver = contentResolver,

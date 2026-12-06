@@ -11,7 +11,9 @@ import com.velvetstorage.notes.data.drive.RoomNoteSyncStore
 import com.velvetstorage.notes.data.drive.SyncSummary
 import com.velvetstorage.notes.data.repo.NoteRepository
 import com.velvetstorage.notes.data.repo.VaultStoragePaths
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +23,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 class VelvetNotesApplication : Application() {
+
+    val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     lateinit var settingsStore: SettingsStore
         private set
@@ -36,6 +40,9 @@ class VelvetNotesApplication : Application() {
     private val syncMutex = Mutex()
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
+
+    private val _isBrowserLoginInProgress = MutableStateFlow(false)
+    val isBrowserLoginInProgress: StateFlow<Boolean> = _isBrowserLoginInProgress.asStateFlow()
 
     override fun onCreate() {
         super.onCreate()
@@ -63,6 +70,22 @@ class VelvetNotesApplication : Application() {
 
     fun createDriveClient(): DriveRestClient {
         return DriveRestClient(accessTokenProvider = { googleAuthHelper.requireBearerToken() })
+    }
+
+    suspend fun runBrowserOAuthLogin(
+        onOpenBrowser: (authUrl: String) -> Unit,
+    ): Result<com.velvetstorage.notes.data.drive.DriveAccountInfo> {
+        if (_isBrowserLoginInProgress.value) {
+            return Result.failure(IllegalStateException("Proses login browser sedang berlangsung."))
+        }
+        _isBrowserLoginInProgress.value = true
+        return try {
+            withContext(applicationScope.coroutineContext) {
+                googleAuthHelper.signInViaBrowser(onOpenBrowser = onOpenBrowser)
+            }
+        } finally {
+            _isBrowserLoginInProgress.value = false
+        }
     }
 
     suspend fun runDriveSyncNow(): SyncSummary = withContext(Dispatchers.IO) {

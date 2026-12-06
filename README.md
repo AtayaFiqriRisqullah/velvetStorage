@@ -131,5 +131,10 @@ cd android
 ./gradlew testDebugUnitTest assembleDebug
 # APK output: android/app/build/outputs/apk/debug/app-debug.apk
 ```
-To enable one-tap **Google Sign-In** on personal debug/release APKs, add an **Android OAuth Client ID** (`com.velvetstorage.notes` + your keystore SHA-1) inside the same Google Cloud Console project you created for Velvet Storage Windows.
+### Google Drive Login on Android (No SHA-1 / Error `:10` Required)
+1. Copy the same Desktop `credentials.json` file you use on **Velvet Storage Windows** onto your Android tablet/phone.
+2. Open **Velvet Notes → Pengaturan → `1. Pilih credentials.json`**.
+3. Tap **`2. Login via Browser`** (uses RFC 8252 PKCE Loopback in Chrome, auto-returns to Velvet Notes, and silently refreshes tokens in WorkManager).
+4. Tap **`3. Pilih Folder Drive`** and choose the same college folder synced with Windows!
+
 

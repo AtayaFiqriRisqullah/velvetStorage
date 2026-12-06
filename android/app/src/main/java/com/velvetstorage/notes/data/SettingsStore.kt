@@ -19,6 +19,12 @@ data class VelvetSettings(
     val driveFolderId: String = "",
     val driveFolderName: String = "",
     val manualAccessToken: String = "",
+    // Browser OAuth2 (PKCE) via imported Windows credentials.json (no SHA-1 error :10!)
+    val oauthClientId: String = "",
+    val oauthClientSecret: String = "",
+    val oauthAccessToken: String = "",
+    val oauthRefreshToken: String = "",
+    val oauthExpiresAtMs: Long = 0L,
     val autoSyncEnabled: Boolean = true,
     val wifiOnlySync: Boolean = false,
     val syncIntervalMinutes: Int = 15,
@@ -42,9 +48,17 @@ data class VelvetSettings(
     val rememberedColorsByTool: Map<PenTool, Int> = emptyMap(),
     val rememberedWidthsByTool: Map<PenTool, Float> = emptyMap(),
 ) {
+    val hasOAuthClient: Boolean
+        get() = oauthClientId.isNotBlank()
+
+    val isSignedIn: Boolean
+        get() = oauthRefreshToken.isNotBlank() ||
+            oauthAccessToken.isNotBlank() ||
+            googleAccountEmail.isNotBlank() ||
+            manualAccessToken.isNotBlank()
+
     val isDriveConfigured: Boolean
-        get() = driveFolderId.isNotBlank() &&
-            (googleAccountEmail.isNotBlank() || manualAccessToken.isNotBlank())
+        get() = driveFolderId.isNotBlank() && isSignedIn
 }
 
 class SettingsStore(context: Context) {
@@ -96,6 +110,11 @@ class SettingsStore(context: Context) {
             driveFolderId = prefs.getString(KEY_DRIVE_FOLDER_ID, "").orEmpty(),
             driveFolderName = prefs.getString(KEY_DRIVE_FOLDER_NAME, "").orEmpty(),
             manualAccessToken = prefs.getString(KEY_MANUAL_TOKEN, "").orEmpty(),
+            oauthClientId = prefs.getString(KEY_OAUTH_CLIENT_ID, "").orEmpty(),
+            oauthClientSecret = prefs.getString(KEY_OAUTH_CLIENT_SECRET, "").orEmpty(),
+            oauthAccessToken = prefs.getString(KEY_OAUTH_ACCESS_TOKEN, "").orEmpty(),
+            oauthRefreshToken = prefs.getString(KEY_OAUTH_REFRESH_TOKEN, "").orEmpty(),
+            oauthExpiresAtMs = prefs.getLong(KEY_OAUTH_EXPIRES_AT_MS, 0L),
             autoSyncEnabled = prefs.getBoolean(KEY_AUTO_SYNC, true),
             wifiOnlySync = prefs.getBoolean(KEY_WIFI_ONLY, false),
             syncIntervalMinutes = prefs.getInt(KEY_SYNC_INTERVAL, 15).coerceIn(15, 240),
@@ -125,6 +144,11 @@ class SettingsStore(context: Context) {
             .putString(KEY_DRIVE_FOLDER_ID, s.driveFolderId)
             .putString(KEY_DRIVE_FOLDER_NAME, s.driveFolderName)
             .putString(KEY_MANUAL_TOKEN, s.manualAccessToken)
+            .putString(KEY_OAUTH_CLIENT_ID, s.oauthClientId)
+            .putString(KEY_OAUTH_CLIENT_SECRET, s.oauthClientSecret)
+            .putString(KEY_OAUTH_ACCESS_TOKEN, s.oauthAccessToken)
+            .putString(KEY_OAUTH_REFRESH_TOKEN, s.oauthRefreshToken)
+            .putLong(KEY_OAUTH_EXPIRES_AT_MS, s.oauthExpiresAtMs)
             .putBoolean(KEY_AUTO_SYNC, s.autoSyncEnabled)
             .putBoolean(KEY_WIFI_ONLY, s.wifiOnlySync)
             .putInt(KEY_SYNC_INTERVAL, s.syncIntervalMinutes.coerceIn(15, 240))
@@ -170,6 +194,11 @@ class SettingsStore(context: Context) {
         private const val KEY_DRIVE_FOLDER_ID = "drive_folder_id"
         private const val KEY_DRIVE_FOLDER_NAME = "drive_folder_name"
         private const val KEY_MANUAL_TOKEN = "manual_access_token"
+        private const val KEY_OAUTH_CLIENT_ID = "oauth_client_id"
+        private const val KEY_OAUTH_CLIENT_SECRET = "oauth_client_secret"
+        private const val KEY_OAUTH_ACCESS_TOKEN = "oauth_access_token"
+        private const val KEY_OAUTH_REFRESH_TOKEN = "oauth_refresh_token"
+        private const val KEY_OAUTH_EXPIRES_AT_MS = "oauth_expires_at_ms"
         private const val KEY_AUTO_SYNC = "auto_sync_enabled"
         private const val KEY_WIFI_ONLY = "wifi_only_sync"
         private const val KEY_SYNC_INTERVAL = "sync_interval_min"
