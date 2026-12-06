@@ -124,6 +124,17 @@ SETTINGS_DEFAULTS: dict = {
     "minimize_to_tray": True,
     "start_with_windows": False,
     "last_selected_rel_path": "",
+
+    # Velvet Notes (Handwriting & PDF Annotation — synced with Android)
+    "velvet_notes_stabilizer": 35,           # 0..100%
+    "velvet_notes_auto_shape": True,
+    "velvet_notes_hl_straight": True,
+    "velvet_notes_export_light": False,
+    "velvet_notes_default_template": "lined",
+    "velvet_notes_default_paper": "cream",
+    "velvet_notes_fav_colors": [],           # Up to 8 custom ARGB ints
+    "velvet_notes_tool_colors": {},          # tool -> ARGB int
+    "velvet_notes_tool_widths": {},          # tool -> float pt
 }
 
 _INT_RANGES: dict[str, tuple[int, int]] = {
@@ -133,6 +144,7 @@ _INT_RANGES: dict[str, tuple[int, int]] = {
     "morgana_bridge_port": (1024, 65535),
     "ui_scale": (75, 150),
     "sfx_volume": (0, 100),
+    "velvet_notes_stabilizer": (0, 100),
 }
 
 _BOOL_KEYS: tuple[str, ...] = (
@@ -144,6 +156,9 @@ _BOOL_KEYS: tuple[str, ...] = (
     "sound_enabled",
     "minimize_to_tray",
     "start_with_windows",
+    "velvet_notes_auto_shape",
+    "velvet_notes_hl_straight",
+    "velvet_notes_export_light",
 )
 
 _STR_KEYS: tuple[str, ...] = (
@@ -160,6 +175,8 @@ _STR_KEYS: tuple[str, ...] = (
     "ai_model",
     "ai_endpoint",
     "last_selected_rel_path",
+    "velvet_notes_default_template",
+    "velvet_notes_default_paper",
 )
 
 
@@ -209,6 +226,9 @@ class SettingsStore:
         d = dict(SETTINGS_DEFAULTS)
         d["ignore_patterns"] = list(DEFAULT_IGNORE_PATTERNS)
         d["recent_vaults"] = []
+        d["velvet_notes_fav_colors"] = []
+        d["velvet_notes_tool_colors"] = {}
+        d["velvet_notes_tool_widths"] = {}
         return d
 
     def load(self) -> None:
@@ -266,6 +286,19 @@ class SettingsStore:
                         if s and s not in seen:
                             seen.append(s)
                     self.data[key] = seen[:6]
+            elif key == "velvet_notes_fav_colors":
+                if isinstance(value, (list, tuple)):
+                    self.data[key] = [int(c) & 0xFFFFFFFF for c in value if isinstance(c, int)][:8]
+            elif key == "velvet_notes_tool_colors":
+                if isinstance(value, dict):
+                    self.data[key] = {str(k): int(v) & 0xFFFFFFFF for k, v in value.items() if isinstance(v, int)}
+            elif key == "velvet_notes_tool_widths":
+                if isinstance(value, dict):
+                    self.data[key] = {
+                        str(k): max(0.5, min(64.0, float(v)))
+                        for k, v in value.items()
+                        if isinstance(v, (int, float))
+                    }
             elif key in _STR_KEYS:
                 if isinstance(value, str):
                     self.data[key] = value.strip()[:1024]

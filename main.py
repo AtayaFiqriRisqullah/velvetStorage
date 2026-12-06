@@ -51,6 +51,7 @@ import audio_manager
 import auto_organizer
 import drive_sync
 from drive_browser import DriveBrowserPage
+from velvet_notes_hub import VelvetNotesHubPage
 import morgana_bridge
 from indexer import (
     IMAGE_EXTENSIONS,
@@ -386,11 +387,14 @@ class VelvetMainWindow(QMainWindow):
             ("all", "Semua Dokumen", "folder"),
             ("loose", "Perlu Dirapikan", "sort"),
             ("important", "Dokumen Penting", "pin"),
+            ("notes", "Velvet Notes", "pen"),
             ("drive", "Google Drive", "cloud"),
         )):
             btn = VelvetNavButton(label, icon=icon, scale=self.ui_scale, color_index=idx)
             if key == "home":
                 btn.clicked.connect(self._show_command_hub)
+            elif key == "notes":
+                btn.clicked.connect(self._show_velvet_notes)
             elif key == "drive":
                 btn.clicked.connect(self._show_drive_browser)
             else:
@@ -575,6 +579,7 @@ class VelvetMainWindow(QMainWindow):
         self._build_inspector_page()
         self._build_command_hub_page()
         self._build_drive_browser_page()
+        self._build_velvet_notes_page()
         self.detail_stack.currentChanged.connect(self._on_detail_page_changed)
         d_lay.addWidget(self.detail_stack, 1)
         self.splitter.addWidget(self.detail_panel)
@@ -770,6 +775,10 @@ class VelvetMainWindow(QMainWindow):
         self.btn_insp_open = self._fbtn("Buka", variant="primary", icon="open", px=10)
         self.btn_insp_open.setToolTip("Buka dengan aplikasi bawaan Windows")
         self.btn_insp_open.clicked.connect(self._open_selected_external)
+        self.btn_insp_annotate = self._fbtn("Anotasi", variant="primary", icon="pen", px=10)
+        self.btn_insp_annotate.setToolTip("Coret & anotasi PDF ini langsung di Velvet Notes (sinkron dengan Android)")
+        self.btn_insp_annotate.clicked.connect(self._annotate_current_pdf)
+        self.btn_insp_annotate.setVisible(False)
         self.btn_insp_move = self._fbtn("Pindah", variant="soft", icon="move", px=10)
         self.btn_insp_move.setToolTip("Pindahkan dokumen ini ke folder lain")
         self.btn_insp_move.clicked.connect(lambda: self._move_selected_files([self._current_item["rel_path"]] if self._current_item else []))
@@ -777,7 +786,7 @@ class VelvetMainWindow(QMainWindow):
         self.btn_insp_more.setToolTip("Pin, Status Belajar, Explorer, AI Ringkas, Quiz, Morgana, Rename & Hapus")
         self.btn_insp_more.clicked.connect(lambda: self._show_item_more_menu(self.btn_insp_more))
 
-        for b in (self.btn_insp_copy, self.btn_insp_open, self.btn_insp_move, self.btn_insp_more):
+        for b in (self.btn_insp_copy, self.btn_insp_open, self.btn_insp_annotate, self.btn_insp_move, self.btn_insp_more):
             act.addWidget(b)
         act.addStretch(1)
         lay.addLayout(act)
@@ -864,14 +873,24 @@ class VelvetMainWindow(QMainWindow):
         self.drive_page.status_message.connect(lambda msg, tone: self.notify(msg, tone=tone))
         self.detail_stack.addWidget(self.drive_page)  # index 4
 
+    def _build_velvet_notes_page(self) -> None:
+        self.velvet_notes_page = VelvetNotesHubPage(self.settings, self.ui_scale)
+        self.velvet_notes_page.vault_mutated.connect(lambda: self._trigger_scan(force=False))
+        self.velvet_notes_page.choose_vault_requested.connect(self._choose_vault_folder)
+        self.velvet_notes_page.open_pdf_external.connect(self._drive_page_open_external)
+        self.velvet_notes_page.status_message.connect(lambda msg, tone: self.notify(msg, tone=tone))
+        self.detail_stack.addWidget(self.velvet_notes_page)  # index 5
+
     def _on_detail_page_changed(self, idx: int) -> None:
-        # Google Drive tab uses the full width (explorer list hidden); restore it elsewhere.
-        self.list_panel.setVisible(idx != 4)
+        # Google Drive (4) and Velvet Notes (5) use the full width; restore explorer list elsewhere.
+        self.list_panel.setVisible(idx not in (4, 5))
 
     def _show_drive_browser(self) -> None:
         self._save_active_note()
         self._save_margin_note()
-        if self.detail_stack.currentIndex() != 4:
+        if hasattr(self, "velvet_notes_page"):
+            self.velvet_notes_page.save_if_editing()
+        if self.detail_stack.currentIndex() not in (4, 5):
             self._prev_detail_index = self.detail_stack.currentIndex()
         if self._wide_mode:
             self._wide_mode = False
@@ -882,9 +901,33 @@ class VelvetMainWindow(QMainWindow):
         self.drive_page.activate()
         self._refresh_sidebar()
 
+    def _show_velvet_notes(self) -> None:
+        self._save_active_note()
+        self._save_margin_note()
+        if self.detail_stack.currentIndex() not in (4, 5):
+            self._prev_detail_index = self.detail_stack.currentIndex()
+        if self._wide_mode:
+            self._wide_mode = False
+            self.detail_panel.setVisible(True)
+            self.btn_wide.set_active(False)
+        self._showing_home = False
+        self.detail_stack.setCurrentIndex(5)
+        self.velvet_notes_page.activate()
+        self._refresh_sidebar()
+
+    def _annotate_current_pdf(self) -> None:
+        if not self._current_item or self._current_item.get("ext") != ".pdf":
+            return
+        rel = self._current_item["rel_path"]
+        self._show_velvet_notes()
+        self.velvet_notes_page.open_pdf_for_annotation(rel)
+
     def _leave_drive_tab(self) -> None:
-        if self.detail_stack.currentIndex() == 4:
-            idx = self._prev_detail_index if self._prev_detail_index != 4 else 3
+        cur = self.detail_stack.currentIndex()
+        if cur in (4, 5):
+            if cur == 5 and hasattr(self, "velvet_notes_page"):
+                self.velvet_notes_page.save_if_editing()
+            idx = self._prev_detail_index if self._prev_detail_index not in (4, 5) else 3
             self.detail_stack.setCurrentIndex(idx)
 
     def _drive_page_sync(self) -> None:
@@ -960,6 +1003,8 @@ class VelvetMainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802
         self._save_active_note()
         self._save_margin_note()
+        if hasattr(self, "velvet_notes_page"):
+            self.velvet_notes_page.save_if_editing()
         if not self._quitting and self.settings["minimize_to_tray"] and self.tray and self.tray.isVisible():
             event.ignore()
             self.hide()
@@ -1279,6 +1324,12 @@ class VelvetMainWindow(QMainWindow):
         self._refresh_file_list()
         self._refresh_status_strip()
         self._refresh_command_hub()
+        if (
+            hasattr(self, "velvet_notes_page")
+            and self.detail_stack.currentIndex() == 5
+            and not self.velvet_notes_page.is_editing()
+        ):
+            self.velvet_notes_page.refresh_library()
 
     def _refresh_command_hub(self) -> None:
         vault = self.settings["vault_path"]
@@ -1302,6 +1353,8 @@ class VelvetMainWindow(QMainWindow):
             return
         self._save_active_note()
         self._save_margin_note()
+        if hasattr(self, "velvet_notes_page"):
+            self.velvet_notes_page.save_if_editing()
         if self._wide_mode:
             self._wide_mode = False
             self.detail_panel.setVisible(True)
@@ -1332,11 +1385,14 @@ class VelvetMainWindow(QMainWindow):
         }
         no_subfilter = not self._active_folder and not self._active_semester and not self._active_course
         on_drive = hasattr(self, "drive_page") and self.detail_stack.currentIndex() == 4
+        on_notes = hasattr(self, "velvet_notes_page") and self.detail_stack.currentIndex() == 5
         for key, btn in self._nav_buttons.items():
             btn.set_count(counts.get(key))
             if key == "drive":
                 is_act = on_drive
-            elif on_drive:
+            elif key == "notes":
+                is_act = on_notes
+            elif on_drive or on_notes:
                 is_act = False
             elif key == "home":
                 is_act = self._showing_home and no_subfilter and self._active_view == "all"
@@ -1873,6 +1929,8 @@ class VelvetMainWindow(QMainWindow):
     def open_vault_item(self, rel_path: str, *, reveal_panel: bool = False) -> None:
         self._save_active_note()
         self._save_margin_note()
+        if hasattr(self, "velvet_notes_page"):
+            self.velvet_notes_page.save_if_editing()
         item = self.db.get_file(rel_path)
         if not item:
             return
@@ -2053,6 +2111,7 @@ class VelvetMainWindow(QMainWindow):
         self.insp_path_lbl.setText("  ·  ".join(p for p in meta_parts if p))
 
         # Choose the right interactive previewer!
+        self.btn_insp_annotate.setVisible(item["ext"] == ".pdf")
         if item["ext"] == ".pdf":
             self.preview_stack.setCurrentIndex(0)
             self.pdf_preview.load_pdf(

@@ -521,7 +521,10 @@ class DriveSyncEngine:
             summary.message = "No Google Drive target folder selected."
             return summary
 
-        patterns = ignore_patterns if ignore_patterns is not None else DEFAULT_IGNORE_PATTERNS
+        raw_patterns = ignore_patterns if ignore_patterns is not None else DEFAULT_IGNORE_PATTERNS
+        # Sync `.velvet/` editable vector notes/assets between Windows and Android,
+        # while `indexer.py` keeps `.velvet/` hidden from the document explorer.
+        patterns = [p for p in raw_patterns if str(p).strip() != ".velvet"]
         max_bytes = max(1, int(max_file_mb)) * 1024 * 1024
 
         if not _GLOBAL_SYNC_LOCK.acquire(blocking=False):

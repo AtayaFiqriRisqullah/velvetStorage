@@ -384,6 +384,16 @@ def draw_velvet_icon(p: QPainter, kind: str, rect: QRectF, color: QColor) -> Non
             QPointF(cx + r * 0.52, cy + r * 0.52),
             QPointF(cx + r * 0.52, cy - r * 0.02),
         ]))
+    elif kind == "pen":
+        # Stylized diagonal stylus nib + baseline rule
+        p.drawPolygon(QPolygonF([
+            QPointF(cx + r * 0.48, cy - r * 0.82),
+            QPointF(cx + r * 0.82, cy - r * 0.48),
+            QPointF(cx - r * 0.34, cy + r * 0.68),
+            QPointF(cx - r * 0.80, cy + r * 0.80),
+            QPointF(cx - r * 0.68, cy + r * 0.34),
+        ]))
+        p.drawLine(QPointF(cx + r * 0.22, cy - r * 0.56), QPointF(cx + r * 0.56, cy - r * 0.22))
     p.restore()
 
 

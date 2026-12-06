@@ -33,7 +33,7 @@ jobs:
 
       - name: Run syntax & core verification
         run: |
-          python -m py_compile app_paths.py settings_store.py vault_db.py indexer.py drive_sync.py ai_service.py morgana_bridge.py motion.py theme.py velvet_widgets.py ui_dialogs.py main.py
+          python -m py_compile app_paths.py settings_store.py vault_db.py indexer.py drive_sync.py drive_browser.py velvet_notes_model.py velvet_notes_engine.py velvet_notes_render.py velvet_notes_canvas.py velvet_notes_editor.py velvet_notes_hub.py ai_service.py morgana_bridge.py motion.py theme.py velvet_widgets.py ui_dialogs.py main.py
 
       - name: Build Windows executable
         run: |

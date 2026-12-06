@@ -1,0 +1,2001 @@
+"""Velvet Notes Windows full-screen distraction-free Editor, HSV Color Picker & Dialogs.
+
+Mirrors Android's `EditorScreen.kt`, `EditorViewModel.kt`, `HsvColorPicker.kt`, and
+`NewNoteDialog` / `DocumentOptionsDialog` in Persona 3 Reload styling with floating
+pill overlays over a 95%+ distraction-free vector canvas.
+"""
+
+from __future__ import annotations
+
+import io
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+from PyQt6.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QColor,
+    QImage,
+    QKeyEvent,
+    QKeySequence,
+    QLinearGradient,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QShortcut,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
+
+from settings_store import SettingsStore
+from velvet_notes_canvas import HandwritingCanvasWidget
+from velvet_notes_engine import (
+    LassoController,
+    LassoSelection,
+    RecognizedShapeType,
+    UndoRedoManager,
+    argb_to_hsv,
+    hsv_to_argb,
+    parse_hex_rgb,
+    to_hex_rgb,
+)
+from velvet_notes_model import (
+    HIGHLIGHTER_PRESETS,
+    INK_PRESETS_DARK_PAPER,
+    INK_PRESETS_LIGHT_PAPER,
+    CanvasImageItem,
+    CanvasInteractionMode,
+    CanvasTextBox,
+    CanvasToolState,
+    InfiniteExportMode,
+    NoteDocument,
+    NotePage,
+    PageMode,
+    PageSizePreset,
+    PageTemplateConfig,
+    PaperColor,
+    PaperTemplate,
+    PenTool,
+    VectorStroke,
+    VelvetNotesRepo,
+    now_ms,
+)
+from velvet_notes_render import (
+    export_note_to_pdf,
+    qcolor_from_argb,
+    render_pdf_page_qimage,
+)
+
+
+# ---------------------------------------------------------------------------
+# Compact P3R Styling Helpers for Floating Editor Overlays
+# ---------------------------------------------------------------------------
+_PILL_FRAME_QSS = """
+QFrame#velvetEditorPill {
+    background-color: rgba(2, 11, 31, 236);
+    border: 1.5px solid rgba(46, 169, 232, 185);
+    border-radius: 22px;
+}
+QFrame#velvetEditorPopover {
+    background-color: rgba(7, 29, 78, 248);
+    border: 1.5px solid rgba(22, 207, 251, 195);
+    border-radius: 18px;
+}
+QFrame#velvetPageStrip {
+    background-color: rgba(2, 11, 31, 240);
+    border: 1px solid #14428A;
+    border-top-left-radius: 16px;
+    border-bottom-left-radius: 16px;
+}
+QFrame#velvetToastPill {
+    background-color: rgba(7, 29, 78, 245);
+    border: 1.5px solid #16CFFB;
+    border-radius: 14px;
+}
+"""
+
+
+def _pill_btn(
+    text: str,
+    tooltip: str = "",
+    *,
+    checkable: bool = False,
+    min_w: int = 34,
+    height: int = 32,
+    accent_crimson: bool = False,
+) -> QPushButton:
+    btn = QPushButton(text)
+    btn.setCheckable(checkable)
+    btn.setToolTip(tooltip or text)
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    btn.setMinimumWidth(min_w)
+    btn.setFixedHeight(height)
+    fg = "#FF4D6D" if accent_crimson else "#F0FAFF"
+    btn.setStyleSheet(f"""
+        QPushButton {{
+            background: transparent;
+            color: {fg};
+            border: 1px solid transparent;
+            border-radius: 15px;
+            padding: 0 9px;
+            font-size: 12px;
+            font-weight: 700;
+        }}
+        QPushButton:hover {{
+            background: rgba(22, 207, 251, 36);
+            border-color: rgba(22, 207, 251, 120);
+        }}
+        QPushButton:checked {{
+            background: #16CFFB;
+            color: #041029;
+            border-color: #77FEFC;
+        }}
+        QPushButton:disabled {{
+            color: #466692;
+        }}
+    """)
+    return btn
+
+
+def _chip_btn(text: str, *, checkable: bool = True) -> QPushButton:
+    btn = QPushButton(text)
+    btn.setCheckable(checkable)
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    btn.setStyleSheet("""
+        QPushButton {
+            background: #0B296B;
+            color: #DCEEFF;
+            border: 1px solid #14428A;
+            border-radius: 12px;
+            padding: 5px 11px;
+            font-size: 11.5px;
+            font-weight: 600;
+        }
+        QPushButton:hover {
+            border-color: #2EA9E8;
+            background: #10378C;
+        }
+        QPushButton:checked {
+            background: #16CFFB;
+            color: #041029;
+            border-color: #77FEFC;
+            font-weight: 800;
+        }
+    """)
+    return btn
+
+
+class _ColorDotButton(QPushButton):
+    def __init__(self, argb: int, size: int = 24, removable: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.argb = argb
+        self._size = size
+        self._selected = False
+        self._removable = removable
+        self.setFixedSize(size, size)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip(to_hex_rgb(argb) + (" (klik kanan untuk hapus favorit)" if removable else ""))
+
+    def set_selected(self, sel: bool) -> None:
+        self._selected = sel
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = QRectF(2.5, 2.5, self.width() - 5.0, self.height() - 5.0)
+        p.setBrush(qcolor_from_argb(self.argb, 255))
+        if self._selected:
+            p.setPen(QPen(QColor("#16CFFB"), 2.6))
+        else:
+            p.setPen(QPen(QColor(255, 255, 255, 145), 1.2))
+        p.drawEllipse(r)
+        p.end()
+
+
+# ---------------------------------------------------------------------------
+# Full Interactive HSV Color Picker (1:1 port of Android HsvColorPicker.kt)
+# ---------------------------------------------------------------------------
+class _SvSquareWidget(QWidget):
+    sv_changed = pyqtSignal(float, float)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._hue = 200.0
+        self._sat = 0.8
+        self._val = 0.8
+        self.setFixedHeight(124)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def set_hsv(self, h: float, s: float, v: float) -> None:
+        self._hue = float(h) % 360.0
+        self._sat = max(0.0, min(1.0, float(s)))
+        self._val = max(0.0, min(1.0, float(v)))
+        self.update()
+
+    def _emit_at(self, pos: QPointF) -> None:
+        w = max(1.0, float(self.width()))
+        h = max(1.0, float(self.height()))
+        s = max(0.0, min(1.0, pos.x() / w))
+        v = max(0.0, min(1.0, 1.0 - pos.y() / h))
+        self._sat, self._val = s, v
+        self.update()
+        self.sv_changed.emit(s, v)
+
+    def mousePressEvent(self, e: QMouseEvent) -> None:
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._emit_at(e.position())
+
+    def mouseMoveEvent(self, e: QMouseEvent) -> None:
+        if e.buttons() & Qt.MouseButton.LeftButton:
+            self._emit_at(e.position())
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+
+        pure = qcolor_from_argb(hsv_to_argb(self._hue, 1.0, 1.0))
+        grad_h = QLinearGradient(0.0, 0.0, rect.width(), 0.0)
+        grad_h.setColorAt(0.0, QColor("#FFFFFF"))
+        grad_h.setColorAt(1.0, pure)
+        p.fillRect(rect, grad_h)
+
+        grad_v = QLinearGradient(0.0, 0.0, 0.0, rect.height())
+        grad_v.setColorAt(0.0, QColor(0, 0, 0, 0))
+        grad_v.setColorAt(1.0, QColor(0, 0, 0, 255))
+        p.fillRect(rect, grad_v)
+
+        p.setPen(QPen(QColor("#2EA9E8"), 1.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(rect.adjusted(0.5, 0.5, -0.5, -0.5))
+
+        cx = self._sat * rect.width()
+        cy = (1.0 - self._val) * rect.height()
+        p.setPen(QPen(QColor(0, 0, 0, 175), 3.0))
+        p.drawEllipse(QPointF(cx, cy), 8.5, 8.5)
+        p.setPen(QPen(QColor("#FFFFFF"), 2.0))
+        p.drawEllipse(QPointF(cx, cy), 6.5, 6.5)
+        p.end()
+
+
+class _HueBarWidget(QWidget):
+    hue_changed = pyqtSignal(float)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._hue = 200.0
+        self.setFixedHeight(22)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_hue(self, h: float) -> None:
+        self._hue = float(h) % 360.0
+        self.update()
+
+    def _emit_at(self, pos: QPointF) -> None:
+        w = max(1.0, float(self.width()))
+        h = max(0.0, min(1.0, pos.x() / w)) * 360.0
+        self._hue = h
+        self.update()
+        self.hue_changed.emit(h)
+
+    def mousePressEvent(self, e: QMouseEvent) -> None:
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._emit_at(e.position())
+
+    def mouseMoveEvent(self, e: QMouseEvent) -> None:
+        if e.buttons() & Qt.MouseButton.LeftButton:
+            self._emit_at(e.position())
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.0, 2.0, float(self.width()), float(self.height() - 4))
+        grad = QLinearGradient(0.0, 0.0, rect.width(), 0.0)
+        for stop, col in (
+            (0.0 / 6.0, "#FF0000"),
+            (1.0 / 6.0, "#FFFF00"),
+            (2.0 / 6.0, "#00FF00"),
+            (3.0 / 6.0, "#00FFFF"),
+            (4.0 / 6.0, "#0000FF"),
+            (5.0 / 6.0, "#FF00FF"),
+            (1.0, "#FF0000"),
+        ):
+            grad.setColorAt(stop, QColor(col))
+        p.setPen(QPen(QColor("#14428A"), 1.0))
+        p.setBrush(grad)
+        p.drawRoundedRect(rect, 9.0, 9.0)
+
+        x = max(8.0, min(rect.width() - 8.0, (self._hue / 360.0) * rect.width()))
+        cy = self.height() * 0.5
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QPointF(x, cy), 8.5, 8.5)
+        p.setBrush(qcolor_from_argb(hsv_to_argb(self._hue, 1.0, 1.0)))
+        p.drawEllipse(QPointF(x, cy), 5.5, 5.5)
+        p.end()
+
+
+class HsvColorPickerWidget(QWidget):
+    color_selected = pyqtSignal(int)
+    opacity_changed = pyqtSignal(float)
+    pin_favorite_requested = pyqtSignal(int)
+    remove_favorite_requested = pyqtSignal(int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._color_argb: int = 0xFF102A43
+        self._hue, self._sat, self._val = argb_to_hsv(self._color_argb)
+        self._opacity: float = 1.0
+        self._op_min: float = 0.20
+        self._op_max: float = 1.0
+        self._updating_hex = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        # Swatches row (presets + custom favorites + "+ Simpan")
+        self._swatch_row = QHBoxLayout()
+        self._swatch_row.setSpacing(6)
+        lay.addLayout(self._swatch_row)
+
+        self._sv = _SvSquareWidget()
+        self._sv.sv_changed.connect(self._on_sv_changed)
+        lay.addWidget(self._sv)
+
+        self._hue_bar = _HueBarWidget()
+        self._hue_bar.hue_changed.connect(self._on_hue_changed)
+        lay.addWidget(self._hue_bar)
+
+        # Opacity + preview + hex row
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+
+        self._preview = QFrame()
+        self._preview.setFixedSize(34, 34)
+        bottom.addWidget(self._preview)
+
+        op_col = QVBoxLayout()
+        op_col.setSpacing(2)
+        self._lbl_opacity = QLabel("Opasitas: 100%")
+        self._lbl_opacity.setStyleSheet("color: #9AD3F5; font-size: 11px;")
+        op_col.addWidget(self._lbl_opacity)
+        self._sl_opacity = QSlider(Qt.Orientation.Horizontal)
+        self._sl_opacity.setRange(14, 100)
+        self._sl_opacity.valueChanged.connect(self._on_opacity_slider)
+        op_col.addWidget(self._sl_opacity)
+        bottom.addLayout(op_col, 1)
+
+        self._edit_hex = QLineEdit("#102A43")
+        self._edit_hex.setFixedWidth(92)
+        self._edit_hex.setMaxLength(7)
+        self._edit_hex.setPlaceholderText("#16CFFB")
+        self._edit_hex.textEdited.connect(self._on_hex_edited)
+        bottom.addWidget(self._edit_hex)
+
+        lay.addLayout(bottom)
+
+    def bind(
+        self,
+        *,
+        color_argb: int,
+        opacity: float,
+        op_min: float,
+        op_max: float,
+        presets: list[int],
+        favorites: list[int],
+    ) -> None:
+        self._color_argb = color_argb
+        self._opacity = max(op_min, min(op_max, float(opacity)))
+        self._op_min, self._op_max = op_min, op_max
+
+        comp = hsv_to_argb(self._hue, self._sat, self._val)
+        if (comp & 0x00FFFFFF) != (color_argb & 0x00FFFFFF):
+            h, s, v = argb_to_hsv(color_argb)
+            if s > 0.01:
+                self._hue = h
+            self._sat, self._val = s, v
+        self._sv.set_hsv(self._hue, self._sat, self._val)
+        self._hue_bar.set_hue(self._hue)
+
+        self._sl_opacity.blockSignals(True)
+        self._sl_opacity.setRange(int(round(op_min * 100)), int(round(op_max * 100)))
+        self._sl_opacity.setValue(int(round(self._opacity * 100)))
+        self._sl_opacity.blockSignals(False)
+        self._lbl_opacity.setText(f"Opasitas: {int(round(self._opacity * 100))}%")
+
+        if not self._updating_hex:
+            expected = to_hex_rgb(color_argb)
+            if self._edit_hex.text().upper() != expected:
+                self._edit_hex.setText(expected)
+
+        self._refresh_preview()
+        self._rebuild_swatches(presets, favorites)
+
+    def _rebuild_swatches(self, presets: list[int], favorites: list[int]) -> None:
+        while self._swatch_row.count():
+            item = self._swatch_row.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        cur_rgb = self._color_argb & 0x00FFFFFF
+        for c in presets:
+            dot = _ColorDotButton(c, size=24)
+            dot.set_selected((c & 0x00FFFFFF) == cur_rgb)
+            dot.clicked.connect(lambda _=False, col=c: self.color_selected.emit(col))
+            self._swatch_row.addWidget(dot)
+
+        if favorites:
+            sep = QFrame()
+            sep.setFixedSize(1, 18)
+            sep.setStyleSheet("background: #14428A;")
+            self._swatch_row.addWidget(sep)
+            for c in favorites:
+                dot = _ColorDotButton(c, size=24, removable=True)
+                dot.set_selected((c & 0x00FFFFFF) == cur_rgb)
+                dot.clicked.connect(lambda _=False, col=c: self.color_selected.emit(col))
+                dot.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                dot.customContextMenuRequested.connect(
+                    lambda _pt, col=c: self.remove_favorite_requested.emit(col)
+                )
+                self._swatch_row.addWidget(dot)
+
+        btn_pin = _chip_btn("+ Simpan", checkable=False)
+        btn_pin.clicked.connect(lambda: self.pin_favorite_requested.emit(self._color_argb))
+        self._swatch_row.addWidget(btn_pin)
+        self._swatch_row.addStretch(1)
+
+    def _refresh_preview(self) -> None:
+        c = qcolor_from_argb(self._color_argb, int(round(self._opacity * 255)))
+        self._preview.setStyleSheet(
+            f"background: rgba({c.red()},{c.green()},{c.blue()},{c.alpha()});"
+            "border: 1.5px solid #16CFFB; border-radius: 9px;"
+        )
+
+    def _on_sv_changed(self, s: float, v: float) -> None:
+        self._sat, self._val = s, v
+        argb = hsv_to_argb(self._hue, self._sat, self._val)
+        self._color_argb = argb
+        self._edit_hex.setText(to_hex_rgb(argb))
+        self._refresh_preview()
+        self.color_selected.emit(argb)
+
+    def _on_hue_changed(self, h: float) -> None:
+        self._hue = h
+        self._sv.set_hsv(self._hue, self._sat, self._val)
+        argb = hsv_to_argb(self._hue, self._sat, self._val)
+        self._color_argb = argb
+        self._edit_hex.setText(to_hex_rgb(argb))
+        self._refresh_preview()
+        self.color_selected.emit(argb)
+
+    def _on_opacity_slider(self, val: int) -> None:
+        self._opacity = val / 100.0
+        self._lbl_opacity.setText(f"Opasitas: {val}%")
+        self._refresh_preview()
+        self.opacity_changed.emit(self._opacity)
+
+    def _on_hex_edited(self, text: str) -> None:
+        parsed = parse_hex_rgb(text)
+        if parsed is None:
+            return
+        self._updating_hex = True
+        try:
+            h, s, v = argb_to_hsv(parsed)
+            if s > 0.01:
+                self._hue = h
+            self._sat, self._val = s, v
+            self._color_argb = parsed
+            self._sv.set_hsv(self._hue, self._sat, self._val)
+            self._hue_bar.set_hue(self._hue)
+            self._refresh_preview()
+            self.color_selected.emit(parsed)
+        finally:
+            self._updating_hex = False
+
+
+# ---------------------------------------------------------------------------
+# Dialogs (NewNoteDialog, InsertTextDialog, DocOptionsDialog, LassoRecolorDialog)
+# ---------------------------------------------------------------------------
+class NewNoteDialog(QDialog):
+    """Exact Windows mirror of Android's `NewNoteDialog` (Title, Folder, Mode, Size, Template, Paper)."""
+
+    def __init__(
+        self,
+        existing_folders: list[str],
+        initial_folder: str = "Velvet Notes",
+        default_template: PaperTemplate = PaperTemplate.LINED,
+        default_paper: PaperColor = PaperColor.CREAM,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Buat Catatan Tulis Tangan — Velvet Notes")
+        self.setMinimumWidth(520)
+        self.result_payload: dict | None = None
+
+        self._mode = PageMode.PAGED
+        self._size = PageSizePreset.A4_PORTRAIT
+        self._template = default_template
+        self._paper = default_paper
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        hdr = QLabel("Buat Catatan Tulis Tangan")
+        hdr.setObjectName("heading")
+        lay.addWidget(hdr)
+
+        lay.addWidget(QLabel("Judul Catatan:"))
+        self._edit_title = QLineEdit()
+        self._edit_title.setPlaceholderText("mis. Catatan OSPF & Routing")
+        lay.addWidget(self._edit_title)
+
+        lay.addWidget(QLabel("Folder Mata Kuliah (Sync Drive & Android):"))
+        self._edit_folder = QLineEdit(initial_folder or "Velvet Notes")
+        self._edit_folder.setPlaceholderText("Semester_3/JarKom")
+        lay.addWidget(self._edit_folder)
+
+        if existing_folders:
+            chip_row = QHBoxLayout()
+            chip_row.setSpacing(5)
+            for f in existing_folders[:6]:
+                b = _chip_btn(f, checkable=False)
+                b.clicked.connect(lambda _=False, path=f: self._edit_folder.setText(path))
+                chip_row.addWidget(b)
+            chip_row.addStretch(1)
+            lay.addLayout(chip_row)
+
+        lay.addWidget(QLabel("Mode Kanvas:"))
+        mode_row = QHBoxLayout()
+        self._mode_btns: dict[PageMode, QPushButton] = {}
+        for m in (PageMode.PAGED, PageMode.INFINITE):
+            b = _chip_btn(m.label)
+            b.setChecked(m == self._mode)
+            b.clicked.connect(lambda _=False, mode=m: self._select_mode(mode))
+            self._mode_btns[m] = b
+            mode_row.addWidget(b)
+        mode_row.addStretch(1)
+        lay.addLayout(mode_row)
+
+        self._size_box = QWidget()
+        s_lay = QVBoxLayout(self._size_box)
+        s_lay.setContentsMargins(0, 0, 0, 0)
+        s_lay.setSpacing(6)
+        s_lay.addWidget(QLabel("Ukuran Halaman:"))
+        size_row = QHBoxLayout()
+        self._size_btns: dict[PageSizePreset, QPushButton] = {}
+        for ps in (
+            PageSizePreset.A4_PORTRAIT,
+            PageSizePreset.A4_LANDSCAPE,
+            PageSizePreset.B5_PORTRAIT,
+            PageSizePreset.B5_LANDSCAPE,
+        ):
+            b = _chip_btn(ps.label)
+            b.setChecked(ps == self._size)
+            b.clicked.connect(lambda _=False, preset=ps: self._select_size(preset))
+            self._size_btns[ps] = b
+            size_row.addWidget(b)
+        size_row.addStretch(1)
+        s_lay.addLayout(size_row)
+        lay.addWidget(self._size_box)
+
+        lay.addWidget(QLabel("Template Kertas:"))
+        tpl_row = QHBoxLayout()
+        self._tpl_btns: dict[PaperTemplate, QPushButton] = {}
+        for t in PaperTemplate:
+            b = _chip_btn(t.label)
+            b.setChecked(t == self._template)
+            b.clicked.connect(lambda _=False, tpl=t: self._select_template(tpl))
+            self._tpl_btns[t] = b
+            tpl_row.addWidget(b)
+        tpl_row.addStretch(1)
+        lay.addLayout(tpl_row)
+
+        lay.addWidget(QLabel("Warna Kertas:"))
+        paper_row = QHBoxLayout()
+        self._paper_btns: dict[PaperColor, QPushButton] = {}
+        for pc in PaperColor:
+            b = QPushButton(pc.label)
+            b.setCheckable(True)
+            b.setChecked(pc == self._paper)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            bg_hex = to_hex_rgb(pc.bg_argb)
+            fg_hex = to_hex_rgb(pc.default_ink_argb)
+            b.setStyleSheet(f"""
+                QPushButton {{
+                    background: {bg_hex};
+                    color: {fg_hex};
+                    border: 2px solid #14428A;
+                    border-radius: 10px;
+                    padding: 9px 12px;
+                    font-weight: 700;
+                }}
+                QPushButton:checked {{
+                    border: 2.5px solid #16CFFB;
+                }}
+            """)
+            b.clicked.connect(lambda _=False, col=pc: self._select_paper(col))
+            self._paper_btns[pc] = b
+            paper_row.addWidget(b, 1)
+        lay.addLayout(paper_row)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        btn_cancel = QPushButton("Batal")
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok = QPushButton("Buat & Mulai Menulis")
+        btn_ok.setObjectName("primaryBtn")
+        btn_ok.setDefault(True)
+        btn_ok.clicked.connect(self._submit)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_ok)
+        lay.addLayout(btns)
+
+    def _select_mode(self, m: PageMode) -> None:
+        self._mode = m
+        for k, b in self._mode_btns.items():
+            b.setChecked(k == m)
+        self._size_box.setVisible(m == PageMode.PAGED)
+
+    def _select_size(self, ps: PageSizePreset) -> None:
+        self._size = ps
+        for k, b in self._size_btns.items():
+            b.setChecked(k == ps)
+
+    def _select_template(self, t: PaperTemplate) -> None:
+        self._template = t
+        for k, b in self._tpl_btns.items():
+            b.setChecked(k == t)
+
+    def _select_paper(self, pc: PaperColor) -> None:
+        self._paper = pc
+        for k, b in self._paper_btns.items():
+            b.setChecked(k == pc)
+
+    def _submit(self) -> None:
+        title = self._edit_title.text().strip() or f"Catatan {datetime.now().strftime('%d %b %H-%M')}"
+        self.result_payload = {
+            "title": title,
+            "folder": self._edit_folder.text().strip() or "Velvet Notes",
+            "mode": self._mode,
+            "page_size": PageSizePreset.INFINITE if self._mode == PageMode.INFINITE else self._size,
+            "template": PageTemplateConfig(style=self._template, paper_color=self._paper),
+        }
+        self.accept()
+
+
+class InsertTextDialog(QDialog):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Sisipkan Kotak Teks")
+        self.setMinimumWidth(380)
+        self.result_data: tuple[str, float, bool] | None = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        self._edit = QPlainTextEdit()
+        self._edit.setPlaceholderText("Ketik judul, rumus, atau catatan...")
+        self._edit.setFixedHeight(96)
+        lay.addWidget(self._edit)
+
+        row = QHBoxLayout()
+        self._lbl_size = QLabel("Ukuran: 16pt")
+        row.addWidget(self._lbl_size)
+        self._sl_size = QSlider(Qt.Orientation.Horizontal)
+        self._sl_size.setRange(10, 44)
+        self._sl_size.setValue(16)
+        self._sl_size.valueChanged.connect(lambda v: self._lbl_size.setText(f"Ukuran: {v}pt"))
+        row.addWidget(self._sl_size, 1)
+        self._chk_bold = QCheckBox("Tebal (Bold)")
+        row.addWidget(self._chk_bold)
+        lay.addLayout(row)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        b_cancel = QPushButton("Batal")
+        b_cancel.clicked.connect(self.reject)
+        b_ok = QPushButton("Sisipkan")
+        b_ok.setObjectName("primaryBtn")
+        b_ok.clicked.connect(self._ok)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_ok)
+        lay.addLayout(btns)
+
+    def _ok(self) -> None:
+        txt = self._edit.toPlainText().strip()
+        if not txt:
+            return
+        self.result_data = (txt, float(self._sl_size.value()), self._chk_bold.isChecked())
+        self.accept()
+
+
+class DocumentOptionsDialog(QDialog):
+    """Mirror of Android's DocumentOptionsDialog (Template, Paper Color, Export options, Sync & Open PDF)."""
+
+    template_changed = pyqtSignal(object, object)          # (PaperTemplate | None, PaperColor | None)
+    export_midnight_toggled = pyqtSignal(bool)
+    infinite_export_changed = pyqtSignal(object)           # InfiniteExportMode
+    save_now_requested = pyqtSignal()
+    open_pdf_requested = pyqtSignal()
+
+    def __init__(self, doc: NoteDocument, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Opsi Dokumen — {doc.title}")
+        self.setMinimumWidth(480)
+        self._doc = doc
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        hdr = QLabel(doc.title)
+        hdr.setObjectName("heading")
+        lay.addWidget(hdr)
+        sub = QLabel(f"{doc.mode.label}  ·  {doc.linked_pdf_rel_path}")
+        sub.setObjectName("muted")
+        lay.addWidget(sub)
+
+        if doc.mode != PageMode.PDF_ANNOTATION:
+            lay.addWidget(QLabel("Template Kertas:"))
+            t_row = QHBoxLayout()
+            self._t_btns: dict[PaperTemplate, QPushButton] = {}
+            for t in PaperTemplate:
+                b = _chip_btn(t.label)
+                b.setChecked(doc.template.style == t)
+                b.clicked.connect(lambda _=False, tpl=t: self._pick_tpl(tpl))
+                self._t_btns[t] = b
+                t_row.addWidget(b)
+            lay.addLayout(t_row)
+
+            lay.addWidget(QLabel("Warna Kertas:"))
+            p_row = QHBoxLayout()
+            self._p_btns: dict[PaperColor, QPushButton] = {}
+            for pc in PaperColor:
+                b = _chip_btn(pc.label)
+                b.setChecked(doc.template.paper_color == pc)
+                b.clicked.connect(lambda _=False, col=pc: self._pick_paper(col))
+                self._p_btns[pc] = b
+                p_row.addWidget(b, 1)
+            lay.addLayout(p_row)
+
+            chk_light = QCheckBox("Ekspor Kertas Gelap (Midnight) jadi PDF Putih Siap Cetak")
+            chk_light.setChecked(doc.export_midnight_as_light)
+            chk_light.toggled.connect(self.export_midnight_toggled.emit)
+            lay.addWidget(chk_light)
+
+        if doc.mode == PageMode.INFINITE:
+            lay.addWidget(QLabel("Mode Ekspor PDF Kanvas Bebas:"))
+            ie_row = QHBoxLayout()
+            self._ie_btns: dict[InfiniteExportMode, QPushButton] = {}
+            for mode in InfiniteExportMode:
+                b = _chip_btn(mode.label)
+                b.setChecked(doc.infinite_export_mode == mode)
+                b.clicked.connect(lambda _=False, m=mode: self._pick_inf_mode(m))
+                self._ie_btns[mode] = b
+                ie_row.addWidget(b, 1)
+            lay.addLayout(ie_row)
+
+        act_row = QHBoxLayout()
+        btn_save = QPushButton("Simpan & Ekspor PDF Sekarang")
+        btn_save.setObjectName("primaryBtn")
+        btn_save.clicked.connect(lambda: (self.save_now_requested.emit(), self.accept()))
+        btn_open = QPushButton("Buka PDF di Windows")
+        btn_open.clicked.connect(lambda: (self.open_pdf_requested.emit(), self.accept()))
+        act_row.addWidget(btn_save, 1)
+        act_row.addWidget(btn_open)
+        lay.addLayout(act_row)
+
+        close_row = QHBoxLayout()
+        close_row.addStretch(1)
+        b_close = QPushButton("Tutup")
+        b_close.clicked.connect(self.accept)
+        close_row.addWidget(b_close)
+        lay.addLayout(close_row)
+
+    def _pick_tpl(self, t: PaperTemplate) -> None:
+        for k, b in self._t_btns.items():
+            b.setChecked(k == t)
+        self.template_changed.emit(t, None)
+
+    def _pick_paper(self, pc: PaperColor) -> None:
+        for k, b in self._p_btns.items():
+            b.setChecked(k == pc)
+        self.template_changed.emit(None, pc)
+
+    def _pick_inf_mode(self, m: InfiniteExportMode) -> None:
+        for k, b in self._ie_btns.items():
+            b.setChecked(k == m)
+        self.infinite_export_changed.emit(m)
+
+
+class LassoRecolorDialog(QDialog):
+    def __init__(self, palette: list[int], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Ganti Warna Coretan Terpilih")
+        self.chosen_argb: int | None = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+        lay.addWidget(QLabel("Pilih warna baru untuk coretan & teks terpilih:"))
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        for c in palette:
+            dot = _ColorDotButton(c, size=34)
+            dot.clicked.connect(lambda _=False, col=c: self._pick(col))
+            row.addWidget(dot)
+        lay.addLayout(row)
+        b = QPushButton("Batal")
+        b.clicked.connect(self.reject)
+        lay.addWidget(b, alignment=Qt.AlignmentFlag.AlignRight)
+
+    def _pick(self, argb: int) -> None:
+        self.chosen_argb = argb
+        self.accept()
+
+
+# ---------------------------------------------------------------------------
+# VelvetNotesEditorWidget (Full-Screen Distraction-Free Vector Note Editor)
+# ---------------------------------------------------------------------------
+class VelvetNotesEditorWidget(QWidget):
+    """Complete Windows port of Android's Velvet Notes EditorScreen + EditorViewModel."""
+
+    back_requested = pyqtSignal()
+    document_saved = pyqtSignal(str)          # linked_pdf_rel_path
+    open_pdf_external = pyqtSignal(str)       # absolute PDF path
+    status_feedback = pyqtSignal(str, str)    # message, tone
+
+    def __init__(self, settings: SettingsStore, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.settings = settings
+        self._repo: VelvetNotesRepo | None = None
+        self._doc: NoteDocument | None = None
+        self._current_page_idx: int = 0
+        self._undo_managers: dict[int, UndoRedoManager] = {}
+        self._pdf_cache: dict[int, tuple[int, QImage]] = {}
+        self._tool_colors: dict[PenTool, int] = {}
+        self._tool_widths: dict[PenTool, float] = {}
+        self._quick_colors: list[int] = list(INK_PRESETS_LIGHT_PAPER[:3])
+        self._custom_favorites: list[int] = []
+        self._tool_state = CanvasToolState()
+        self._lasso = LassoSelection()
+        self._toolbar_collapsed = False
+        self._pen_popover_open = False
+        self._page_strip_open = False
+        self._has_unsaved = False
+
+        self.setStyleSheet(_PILL_FRAME_QSS)
+        self._build_ui()
+        self._setup_timers_and_shortcuts()
+
+    def _build_ui(self) -> None:
+        # Full-bleed vector canvas fills 100% of editor area
+        self.canvas = HandwritingCanvasWidget(self)
+        self.canvas.stroke_committed.connect(self._on_stroke_committed)
+        self.canvas.page_mutated.connect(self._on_page_mutated)
+        self.canvas.lasso_selection_changed.connect(self._on_lasso_changed)
+        self.canvas.request_insert_text_at.connect(self._on_request_insert_text)
+        self.canvas.zoom_changed.connect(self._on_zoom_changed)
+        self.canvas.zoom_settled_for_pdf.connect(self._on_pdf_zoom_settled)
+        self.canvas.auto_shape_snapped.connect(self._on_auto_shape_snapped)
+
+        # --- Floating Expanded Top Toolbar Pill ---
+        self._toolbar_pill = QFrame(self)
+        self._toolbar_pill.setObjectName("velvetEditorPill")
+        tb = QHBoxLayout(self._toolbar_pill)
+        tb.setContentsMargins(8, 5, 8, 5)
+        tb.setSpacing(3)
+
+        self.btn_back = _pill_btn("←", "Kembali & Simpan (Esc)")
+        self.btn_back.clicked.connect(self.save_and_exit)
+        tb.addWidget(self.btn_back)
+
+        self.btn_pen = _pill_btn("✏ Pena", "Pena (klik lagi untuk ubah jenis pena, stabilizer & warna) [B]", checkable=True)
+        self.btn_pen.clicked.connect(self._on_pen_toolbar_clicked)
+        tb.addWidget(self.btn_pen)
+
+        self.btn_hl = _pill_btn("🖍 Stabilo", "Stabilo / Highlighter [H]", checkable=True)
+        self.btn_hl.clicked.connect(lambda: self._select_or_toggle_popover(PenTool.HIGHLIGHTER))
+        tb.addWidget(self.btn_hl)
+
+        self.btn_eraser = _pill_btn("⌫ Hapus", "Penghapus (klik lagi untuk pilih Hapus Coretan / Area) [E]", checkable=True)
+        self.btn_eraser.clicked.connect(self._on_eraser_toolbar_clicked)
+        tb.addWidget(self.btn_eraser)
+
+        self.btn_lasso = _pill_btn("⬡ Lasso", "Lasso Select (lingkari untuk geser/ubah ukuran/warna) [L]", checkable=True)
+        self.btn_lasso.clicked.connect(lambda: self._select_interaction_mode(CanvasInteractionMode.LASSO))
+        tb.addWidget(self.btn_lasso)
+
+        self.btn_text = _pill_btn("T Teks", "Sisipkan Kotak Teks [T]", checkable=True)
+        self.btn_text.clicked.connect(lambda: self._select_interaction_mode(CanvasInteractionMode.TEXT_PLACE))
+        tb.addWidget(self.btn_text)
+
+        self.btn_img = _pill_btn("🖼 Foto", "Sisipkan Gambar dari File (atau tekan Ctrl+V untuk tempel screenshot)")
+        self.btn_img.clicked.connect(self._pick_and_insert_image)
+        tb.addWidget(self.btn_img)
+
+        self.btn_hand = _pill_btn("✋", "Geser Kanvas (atau tahan Spasi / klik-tengah)", checkable=True)
+        self.btn_hand.clicked.connect(lambda: self._select_interaction_mode(CanvasInteractionMode.HAND_PAN))
+        tb.addWidget(self.btn_hand)
+
+        tb.addWidget(self._vdiv())
+
+        self._quick_swatch_host = QWidget()
+        self._quick_swatch_lay = QHBoxLayout(self._quick_swatch_host)
+        self._quick_swatch_lay.setContentsMargins(2, 0, 2, 0)
+        self._quick_swatch_lay.setSpacing(5)
+        tb.addWidget(self._quick_swatch_host)
+
+        self.btn_palette = _pill_btn("🎨", "Color Picker HSV, Ketebalan & Stabilizer", checkable=True)
+        self.btn_palette.clicked.connect(self._toggle_pen_popover)
+        tb.addWidget(self.btn_palette)
+
+        tb.addWidget(self._vdiv())
+
+        self.btn_undo = _pill_btn("↶", "Undo (Ctrl+Z)")
+        self.btn_undo.clicked.connect(self.undo)
+        tb.addWidget(self.btn_undo)
+
+        self.btn_redo = _pill_btn("↷", "Redo (Ctrl+Y)")
+        self.btn_redo.clicked.connect(self.redo)
+        tb.addWidget(self.btn_redo)
+
+        tb.addWidget(self._vdiv())
+
+        self.btn_autoshape = _pill_btn("✨", "Auto-Shape Hold-to-Snap (~400ms)", checkable=True)
+        self.btn_autoshape.clicked.connect(self._toggle_auto_shape)
+        tb.addWidget(self.btn_autoshape)
+
+        self.btn_more = _pill_btn("⋮", "Template Kertas, Warna, Ekspor & Simpan")
+        self.btn_more.clicked.connect(self._open_doc_options)
+        tb.addWidget(self.btn_more)
+
+        self.btn_collapse = _pill_btn("▴", "Lipat Toolbar")
+        self.btn_collapse.clicked.connect(self._toggle_toolbar_collapsed)
+        tb.addWidget(self.btn_collapse)
+
+        # --- Floating Collapsed Mini Pill ---
+        self._mini_pill = QFrame(self)
+        self._mini_pill.setObjectName("velvetEditorPill")
+        mp = QHBoxLayout(self._mini_pill)
+        mp.setContentsMargins(6, 4, 6, 4)
+        mp.setSpacing(3)
+        b_mb = _pill_btn("←", "Kembali & Simpan")
+        b_mb.clicked.connect(self.save_and_exit)
+        self.btn_mini_undo = _pill_btn("↶", "Undo (Ctrl+Z)")
+        self.btn_mini_undo.clicked.connect(self.undo)
+        b_me = _pill_btn("▾", "Buka Toolbar")
+        b_me.clicked.connect(self._toggle_toolbar_collapsed)
+        mp.addWidget(b_mb)
+        mp.addWidget(self.btn_mini_undo)
+        mp.addWidget(b_me)
+        self._mini_pill.setVisible(False)
+
+        # --- Floating Pen & Full HSV Color Picker Popover ---
+        self._pen_popover = QFrame(self)
+        self._pen_popover.setObjectName("velvetEditorPopover")
+        pop_lay = QVBoxLayout(self._pen_popover)
+        pop_lay.setContentsMargins(14, 12, 14, 12)
+        pop_lay.setSpacing(9)
+
+        # 6 Pen & Eraser chips
+        tool_row = QHBoxLayout()
+        tool_row.setSpacing(5)
+        self._tool_chips: dict[PenTool, QPushButton] = {}
+        for t in PenTool:
+            cb = _chip_btn(t.label)
+            cb.clicked.connect(lambda _=False, tool=t: self._select_pen_tool(tool))
+            self._tool_chips[t] = cb
+            tool_row.addWidget(cb)
+        pop_lay.addLayout(tool_row)
+
+        # Width slider
+        w_row = QHBoxLayout()
+        self._lbl_width = QLabel("Ketebalan Pena: 2.8pt")
+        self._lbl_width.setFixedWidth(155)
+        self._lbl_width.setStyleSheet("color: #9AD3F5; font-size: 12px;")
+        self._sl_width = QSlider(Qt.Orientation.Horizontal)
+        self._sl_width.valueChanged.connect(self._on_width_slider_changed)
+        w_row.addWidget(self._lbl_width)
+        w_row.addWidget(self._sl_width, 1)
+        pop_lay.addLayout(w_row)
+
+        # Stabilizer slider (0% .. 100%)
+        self._stab_row_widget = QWidget()
+        st_row = QHBoxLayout(self._stab_row_widget)
+        st_row.setContentsMargins(0, 0, 0, 0)
+        self._lbl_stab = QLabel("Stabilizer: 35%")
+        self._lbl_stab.setFixedWidth(155)
+        self._lbl_stab.setStyleSheet("color: #9AD3F5; font-size: 12px;")
+        self._sl_stab = QSlider(Qt.Orientation.Horizontal)
+        self._sl_stab.setRange(0, 100)
+        self._sl_stab.valueChanged.connect(self._on_stabilizer_slider_changed)
+        st_row.addWidget(self._lbl_stab)
+        st_row.addWidget(self._sl_stab, 1)
+        pop_lay.addWidget(self._stab_row_widget)
+
+        # Full HSV Color Picker
+        self._hsv_picker = HsvColorPickerWidget()
+        self._hsv_picker.color_selected.connect(self._on_color_selected)
+        self._hsv_picker.opacity_changed.connect(self._on_opacity_changed)
+        self._hsv_picker.pin_favorite_requested.connect(self._pin_favorite_color)
+        self._hsv_picker.remove_favorite_requested.connect(self._remove_favorite_color)
+        pop_lay.addWidget(self._hsv_picker)
+
+        # Highlighter auto-straight checkbox
+        self._chk_hl_straight = QCheckBox("Auto-Luruskan Garis Stabilo (untuk PDF)")
+        self._chk_hl_straight.toggled.connect(self._on_hl_straight_toggled)
+        pop_lay.addWidget(self._chk_hl_straight)
+
+        done_row = QHBoxLayout()
+        done_row.addStretch(1)
+        btn_done = _pill_btn("Selesai")
+        btn_done.clicked.connect(lambda: self._set_pen_popover_open(False))
+        done_row.addWidget(btn_done)
+        pop_lay.addLayout(done_row)
+        self._pen_popover.setVisible(False)
+
+        # --- Floating Right-Side Page Navigator Strip ---
+        self._page_strip = QFrame(self)
+        self._page_strip.setObjectName("velvetPageStrip")
+        ps_lay = QVBoxLayout(self._page_strip)
+        ps_lay.setContentsMargins(10, 10, 10, 10)
+        ps_lay.setSpacing(6)
+        ps_hdr = QHBoxLayout()
+        ps_lbl = QLabel("Halaman")
+        ps_lbl.setStyleSheet("color: #FFFFFF; font-weight: 800; font-size: 12px;")
+        ps_close = _pill_btn("›", "Tutup Strip Halaman", min_w=26, height=24)
+        ps_close.clicked.connect(self._toggle_page_strip)
+        ps_hdr.addWidget(ps_lbl, 1)
+        ps_hdr.addWidget(ps_close)
+        ps_lay.addLayout(ps_hdr)
+
+        self._page_list = QListWidget()
+        self._page_list.setWordWrap(True)
+        self._page_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self._page_list.setStyleSheet("""
+            QListWidget { background: transparent; border: none; font-size: 11px; }
+            QListWidget::item {
+                background: #071D4E;
+                color: #F0FAFF;
+                border: 1px solid #14428A;
+                border-radius: 9px;
+                padding: 4px 4px;
+                margin-bottom: 5px;
+            }
+            QListWidget::item:selected {
+                background: #154BB8;
+                border: 2px solid #16CFFB;
+                color: #77FEFC;
+                font-weight: 800;
+            }
+        """)
+        self._page_list.currentRowChanged.connect(self._on_page_strip_clicked)
+        ps_lay.addWidget(self._page_list, 1)
+
+        btn_add_pg_strip = QPushButton("+ Tambah")
+        btn_add_pg_strip.setObjectName("primaryBtn")
+        btn_add_pg_strip.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_add_pg_strip.clicked.connect(self.add_new_page_after_current)
+        ps_lay.addWidget(btn_add_pg_strip)
+        self._page_strip.setVisible(False)
+
+        # --- Floating Bottom-Center Lasso Action Strip ---
+        self._lasso_bar = QFrame(self)
+        self._lasso_bar.setObjectName("velvetEditorPill")
+        lb = QHBoxLayout(self._lasso_bar)
+        lb.setContentsMargins(12, 5, 10, 5)
+        lb.setSpacing(4)
+        self._lbl_lasso = QLabel("0 dipilih")
+        self._lbl_lasso.setStyleSheet("color: #77FEFC; font-weight: 700; font-size: 12px; padding-right: 4px;")
+        lb.addWidget(self._lbl_lasso)
+        for label, tip, cb, is_del in (
+            ("−", "Perkecil (0.85x)", lambda: self._scale_lasso(0.85), False),
+            ("+", "Perbesar (1.18x)", lambda: self._scale_lasso(1.18), False),
+            ("🎨 Warna", "Ganti Warna Terpilih", self._recolor_lasso_dialog, False),
+            ("⧉ Duplikat", "Duplikat Terpilih", self._duplicate_lasso, False),
+            ("🗑 Hapus", "Hapus Terpilih (Del)", self._delete_lasso, True),
+            ("✓ Selesai", "Selesai Lasso", lambda: self._select_interaction_mode(CanvasInteractionMode.DRAW), False),
+        ):
+            b = _pill_btn(label, tip, accent_crimson=is_del)
+            b.clicked.connect(cb)
+            lb.addWidget(b)
+        self._lasso_bar.setVisible(False)
+
+        # --- Floating Bottom-Right Zoom & Page Navigator Pill ---
+        self._bottom_pill = QFrame(self)
+        self._bottom_pill.setObjectName("velvetEditorPill")
+        bp = QHBoxLayout(self._bottom_pill)
+        bp.setContentsMargins(8, 4, 8, 4)
+        bp.setSpacing(3)
+
+        self.btn_zoom = _pill_btn("100%", "Klik untuk pas ke layar (Ctrl+0)")
+        self.btn_zoom.clicked.connect(self.canvas.fit_page_to_view)
+        bp.addWidget(self.btn_zoom)
+
+        self.btn_prev_pg = _pill_btn("‹", "Halaman Sebelumnya (PgUp)", min_w=28, height=28)
+        self.btn_prev_pg.clicked.connect(lambda: self.go_to_page(self._current_page_idx - 1))
+        self.lbl_page_num = QLabel("1 / 1")
+        self.lbl_page_num.setStyleSheet("color: #FFFFFF; font-weight: 800; font-size: 12px; padding: 0 4px;")
+        self.btn_next_pg = _pill_btn("›", "Halaman Berikutnya (PgDown)", min_w=28, height=28)
+        self.btn_next_pg.clicked.connect(lambda: self.go_to_page(self._current_page_idx + 1))
+        self.btn_add_pg = _pill_btn("+", "Tambah Halaman Baru", min_w=28, height=28)
+        self.btn_add_pg.clicked.connect(self.add_new_page_after_current)
+        self.btn_strip_toggle = _pill_btn("☰", "Navigator Halaman", checkable=True, min_w=28, height=28)
+        self.btn_strip_toggle.clicked.connect(self._toggle_page_strip)
+        for w in (self.btn_prev_pg, self.lbl_page_num, self.btn_next_pg, self.btn_add_pg, self.btn_strip_toggle):
+            bp.addWidget(w)
+
+        # --- Floating Bottom-Left Status Toast Pill ---
+        self._toast_pill = QFrame(self)
+        self._toast_pill.setObjectName("velvetToastPill")
+        tl = QHBoxLayout(self._toast_pill)
+        tl.setContentsMargins(12, 6, 12, 6)
+        self._lbl_toast = QLabel("")
+        self._lbl_toast.setStyleSheet("color: #77FEFC; font-weight: 700; font-size: 12px;")
+        tl.addWidget(self._lbl_toast)
+        self._toast_pill.setVisible(False)
+
+    @staticmethod
+    def _vdiv() -> QFrame:
+        f = QFrame()
+        f.setFixedSize(1, 20)
+        f.setStyleSheet("background: #14428A; margin: 0 2px;")
+        return f
+
+    def _setup_timers_and_shortcuts(self) -> None:
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.timeout.connect(self.save_now)
+
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(lambda: self._toast_pill.setVisible(False))
+
+        for seq, cb in (
+            ("Ctrl+Z", self.undo),
+            ("Ctrl+Y", self.redo),
+            ("Ctrl+Shift+Z", self.redo),
+            ("Ctrl+S", lambda: (self.save_now(), self._show_toast("Tersimpan & PDF diperbarui"))),
+            ("Ctrl+V", self._paste_clipboard_image),
+            ("Ctrl+0", self.canvas.fit_page_to_view),
+            ("Delete", self._delete_lasso),
+            ("PgUp", lambda: self.go_to_page(self._current_page_idx - 1)),
+            ("PgDown", lambda: self.go_to_page(self._current_page_idx + 1)),
+        ):
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            sc.activated.connect(cb)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self.canvas.set_space_pan_held(True)
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_B:
+            self._select_pen_tool(PenTool.BALLPOINT)
+            return
+        if event.key() == Qt.Key.Key_H:
+            self._select_pen_tool(PenTool.HIGHLIGHTER)
+            return
+        if event.key() == Qt.Key.Key_E:
+            self._select_pen_tool(PenTool.ERASER_STROKE)
+            return
+        if event.key() == Qt.Key.Key_L:
+            self._select_interaction_mode(CanvasInteractionMode.LASSO)
+            return
+        if event.key() == Qt.Key.Key_T:
+            self._select_interaction_mode(CanvasInteractionMode.TEXT_PLACE)
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self.canvas.set_space_pan_held(False)
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
+    # -------------------------------------------------------- Overlay Layout
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.canvas.setGeometry(0, 0, self.width(), self.height())
+        self._layout_overlays()
+
+    def _layout_overlays(self) -> None:
+        w, h = self.width(), self.height()
+        if w <= 20 or h <= 20:
+            return
+
+        active_top = self._mini_pill if self._toolbar_collapsed else self._toolbar_pill
+        active_top.adjustSize()
+        tw = min(w - 24, active_top.sizeHint().width())
+        th = active_top.sizeHint().height()
+        active_top.setGeometry((w - tw) // 2, 12, tw, th)
+        active_top.raise_()
+
+        if self._pen_popover.isVisible():
+            self._pen_popover.adjustSize()
+            pw = min(w - 32, max(460, self._pen_popover.sizeHint().width()))
+            ph = min(h - 90, self._pen_popover.sizeHint().height())
+            self._pen_popover.setGeometry((w - pw) // 2, 12 + th + 10, pw, ph)
+            self._pen_popover.raise_()
+
+        if self._page_strip.isVisible():
+            sw = 136
+            sh = min(h - 140, max(240, int(h * 0.65)))
+            self._page_strip.setGeometry(w - sw, (h - sh) // 2, sw, sh)
+            self._page_strip.raise_()
+
+        if self._lasso_bar.isVisible():
+            self._lasso_bar.adjustSize()
+            lw = min(w - 32, self._lasso_bar.sizeHint().width())
+            lh = self._lasso_bar.sizeHint().height()
+            self._lasso_bar.setGeometry((w - lw) // 2, h - lh - 64, lw, lh)
+            self._lasso_bar.raise_()
+
+        self._bottom_pill.adjustSize()
+        bw = self._bottom_pill.sizeHint().width()
+        bh = self._bottom_pill.sizeHint().height()
+        self._bottom_pill.setGeometry(w - bw - 16, h - bh - 14, bw, bh)
+        self._bottom_pill.raise_()
+
+        if self._toast_pill.isVisible():
+            self._toast_pill.adjustSize()
+            tw2 = min(w - 40, self._toast_pill.sizeHint().width())
+            th2 = self._toast_pill.sizeHint().height()
+            self._toast_pill.setGeometry(16, h - th2 - 16, tw2, th2)
+            self._toast_pill.raise_()
+
+    # ------------------------------------------------------------ Load / Save
+    def open_document(self, repo: VelvetNotesRepo, doc: NoteDocument) -> None:
+        self.save_if_dirty()
+        self._repo = repo
+        self._doc = doc
+        self._current_page_idx = 0
+        self._undo_managers.clear()
+        self._pdf_cache.clear()
+        self._lasso = LassoSelection()
+        self._has_unsaved = False
+        self._pen_popover_open = False
+        self._pen_popover.setVisible(False)
+        self._toolbar_collapsed = False
+        self._toolbar_pill.setVisible(True)
+        self._mini_pill.setVisible(False)
+
+        self._load_tool_prefs_for_doc(doc)
+        self.canvas.reset_viewport_fit()
+        self._sync_ui_and_canvas(fit_view=False)
+        self._refresh_page_strip()
+        self._layout_overlays()
+        QTimer.singleShot(0, self.canvas.fit_page_to_view)
+        self.canvas.setFocus()
+
+    def _load_tool_prefs_for_doc(self, doc: NoteDocument) -> None:
+        is_dark = doc.template.paper_color.is_dark
+        default_ink = INK_PRESETS_DARK_PAPER[0] if is_dark else INK_PRESETS_LIGHT_PAPER[0]
+
+        saved_colors = self.settings["velvet_notes_tool_colors"] or {}
+        saved_widths = self.settings["velvet_notes_tool_widths"] or {}
+        self._tool_colors.clear()
+        self._tool_widths.clear()
+        for t in PenTool:
+            if t.value in saved_colors:
+                self._tool_colors[t] = int(saved_colors[t.value]) & 0xFFFFFFFF
+            if t.value in saved_widths:
+                self._tool_widths[t] = float(saved_widths[t.value])
+        if PenTool.HIGHLIGHTER not in self._tool_colors:
+            self._tool_colors[PenTool.HIGHLIGHTER] = HIGHLIGHTER_PRESETS[0]
+
+        self._custom_favorites = [int(c) & 0xFFFFFFFF for c in (self.settings["velvet_notes_fav_colors"] or [])][:8]
+        base_presets = INK_PRESETS_DARK_PAPER[:3] if is_dark else INK_PRESETS_LIGHT_PAPER[:3]
+        self._quick_colors = list(dict.fromkeys(self._custom_favorites + base_presets))[:4]
+
+        start_color = self._tool_colors.get(PenTool.BALLPOINT, default_ink)
+        if is_dark and start_color == INK_PRESETS_LIGHT_PAPER[0]:
+            start_color = default_ink
+
+        self._tool_state = CanvasToolState(
+            interaction_mode=CanvasInteractionMode.DRAW,
+            pen_tool=PenTool.BALLPOINT,
+            color_argb=start_color,
+            stroke_width=self._tool_widths.get(PenTool.BALLPOINT, 2.8),
+            ink_opacity=1.0,
+            stabilizer_level=float(self.settings["velvet_notes_stabilizer"]) / 100.0,
+            highlighter_width=self._tool_widths.get(PenTool.HIGHLIGHTER, 16.0),
+            highlighter_opacity=0.34,
+            eraser_radius=self._tool_widths.get(PenTool.ERASER_STROKE, 16.0),
+            auto_shape_hold_to_snap=bool(self.settings["velvet_notes_auto_shape"]),
+            highlighter_auto_straight=bool(self.settings["velvet_notes_hl_straight"]),
+        )
+
+    def _persist_tool_prefs(self) -> None:
+        self.settings.set(
+            velvet_notes_stabilizer=int(round(self._tool_state.stabilizer_level * 100)),
+            velvet_notes_auto_shape=bool(self._tool_state.auto_shape_hold_to_snap),
+            velvet_notes_hl_straight=bool(self._tool_state.highlighter_auto_straight),
+            velvet_notes_fav_colors=list(self._custom_favorites[:8]),
+            velvet_notes_tool_colors={k.value: int(v) for k, v in self._tool_colors.items()},
+            velvet_notes_tool_widths={k.value: float(v) for k, v in self._tool_widths.items()},
+        )
+
+    def _current_page(self) -> NotePage | None:
+        if self._doc is None or not (0 <= self._current_page_idx < len(self._doc.pages)):
+            return None
+        return self._doc.pages[self._current_page_idx]
+
+    def _undo_mgr(self, idx: int | None = None) -> UndoRedoManager:
+        i = self._current_page_idx if idx is None else idx
+        return self._undo_managers.setdefault(i, UndoRedoManager())
+
+    def _load_pdf_bg_for_current(self, target_width_px: int = 1800) -> QImage | None:
+        if self._doc is None or self._doc.mode != PageMode.PDF_ANNOTATION or self._repo is None:
+            return None
+        page = self._current_page()
+        if page is None or page.pdf_page_index is None:
+            return None
+        pidx = page.pdf_page_index
+        clamped = max(1400, min(3200, int(target_width_px)))
+        cached = self._pdf_cache.get(pidx)
+        if cached is not None and cached[0] >= clamped - 180:
+            return cached[1]
+        orig = self._repo.get_original_pdf_file(self._doc.pdf_original_sha256)
+        if orig is None and self._doc.linked_pdf_rel_path:
+            cand = self._repo.paths.pdf_file_for_rel_path(self._doc.linked_pdf_rel_path)
+            if cand.is_file():
+                orig = cand
+        if orig is None:
+            return None
+        qimg = render_pdf_page_qimage(orig, pidx, target_width_px=clamped)
+        if qimg is not None:
+            if len(self._pdf_cache) > 5:
+                for k in list(self._pdf_cache.keys()):
+                    if k != pidx:
+                        del self._pdf_cache[k]
+                        break
+            self._pdf_cache[pidx] = (clamped, qimg)
+        return qimg
+
+    def _sync_ui_and_canvas(self, *, fit_view: bool = False) -> None:
+        if self._doc is None:
+            return
+        page = self._current_page()
+        if page is None:
+            return
+
+        pdf_bg = self._load_pdf_bg_for_current()
+        self.canvas.bind_state(
+            page=page,
+            mode=self._doc.mode,
+            template=self._doc.template,
+            tool_state=self._tool_state,
+            lasso=self._lasso,
+            pdf_bg=pdf_bg,
+            assets_dir=self._repo.paths.assets_dir if self._repo else None,
+        )
+        if fit_view:
+            self.canvas.fit_page_to_view()
+
+        is_draw = self._tool_state.interaction_mode == CanvasInteractionMode.DRAW
+        pen_t = self._tool_state.pen_tool
+        self.btn_pen.setChecked(is_draw and pen_t in (PenTool.BALLPOINT, PenTool.FOUNTAIN, PenTool.PENCIL))
+        self.btn_pen.setText(
+            f"✏ {pen_t.label}" if pen_t in (PenTool.BALLPOINT, PenTool.FOUNTAIN, PenTool.PENCIL) else "✏ Pena"
+        )
+        self.btn_hl.setChecked(is_draw and pen_t == PenTool.HIGHLIGHTER)
+        self.btn_eraser.setChecked(is_draw and pen_t.is_eraser)
+        self.btn_lasso.setChecked(self._tool_state.interaction_mode == CanvasInteractionMode.LASSO)
+        self.btn_text.setChecked(self._tool_state.interaction_mode == CanvasInteractionMode.TEXT_PLACE)
+        self.btn_hand.setChecked(self._tool_state.interaction_mode == CanvasInteractionMode.HAND_PAN)
+        self.btn_palette.setChecked(self._pen_popover_open)
+        self.btn_autoshape.setChecked(self._tool_state.auto_shape_hold_to_snap)
+
+        mgr = self._undo_mgr()
+        self.btn_undo.setEnabled(mgr.can_undo)
+        self.btn_mini_undo.setEnabled(mgr.can_undo)
+        self.btn_redo.setEnabled(mgr.can_redo)
+
+        self._rebuild_quick_swatches()
+        self._sync_pen_popover_controls()
+
+        # Bottom page controls (hidden in INFINITE mode)
+        show_pages = self._doc.mode != PageMode.INFINITE
+        for w in (self.btn_prev_pg, self.lbl_page_num, self.btn_next_pg, self.btn_add_pg, self.btn_strip_toggle):
+            w.setVisible(show_pages)
+        if show_pages:
+            self.lbl_page_num.setText(f"{self._current_page_idx + 1} / {len(self._doc.pages)}")
+            self.btn_prev_pg.setEnabled(self._current_page_idx > 0)
+            self.btn_next_pg.setEnabled(self._current_page_idx < len(self._doc.pages) - 1)
+            self.btn_strip_toggle.setChecked(self._page_strip_open)
+        else:
+            self._page_strip.setVisible(False)
+
+        # Lasso action strip
+        has_sel = not self._lasso.is_empty
+        self._lasso_bar.setVisible(has_sel)
+        if has_sel:
+            self._lbl_lasso.setText(f"{self._lasso.item_count} dipilih (geser langsung)")
+
+        self._layout_overlays()
+
+    def _rebuild_quick_swatches(self) -> None:
+        while self._quick_swatch_lay.count():
+            item = self._quick_swatch_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        is_ink = self._tool_state.interaction_mode == CanvasInteractionMode.DRAW and self._tool_state.pen_tool not in (
+            PenTool.HIGHLIGHTER, PenTool.ERASER_STROKE, PenTool.ERASER_AREA
+        )
+        cur_rgb = self._tool_state.color_argb & 0x00FFFFFF
+        for c in self._quick_colors:
+            dot = _ColorDotButton(c, size=22)
+            dot.set_selected(is_ink and (c & 0x00FFFFFF) == cur_rgb)
+            dot.clicked.connect(lambda _=False, col=c: self._on_quick_swatch_clicked(col))
+            self._quick_swatch_lay.addWidget(dot)
+
+    def _sync_pen_popover_controls(self) -> None:
+        t = self._tool_state.pen_tool
+        for k, cb in self._tool_chips.items():
+            cb.setChecked(k == t)
+
+        self._sl_width.blockSignals(True)
+        if t == PenTool.HIGHLIGHTER:
+            self._sl_width.setRange(60, 420)
+            val = self._tool_state.highlighter_width
+            self._sl_width.setValue(int(round(val * 10)))
+            self._lbl_width.setText(f"Lebar Stabilo: {val:.1f}pt")
+        elif t.is_eraser:
+            self._sl_width.setRange(60, 480)
+            val = self._tool_state.eraser_radius
+            self._sl_width.setValue(int(round(val * 10)))
+            self._lbl_width.setText(f"Ukuran Penghapus: {val:.1f}pt")
+        else:
+            self._sl_width.setRange(10, 140)
+            val = self._tool_state.stroke_width
+            self._sl_width.setValue(int(round(val * 10)))
+            self._lbl_width.setText(f"Ketebalan Pena: {val:.1f}pt")
+        self._sl_width.blockSignals(False)
+
+        is_eraser = t.is_eraser
+        self._stab_row_widget.setVisible(not is_eraser)
+        self._hsv_picker.setVisible(not is_eraser)
+        self._chk_hl_straight.setVisible(t == PenTool.HIGHLIGHTER)
+        self._chk_hl_straight.blockSignals(True)
+        self._chk_hl_straight.setChecked(self._tool_state.highlighter_auto_straight)
+        self._chk_hl_straight.blockSignals(False)
+
+        if not is_eraser:
+            spct = int(round(self._tool_state.stabilizer_level * 100))
+            self._sl_stab.blockSignals(True)
+            self._sl_stab.setValue(spct)
+            self._sl_stab.blockSignals(False)
+            self._lbl_stab.setText("Stabilizer: Mati" if spct == 0 else f"Stabilizer: {spct}%")
+
+            is_dark = bool(self._doc and self._doc.template.paper_color.is_dark)
+            if t == PenTool.HIGHLIGHTER:
+                presets = HIGHLIGHTER_PRESETS
+                op = self._tool_state.highlighter_opacity
+                op_min, op_max = 0.14, 0.70
+            else:
+                presets = INK_PRESETS_DARK_PAPER if is_dark else INK_PRESETS_LIGHT_PAPER
+                op = self._tool_state.ink_opacity
+                op_min, op_max = 0.20, 1.0
+            self._hsv_picker.bind(
+                color_argb=self._tool_state.color_argb,
+                opacity=op,
+                op_min=op_min,
+                op_max=op_max,
+                presets=presets,
+                favorites=self._custom_favorites,
+            )
+
+    def _schedule_autosave(self) -> None:
+        self._has_unsaved = True
+        self._autosave_timer.start(1800)
+
+    def save_now(self) -> bool:
+        self._autosave_timer.stop()
+        if self._doc is None or self._repo is None:
+            return False
+        ok = self._repo.save_note(self._doc, pdf_exporter=export_note_to_pdf)
+        self._has_unsaved = False
+        if ok and self._doc.linked_pdf_rel_path:
+            self.document_saved.emit(self._doc.linked_pdf_rel_path)
+        return ok
+
+    def save_if_dirty(self) -> None:
+        if self._has_unsaved:
+            self.save_now()
+
+    def save_and_exit(self) -> None:
+        self.save_now()
+        self.back_requested.emit()
+
+    # --------------------------------------------------------- Tool Callbacks
+    def _on_pen_toolbar_clicked(self) -> None:
+        cur = self._tool_state.pen_tool
+        active_pen = cur if cur in (PenTool.BALLPOINT, PenTool.FOUNTAIN, PenTool.PENCIL) else PenTool.BALLPOINT
+        self._select_or_toggle_popover(active_pen)
+
+    def _on_eraser_toolbar_clicked(self) -> None:
+        cur = self._tool_state.pen_tool
+        eraser = PenTool.ERASER_AREA if cur == PenTool.ERASER_AREA else PenTool.ERASER_STROKE
+        self._select_or_toggle_popover(eraser)
+
+    def _select_or_toggle_popover(self, tool: PenTool) -> None:
+        if self._tool_state.interaction_mode == CanvasInteractionMode.DRAW and self._tool_state.pen_tool == tool:
+            self._toggle_pen_popover()
+        else:
+            self._select_pen_tool(tool)
+
+    def _select_pen_tool(self, tool: PenTool) -> None:
+        is_dark = bool(self._doc and self._doc.template.paper_color.is_dark)
+        rem_col = self._tool_colors.get(tool)
+        if rem_col is None:
+            if tool == PenTool.HIGHLIGHTER:
+                rem_col = HIGHLIGHTER_PRESETS[0]
+            elif self._tool_state.pen_tool != PenTool.HIGHLIGHTER:
+                rem_col = self._tool_state.color_argb
+            else:
+                rem_col = INK_PRESETS_DARK_PAPER[0] if is_dark else INK_PRESETS_LIGHT_PAPER[0]
+        rem_w = self._tool_widths.get(tool)
+
+        self._tool_state.interaction_mode = CanvasInteractionMode.DRAW
+        self._tool_state.pen_tool = tool
+        if tool == PenTool.HIGHLIGHTER:
+            self._tool_state.color_argb = rem_col
+            if rem_w is not None:
+                self._tool_state.highlighter_width = rem_w
+        elif tool.is_eraser:
+            if rem_w is not None:
+                self._tool_state.eraser_radius = rem_w
+        else:
+            self._tool_state.color_argb = rem_col
+            if rem_w is not None:
+                self._tool_state.stroke_width = rem_w
+        self._lasso = LassoSelection()
+        self._sync_ui_and_canvas()
+
+    def _select_interaction_mode(self, mode: CanvasInteractionMode) -> None:
+        self._tool_state.interaction_mode = mode
+        if mode != CanvasInteractionMode.DRAW:
+            self._set_pen_popover_open(False)
+        if mode != CanvasInteractionMode.LASSO:
+            self._lasso = LassoSelection()
+        self._sync_ui_and_canvas()
+
+    def _toggle_pen_popover(self) -> None:
+        self._set_pen_popover_open(not self._pen_popover_open)
+
+    def _set_pen_popover_open(self, visible: bool) -> None:
+        self._pen_popover_open = visible
+        self._pen_popover.setVisible(visible)
+        self.btn_palette.setChecked(visible)
+        if visible:
+            self._sync_pen_popover_controls()
+        self._layout_overlays()
+
+    def _toggle_toolbar_collapsed(self) -> None:
+        self._toolbar_collapsed = not self._toolbar_collapsed
+        self._toolbar_pill.setVisible(not self._toolbar_collapsed)
+        self._mini_pill.setVisible(self._toolbar_collapsed)
+        if self._toolbar_collapsed:
+            self._set_pen_popover_open(False)
+        self._layout_overlays()
+
+    def _toggle_page_strip(self) -> None:
+        self._page_strip_open = not self._page_strip_open
+        self._page_strip.setVisible(self._page_strip_open)
+        self.btn_strip_toggle.setChecked(self._page_strip_open)
+        if self._page_strip_open:
+            self._refresh_page_strip()
+        self._layout_overlays()
+
+    def _on_quick_swatch_clicked(self, argb: int) -> None:
+        self._on_color_selected(argb)
+        if self._tool_state.interaction_mode != CanvasInteractionMode.DRAW or self._tool_state.pen_tool.is_eraser:
+            self._select_pen_tool(PenTool.BALLPOINT)
+
+    def _on_color_selected(self, argb: int) -> None:
+        t = self._tool_state.pen_tool
+        self._tool_state.color_argb = argb
+        if not t.is_eraser:
+            self._tool_colors[t] = argb
+        if t != PenTool.HIGHLIGHTER:
+            if argb not in self._quick_colors:
+                self._quick_colors = list(dict.fromkeys([argb] + self._quick_colors))[:4]
+        self._persist_tool_prefs()
+        self._sync_ui_and_canvas()
+
+    def _pin_favorite_color(self, argb: int) -> None:
+        opaque = 0xFF000000 | (argb & 0x00FFFFFF)
+        self._custom_favorites = list(dict.fromkeys([opaque] + self._custom_favorites))[:8]
+        self._quick_colors = list(dict.fromkeys([opaque] + self._quick_colors))[:4]
+        self._persist_tool_prefs()
+        self._show_toast("Warna favorit disimpan")
+        self._sync_ui_and_canvas()
+
+    def _remove_favorite_color(self, argb: int) -> None:
+        rgb = argb & 0x00FFFFFF
+        self._custom_favorites = [c for c in self._custom_favorites if (c & 0x00FFFFFF) != rgb]
+        self._persist_tool_prefs()
+        self._sync_ui_and_canvas()
+
+    def _on_width_slider_changed(self, raw_val: int) -> None:
+        w = raw_val / 10.0
+        t = self._tool_state.pen_tool
+        self._tool_widths[t] = w
+        if t == PenTool.HIGHLIGHTER:
+            self._tool_state.highlighter_width = w
+            self._lbl_width.setText(f"Lebar Stabilo: {w:.1f}pt")
+        elif t.is_eraser:
+            self._tool_state.eraser_radius = w
+            self._lbl_width.setText(f"Ukuran Penghapus: {w:.1f}pt")
+        else:
+            self._tool_state.stroke_width = w
+            self._lbl_width.setText(f"Ketebalan Pena: {w:.1f}pt")
+        self._persist_tool_prefs()
+        self.canvas.update()
+
+    def _on_stabilizer_slider_changed(self, val: int) -> None:
+        self._tool_state.stabilizer_level = max(0.0, min(1.0, val / 100.0))
+        self._lbl_stab.setText("Stabilizer: Mati" if val == 0 else f"Stabilizer: {val}%")
+        self._persist_tool_prefs()
+
+    def _on_opacity_changed(self, op: float) -> None:
+        if self._tool_state.pen_tool == PenTool.HIGHLIGHTER:
+            self._tool_state.highlighter_opacity = max(0.14, min(0.70, op))
+        else:
+            self._tool_state.ink_opacity = max(0.15, min(1.0, op))
+
+    def _on_hl_straight_toggled(self, on: bool) -> None:
+        self._tool_state.highlighter_auto_straight = bool(on)
+        self._persist_tool_prefs()
+
+    def _toggle_auto_shape(self) -> None:
+        nxt = not self._tool_state.auto_shape_hold_to_snap
+        self._tool_state.auto_shape_hold_to_snap = nxt
+        self._persist_tool_prefs()
+        self._show_toast("Auto-Shape AKTIF (tahan kursor ~0.4d)" if nxt else "Auto-Shape dimatikan")
+        self._sync_ui_and_canvas()
+
+    # ------------------------------------------------------ Canvas Mutations
+    def _apply_page_update(self, updated_page: NotePage, *, lasso: LassoSelection | None = None) -> None:
+        if self._doc is None:
+            return
+        self._doc.pages[self._current_page_idx] = updated_page
+        self._doc.updated_at_ms = now_ms()
+        if lasso is not None:
+            self._lasso = lasso
+        self._sync_ui_and_canvas()
+        if self._page_strip_open:
+            self._refresh_page_strip()
+        self._schedule_autosave()
+
+    def _on_stroke_committed(self, stroke: VectorStroke) -> None:
+        page = self._current_page()
+        if page is None:
+            return
+        self._undo_mgr().record_before_change(page)
+        updated = page.clone()
+        updated.strokes.append(stroke)
+        self._apply_page_update(updated)
+
+    def _on_page_mutated(self, updated_page: NotePage, record_undo: bool) -> None:
+        page = self._current_page()
+        if page is None:
+            return
+        if record_undo:
+            self._undo_mgr().record_before_change(page)
+        self._apply_page_update(updated_page)
+
+    def _on_lasso_changed(self, sel: LassoSelection) -> None:
+        self._lasso = sel
+        self._sync_ui_and_canvas()
+
+    def _scale_lasso(self, factor: float) -> None:
+        page = self._current_page()
+        if page is None or self._lasso.is_empty:
+            return
+        self._undo_mgr().record_before_change(page)
+        updated, new_sel = LassoController.scale(page, self._lasso, factor)
+        self._apply_page_update(updated, lasso=new_sel)
+
+    def _recolor_lasso_dialog(self) -> None:
+        if self._doc is None or self._lasso.is_empty:
+            return
+        base = INK_PRESETS_DARK_PAPER if self._doc.template.paper_color.is_dark else INK_PRESETS_LIGHT_PAPER
+        palette = list(dict.fromkeys(self._custom_favorites + base))
+        dlg = LassoRecolorDialog(palette, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.chosen_argb is not None:
+            page = self._current_page()
+            if page is None:
+                return
+            self._undo_mgr().record_before_change(page)
+            updated = LassoController.recolor(page, self._lasso, dlg.chosen_argb)
+            self._apply_page_update(updated)
+
+    def _duplicate_lasso(self) -> None:
+        page = self._current_page()
+        if page is None or self._lasso.is_empty:
+            return
+        self._undo_mgr().record_before_change(page)
+        updated, new_sel = LassoController.duplicate(page, self._lasso, 24.0, 24.0)
+        self._apply_page_update(updated, lasso=new_sel)
+
+    def _delete_lasso(self) -> None:
+        page = self._current_page()
+        if page is None or self._lasso.is_empty:
+            return
+        self._undo_mgr().record_before_change(page)
+        updated = LassoController.delete(page, self._lasso)
+        self._apply_page_update(updated, lasso=LassoSelection())
+
+    def _on_request_insert_text(self, wx: float, wy: float) -> None:
+        if self._doc is None:
+            return
+        dlg = InsertTextDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.result_data is None:
+            return
+        txt, font_sp, is_bold = dlg.result_data
+        page = self._current_page()
+        if page is None:
+            return
+        self._undo_mgr().record_before_change(page)
+        ink = (
+            self._doc.template.paper_color.default_ink_argb
+            if self._tool_state.pen_tool == PenTool.HIGHLIGHTER
+            else self._tool_state.color_argb
+        )
+        tb = CanvasTextBox(
+            id=str(uuid.uuid4()),
+            text=txt,
+            x=wx,
+            y=wy,
+            width=260.0,
+            font_size_sp=font_sp,
+            color_argb=ink,
+            is_bold=is_bold,
+        )
+        updated = page.clone()
+        updated.text_boxes.append(tb)
+        self._tool_state.interaction_mode = CanvasInteractionMode.DRAW
+        self._apply_page_update(updated)
+
+    def _pick_and_insert_image(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Pilih Gambar / Foto Papan Tulis", "", "Gambar (*.png *.jpg *.jpeg *.webp *.bmp)"
+        )
+        if not path:
+            return
+        try:
+            raw = Path(path).read_bytes()
+            self._insert_image_bytes(raw)
+        except Exception as exc:
+            self._show_toast(f"Gagal memuat gambar: {exc}")
+
+    def _paste_clipboard_image(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is None:
+            return
+        qimg = cb.image()
+        if qimg.isNull():
+            return
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        qimg.save(buf, "PNG")
+        self._insert_image_bytes(bytes(buf.data()))
+
+    def _insert_image_bytes(self, raw: bytes) -> None:
+        if self._repo is None or self._doc is None:
+            return
+        page = self._current_page()
+        if page is None:
+            return
+        try:
+            sha, img_w, img_h, _dest = self._repo.save_image_asset_from_bytes(raw)
+        except Exception as exc:
+            self._show_toast(f"Format gambar tidak didukung: {exc}")
+            return
+
+        cx, cy = self.canvas.get_viewport_center_world()
+        max_w = max(180.0, min(440.0, page.width_pt * 0.65))
+        aspect = float(img_h) / max(1.0, float(img_w))
+        w = max_w
+        h = max(90.0, min(page.height_pt * 0.65, w * aspect))
+        item = CanvasImageItem(
+            id=str(uuid.uuid4()),
+            asset_sha256=sha,
+            local_rel_path=self._repo.paths.asset_rel_path(sha),
+            x=cx - w * 0.5,
+            y=cy - h * 0.5,
+            width=w,
+            height=h,
+        )
+        self._undo_mgr().record_before_change(page)
+        updated = page.clone()
+        updated.images.append(item)
+        sel = LassoSelection(image_ids={item.id})
+        sel.bounds = LassoController.compute_bounds(updated, sel)
+        self._tool_state.interaction_mode = CanvasInteractionMode.LASSO
+        self._apply_page_update(updated, lasso=sel)
+        self._show_toast("Gambar disisipkan! Geser atau ubah ukuran langsung di kanvas.")
+
+    # ------------------------------------------------------- Undo / Redo / Pages
+    def undo(self) -> None:
+        page = self._current_page()
+        if page is None:
+            return
+        restored = self._undo_mgr().undo(page)
+        if restored is not None:
+            self._apply_page_update(restored, lasso=LassoSelection())
+
+    def redo(self) -> None:
+        page = self._current_page()
+        if page is None:
+            return
+        restored = self._undo_mgr().redo(page)
+        if restored is not None:
+            self._apply_page_update(restored, lasso=LassoSelection())
+
+    def go_to_page(self, target_idx: int) -> None:
+        if self._doc is None:
+            return
+        clamped = max(0, min(len(self._doc.pages) - 1, int(target_idx)))
+        if clamped == self._current_page_idx:
+            return
+        self._current_page_idx = clamped
+        self._lasso = LassoSelection()
+        self._sync_ui_and_canvas(fit_view=True)
+        self._refresh_page_strip()
+
+    def add_new_page_after_current(self) -> None:
+        if self._doc is None or self._doc.mode == PageMode.INFINITE:
+            return
+        insert_at = max(0, min(len(self._doc.pages), self._current_page_idx + 1))
+        ref = self._current_page()
+        new_pg = NotePage(
+            index=insert_at,
+            width_pt=ref.width_pt if ref else self._doc.page_size_preset.width_pt,
+            height_pt=ref.height_pt if ref else self._doc.page_size_preset.height_pt,
+            pdf_page_index=None,
+        )
+        self._doc.pages.insert(insert_at, new_pg)
+        for i, p in enumerate(self._doc.pages):
+            p.index = i
+        self._current_page_idx = insert_at
+        self._lasso = LassoSelection()
+        self._sync_ui_and_canvas(fit_view=True)
+        self._refresh_page_strip()
+        self._schedule_autosave()
+        self._show_toast(f"Halaman {insert_at + 1} ditambahkan")
+
+    def _refresh_page_strip(self) -> None:
+        if self._doc is None:
+            return
+        self._page_list.blockSignals(True)
+        self._page_list.clear()
+        for p in self._doc.pages:
+            title = f"Slide {p.pdf_page_index + 1}" if p.pdf_page_index is not None else f"Hal {p.index + 1}"
+            cnt = p.item_count
+            label = f"{title}\n{cnt} coretan" if cnt else title
+            it = QListWidgetItem(label)
+            it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            it.setSizeHint(QSize(108, 48))
+            self._page_list.addItem(it)
+        if 0 <= self._current_page_idx < self._page_list.count():
+            self._page_list.setCurrentRow(self._current_page_idx)
+        self._page_list.blockSignals(False)
+
+    def _on_page_strip_clicked(self, row: int) -> None:
+        if row >= 0:
+            self.go_to_page(row)
+
+    # ------------------------------------------------------------ Doc Options
+    def _open_doc_options(self) -> None:
+        if self._doc is None:
+            return
+        dlg = DocumentOptionsDialog(self._doc, self)
+        dlg.template_changed.connect(self._on_template_changed)
+        dlg.export_midnight_toggled.connect(self._on_export_midnight_toggled)
+        dlg.infinite_export_changed.connect(self._on_infinite_export_changed)
+        dlg.save_now_requested.connect(self._on_manual_save_now)
+        dlg.open_pdf_requested.connect(self._on_open_exported_pdf)
+        dlg.exec()
+
+    def _on_template_changed(self, style: PaperTemplate | None, paper: PaperColor | None) -> None:
+        if self._doc is None:
+            return
+        was_dark = self._doc.template.paper_color.is_dark
+        if style is not None:
+            self._doc.template.style = style
+            self.settings.set(velvet_notes_default_template=style.value)
+        if paper is not None:
+            self._doc.template.paper_color = paper
+            self.settings.set(velvet_notes_default_paper=paper.value)
+            if paper.is_dark != was_dark:
+                base = INK_PRESETS_DARK_PAPER[:3] if paper.is_dark else INK_PRESETS_LIGHT_PAPER[:3]
+                self._quick_colors = list(dict.fromkeys(self._custom_favorites + base))[:4]
+                if self._tool_state.pen_tool != PenTool.HIGHLIGHTER:
+                    self._tool_state.color_argb = paper.default_ink_argb
+        self._sync_ui_and_canvas()
+        self._schedule_autosave()
+
+    def _on_export_midnight_toggled(self, on: bool) -> None:
+        if self._doc is None:
+            return
+        self._doc.export_midnight_as_light = bool(on)
+        self.settings.set(velvet_notes_export_light=bool(on))
+        self._schedule_autosave()
+
+    def _on_infinite_export_changed(self, mode: InfiniteExportMode) -> None:
+        if self._doc is None:
+            return
+        self._doc.infinite_export_mode = mode
+        self._schedule_autosave()
+
+    def _on_manual_save_now(self) -> None:
+        ok = self.save_now()
+        self._show_toast("Catatan disimpan & PDF diekspor!" if ok else "Gagal mengekspor PDF.")
+
+    def _on_open_exported_pdf(self) -> None:
+        self.save_now()
+        if self._doc and self._repo and self._doc.linked_pdf_rel_path:
+            p = self._repo.paths.pdf_file_for_rel_path(self._doc.linked_pdf_rel_path)
+            if p.is_file():
+                self.open_pdf_external.emit(str(p))
+
+    # ------------------------------------------------------------ Canvas Events
+    def _on_zoom_changed(self, scale: float) -> None:
+        self.btn_zoom.setText(f"{int(round(scale * 100))}%")
+        self._layout_overlays()
+
+    def _on_pdf_zoom_settled(self, scale: float) -> None:
+        page = self._current_page()
+        if page is None or self._doc is None or self._doc.mode != PageMode.PDF_ANNOTATION:
+            return
+        desired = int(round(page.width_pt * scale * 2.1))
+        bg = self._load_pdf_bg_for_current(target_width_px=desired)
+        if bg is not None:
+            self.canvas.bind_state(
+                page=page,
+                mode=self._doc.mode,
+                template=self._doc.template,
+                tool_state=self._tool_state,
+                lasso=self._lasso,
+                pdf_bg=bg,
+                assets_dir=self._repo.paths.assets_dir if self._repo else None,
+            )
+
+    def _on_auto_shape_snapped(self, shape_type: RecognizedShapeType) -> None:
+        self._show_toast(f"Auto-Shape: {shape_type.label_id}")
+
+    def _show_toast(self, msg: str) -> None:
+        self._lbl_toast.setText(msg)
+        self._toast_pill.setVisible(True)
+        self._layout_overlays()
+        self._toast_timer.start(2100)
