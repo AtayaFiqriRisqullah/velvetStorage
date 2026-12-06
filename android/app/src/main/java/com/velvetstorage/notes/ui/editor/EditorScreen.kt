@@ -6,9 +6,23 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -28,11 +42,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
@@ -42,7 +58,6 @@ import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.ContentCopy
@@ -59,13 +74,12 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.TouchApp
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.ViewSidebar
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
@@ -96,7 +110,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -111,6 +127,7 @@ import com.velvetstorage.notes.data.model.PaperColor
 import com.velvetstorage.notes.data.model.PaperTemplate
 import com.velvetstorage.notes.data.model.PenTool
 import com.velvetstorage.notes.engine.CanvasInteractionMode
+import com.velvetstorage.notes.engine.CanvasToolState
 import com.velvetstorage.notes.engine.HandwritingCanvasView
 import com.velvetstorage.notes.ui.theme.VelvetColors
 import kotlinx.coroutines.delay
@@ -125,14 +142,12 @@ fun EditorScreen(
     val context = LocalContext.current
 
     var canvasViewRef by remember { mutableStateOf<HandwritingCanvasView?>(null) }
-    var showPenSettingsPopup by remember { mutableStateOf(false) }
     var showInsertImageChoice by remember { mutableStateOf(false) }
     var showDocOptionsDialog by remember { mutableStateOf(false) }
     var showLassoRecolorDialog by remember { mutableStateOf(false) }
     var pendingTextCoords by remember { mutableStateOf<Pair<Float, Float>?>(null) }
     var pendingCameraPhotoFile by remember { mutableStateOf<File?>(null) }
 
-    // Gallery image picker
     val galleryLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent(),
     ) { uri: Uri? ->
@@ -146,7 +161,6 @@ fun EditorScreen(
         }
     }
 
-    // Whiteboard Camera photo launcher
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture(),
     ) { success ->
@@ -160,10 +174,9 @@ fun EditorScreen(
         }
     }
 
-    // Auto-dismiss transient toast banner
     LaunchedEffect(state.toastMessage) {
         if (!state.toastMessage.isNullOrBlank()) {
-            delay(2300L)
+            delay(2000L)
             viewModel.clearToast()
         }
     }
@@ -192,7 +205,7 @@ fun EditorScreen(
         val doc = state.document!!
         val page = state.currentPage!!
 
-        // 1. 95%+ Distraction-Free 120Hz Native Stylus Canvas
+        // 1. 95%+ Distraction-Free 120Hz Pure GPU Vector Canvas
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -206,6 +219,7 @@ fun EditorScreen(
                     onTwoFingerUndo = { viewModel.undo() }
                     onThreeFingerRedo = { viewModel.redo() }
                     onZoomChanged = { z -> viewModel.updateZoomPercent(z) }
+                    onZoomSettledForPdf = { z -> viewModel.onPdfZoomSettled(z) }
                     onAutoShapeSnapped = { shape -> viewModel.notifyAutoShapeSnapped(shape) }
                     canvasViewRef = this
                 }
@@ -224,116 +238,180 @@ fun EditorScreen(
             },
         )
 
-        // 2. Top Floating Collapsible Pill Toolbar (Xiaomi Notes style)
+        // 2. Smoothly Morphing Top Floating Collapsible Pill Toolbar (Fast & Calm 120Hz)
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 10.dp, start = 12.dp, end = 12.dp),
+                .padding(top = 10.dp, start = 12.dp, end = 12.dp)
+                .animateContentSize(
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow,
+                    )
+                ),
         ) {
-            if (state.toolbarCollapsed) {
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = VelvetColors.BgAbyss.copy(alpha = 0.88f),
-                    border = BorderStroke(1.dp, VelvetColors.P3RCyan.copy(alpha = 0.65f)),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+            AnimatedContent(
+                targetState = state.toolbarCollapsed,
+                transitionSpec = {
+                    (fadeIn(tween(150)) + scaleIn(initialScale = 0.94f, animationSpec = tween(180))) togetherWith
+                        (fadeOut(tween(120)) + scaleOut(targetScale = 0.94f, animationSpec = tween(140)))
+                },
+                label = "toolbarMorph",
+            ) { collapsed ->
+                if (collapsed) {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = VelvetColors.BgAbyss.copy(alpha = 0.88f),
+                        border = BorderStroke(1.dp, VelvetColors.P3RCyan.copy(alpha = 0.65f)),
+                        shadowElevation = 6.dp,
                     ) {
-                        IconButton(onClick = handleExit, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "Kembali", tint = Color.White, modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(
-                            onClick = viewModel::undo,
-                            enabled = state.canUndo,
-                            modifier = Modifier.size(34.dp),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
                         ) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.Undo,
-                                "Undo",
-                                tint = if (state.canUndo) Color.White else VelvetColors.TextMuted,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                        IconButton(
-                            onClick = viewModel::toggleToolbarCollapsed,
-                            modifier = Modifier.size(34.dp),
-                        ) {
-                            Icon(Icons.Default.ExpandMore, "Buka Toolbar", tint = VelvetColors.P3RCyan, modifier = Modifier.size(20.dp))
+                            IconButton(onClick = handleExit, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "Kembali", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                            IconButton(
+                                onClick = viewModel::undo,
+                                enabled = state.canUndo,
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Undo,
+                                    "Undo",
+                                    tint = if (state.canUndo) Color.White else VelvetColors.TextMuted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = viewModel::toggleToolbarCollapsed,
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(Icons.Default.ExpandMore, "Buka Toolbar", tint = VelvetColors.P3RCyan, modifier = Modifier.size(20.dp))
+                            }
                         }
                     }
+                } else {
+                    FloatingEditorToolbar(
+                        toolState = state.toolState,
+                        quickColors = state.quickToolbarColors,
+                        canUndo = state.canUndo,
+                        canRedo = state.canRedo,
+                        isSaving = state.isSaving,
+                        penPopoverOpen = state.showPenPopover,
+                        onBack = handleExit,
+                        onSelectPen = { tool ->
+                            if (state.toolState.interactionMode == CanvasInteractionMode.DRAW && state.toolState.penTool == tool) {
+                                viewModel.togglePenPopover()
+                            } else {
+                                viewModel.selectPenTool(tool)
+                            }
+                        },
+                        onOpenPenSettings = viewModel::togglePenPopover,
+                        onSelectLasso = { viewModel.selectInteractionMode(CanvasInteractionMode.LASSO) },
+                        onSelectText = { viewModel.selectInteractionMode(CanvasInteractionMode.TEXT_PLACE) },
+                        onInsertImage = { showInsertImageChoice = true },
+                        onSelectColor = { color ->
+                            viewModel.selectColor(color)
+                            if (state.toolState.interactionMode != CanvasInteractionMode.DRAW ||
+                                state.toolState.penTool == PenTool.ERASER_STROKE ||
+                                state.toolState.penTool == PenTool.ERASER_AREA
+                            ) {
+                                viewModel.selectPenTool(PenTool.BALLPOINT)
+                            }
+                        },
+                        onUndo = viewModel::undo,
+                        onRedo = viewModel::redo,
+                        onTogglePalmRejection = viewModel::toggleStylusOnlyDraw,
+                        onToggleAutoShape = viewModel::toggleAutoShape,
+                        onOpenDocOptions = { showDocOptionsDialog = true },
+                        onCollapse = viewModel::toggleToolbarCollapsed,
+                    )
                 }
-            } else {
-                FloatingEditorToolbar(
-                    title = doc.title,
-                    toolState = state.toolState,
-                    favoriteColors = state.favoriteColors,
-                    canUndo = state.canUndo,
-                    canRedo = state.canRedo,
-                    isSaving = state.isSaving,
-                    onBack = handleExit,
-                    onSelectPen = { tool ->
-                        if (state.toolState.interactionMode == CanvasInteractionMode.DRAW && state.toolState.penTool == tool) {
-                            showPenSettingsPopup = !showPenSettingsPopup
-                        } else {
-                            viewModel.selectPenTool(tool)
-                        }
-                    },
-                    onOpenPenSettings = { showPenSettingsPopup = !showPenSettingsPopup },
-                    onSelectLasso = { viewModel.selectInteractionMode(CanvasInteractionMode.LASSO) },
-                    onSelectText = { viewModel.selectInteractionMode(CanvasInteractionMode.TEXT_PLACE) },
-                    onInsertImage = { showInsertImageChoice = true },
-                    onSelectColor = { color ->
-                        viewModel.selectColor(color)
-                        if (state.toolState.interactionMode != CanvasInteractionMode.DRAW ||
-                            state.toolState.penTool == PenTool.ERASER_STROKE ||
-                            state.toolState.penTool == PenTool.ERASER_AREA
-                        ) {
-                            viewModel.selectPenTool(PenTool.BALLPOINT)
-                        }
-                    },
-                    onUndo = viewModel::undo,
-                    onRedo = viewModel::redo,
-                    onTogglePalmRejection = viewModel::toggleStylusOnlyDraw,
-                    onToggleAutoShape = viewModel::toggleAutoShape,
-                    onOpenDocOptions = { showDocOptionsDialog = true },
-                    onCollapse = viewModel::toggleToolbarCollapsed,
+            }
+        }
+
+        // 3. Fluid Pen Tools + Full HSV Color Picker Popover
+        AnimatedVisibility(
+            visible = state.showPenPopover && !state.toolbarCollapsed,
+            enter = fadeIn(tween(150)) +
+                scaleIn(
+                    initialScale = 0.92f,
+                    transformOrigin = TransformOrigin(0.5f, 0f),
+                    animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
+                ) +
+                slideInVertically(initialOffsetY = { -16 }),
+            exit = fadeOut(tween(110)) +
+                scaleOut(targetScale = 0.94f, transformOrigin = TransformOrigin(0.5f, 0f)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 68.dp, start = 16.dp, end = 16.dp),
+        ) {
+            PenAndColorPopover(
+                toolState = state.toolState,
+                isDarkPaper = doc.template.paperColor.isDark,
+                customFavorites = state.customFavoriteColors,
+                onSelectTool = viewModel::selectPenTool,
+                onSelectColor = viewModel::selectColor,
+                onWidthChange = viewModel::updateStrokeWidth,
+                onOpacityChange = viewModel::updateOpacity,
+                onPinFavoriteColor = viewModel::pinFavoriteColor,
+                onRemoveFavoriteColor = viewModel::removeFavoriteColor,
+                onToggleHighlighterStraight = viewModel::toggleHighlighterAutoStraight,
+                onDismiss = { viewModel.setPenPopoverVisible(false) },
+            )
+        }
+
+        // 4. Live Temporary Stylus Hold Badge (e.g., while holding Xiaomi Smart Pen PageUp!)
+        AnimatedVisibility(
+            visible = !state.temporaryHoldBadge.isNullOrBlank(),
+            enter = fadeIn(tween(100)) + slideInVertically(initialOffsetY = { -20 }),
+            exit = fadeOut(tween(100)) + slideOutVertically(targetOffsetY = { -20 }),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(top = 68.dp, end = 16.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = VelvetColors.P3RCrimson.copy(alpha = 0.94f),
+                shadowElevation = 6.dp,
+            ) {
+                Text(
+                    text = state.temporaryHoldBadge.orEmpty(),
+                    color = Color.White,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                 )
             }
         }
 
-        // 3. Pen / Color / Width Popover Card right below the Floating Pill
+        // 5. Smoothly Sliding Right-Side Page Navigator Strip
         AnimatedVisibility(
-            visible = showPenSettingsPopup && !state.toolbarCollapsed,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            visible = doc.mode != PageMode.INFINITE && state.showPageStrip,
+            enter = slideInHorizontally(
+                initialOffsetX = { it },
+                animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
+            ) + fadeIn(tween(140)),
+            exit = slideOutHorizontally(
+                targetOffsetX = { it },
+                animationSpec = tween(160),
+            ) + fadeOut(tween(120)),
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 74.dp, start = 16.dp, end = 16.dp),
+                .align(Alignment.CenterEnd)
+                .width(128.dp)
+                .fillMaxHeight(0.68f),
         ) {
-            PenSettingsPopover(
-                toolState = state.toolState,
-                isDarkPaper = doc.template.paperColor.isDark,
-                onSelectTool = { viewModel.selectPenTool(it) },
-                onSelectColor = { viewModel.selectColor(it) },
-                onWidthChange = { viewModel.updateStrokeWidth(it) },
-                onToggleHighlighterStraight = viewModel::toggleHighlighterAutoStraight,
-                onDismiss = { showPenSettingsPopup = false },
-            )
-        }
-
-        // 4. Collapsible Right-Side Page Navigator Strip (for Paged & PDF Lecture Decks)
-        if (doc.mode != PageMode.INFINITE && state.showPageStrip) {
             Surface(
-                color = VelvetColors.BgAbyss.copy(alpha = 0.92f),
+                color = VelvetColors.BgAbyss.copy(alpha = 0.93f),
                 border = BorderStroke(1.dp, VelvetColors.BorderSubtle),
                 shape = RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp),
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .width(126.dp)
-                    .fillMaxHeight(0.68f),
+                shadowElevation = 8.dp,
+                modifier = Modifier.fillMaxSize(),
             ) {
                 Column(modifier = Modifier.padding(10.dp)) {
                     Row(
@@ -353,10 +431,14 @@ fun EditorScreen(
                     ) {
                         items(doc.pages, key = { it.index }) { p ->
                             val selected = p.index == state.currentPageIndex
+                            val bg by animateColorAsState(
+                                if (selected) VelvetColors.BgSelected else VelvetColors.BgPanel,
+                                label = "pageBg",
+                            )
                             Surface(
                                 onClick = { viewModel.goToPage(p.index) },
                                 shape = RoundedCornerShape(10.dp),
-                                color = if (selected) VelvetColors.BgSelected else VelvetColors.BgPanel,
+                                color = bg,
                                 border = BorderStroke(
                                     width = if (selected) 2.dp else 1.dp,
                                     color = if (selected) VelvetColors.P3RCyan else VelvetColors.BorderSubtle,
@@ -403,11 +485,14 @@ fun EditorScreen(
             }
         }
 
-        // 5. Lasso Floating Action Strip when items are selected
+        // 6. Smoothly Sliding Lasso Floating Action Strip
         AnimatedVisibility(
             visible = !state.lassoSelection.isEmpty,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = slideInVertically(
+                initialOffsetY = { it / 2 },
+                animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
+            ) + fadeIn(tween(140)),
+            exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(tween(110)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 72.dp, start = 16.dp, end = 16.dp),
@@ -416,6 +501,7 @@ fun EditorScreen(
                 shape = RoundedCornerShape(24.dp),
                 color = VelvetColors.BgAbyss.copy(alpha = 0.94f),
                 border = BorderStroke(1.2.dp, VelvetColors.P3RCyan),
+                shadowElevation = 8.dp,
             ) {
                 Row(
                     modifier = Modifier
@@ -456,7 +542,7 @@ fun EditorScreen(
             }
         }
 
-        // 6. Bottom-Right Page / Zoom Navigator Pill
+        // 7. Bottom-Right Page / Zoom Navigator Pill
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = VelvetColors.BgAbyss.copy(alpha = 0.88f),
@@ -539,11 +625,11 @@ fun EditorScreen(
             }
         }
 
-        // 7. Transient Feedback Pill (Auto-Shape snap, Palm Rejection toggle, Save status)
+        // 8. Smooth Shortcut & Status Feedback Pill
         AnimatedVisibility(
             visible = !state.toastMessage.isNullOrBlank(),
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = slideInVertically(initialOffsetY = { 24 }) + fadeIn(tween(140)),
+            exit = slideOutVertically(targetOffsetY = { 24 }) + fadeOut(tween(120)),
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .padding(16.dp),
@@ -552,6 +638,7 @@ fun EditorScreen(
                 shape = RoundedCornerShape(16.dp),
                 color = VelvetColors.BgPanel.copy(alpha = 0.95f),
                 border = BorderStroke(1.dp, VelvetColors.P3RCyan),
+                shadowElevation = 6.dp,
             ) {
                 Text(
                     text = state.toastMessage.orEmpty(),
@@ -564,7 +651,6 @@ fun EditorScreen(
         }
     }
 
-    // Dialog: Insert Typed Text Box
     pendingTextCoords?.let { (wx, wy) ->
         InsertTextDialog(
             onDismiss = { pendingTextCoords = null },
@@ -575,7 +661,6 @@ fun EditorScreen(
         )
     }
 
-    // Dialog: Insert Whiteboard Camera Photo vs Gallery Image
     if (showInsertImageChoice) {
         AlertDialog(
             onDismissRequest = { showInsertImageChoice = false },
@@ -647,14 +732,13 @@ fun EditorScreen(
         )
     }
 
-    // Dialog: Lasso Recolor Swatches
     if (showLassoRecolorDialog) {
         val doc = state.document
-        val palette = if (doc?.template?.paperColor?.isDark == true) {
+        val palette = (state.customFavoriteColors + if (doc?.template?.paperColor?.isDark == true) {
             VelvetColors.InkPresetsDarkPaper
         } else {
             VelvetColors.InkPresetsLightPaper
-        }
+        }).distinct()
         AlertDialog(
             onDismissRequest = { showLassoRecolorDialog = false },
             containerColor = VelvetColors.BgPanel,
@@ -688,7 +772,6 @@ fun EditorScreen(
         )
     }
 
-    // Dialog: Document Template, Paper Color, Export & Drive Sync
     if (showDocOptionsDialog && state.document != null) {
         val doc = state.document!!
         DocumentOptionsDialog(
@@ -729,12 +812,12 @@ fun EditorScreen(
 
 @Composable
 private fun FloatingEditorToolbar(
-    title: String,
-    toolState: com.velvetstorage.notes.engine.CanvasToolState,
-    favoriteColors: List<Int>,
+    toolState: CanvasToolState,
+    quickColors: List<Int>,
     canUndo: Boolean,
     canRedo: Boolean,
     isSaving: Boolean,
+    penPopoverOpen: Boolean,
     onBack: () -> Unit,
     onSelectPen: (PenTool) -> Unit,
     onOpenPenSettings: () -> Unit,
@@ -766,7 +849,6 @@ private fun FloatingEditorToolbar(
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, "Kembali & Simpan", tint = Color.White, modifier = Modifier.size(20.dp))
             }
 
-            // Pen Tools
             val isDraw = toolState.interactionMode == CanvasInteractionMode.DRAW
             val isPenActive = isDraw && toolState.penTool in listOf(PenTool.BALLPOINT, PenTool.FOUNTAIN, PenTool.PENCIL)
             ToolbarIconToggle(
@@ -820,13 +902,16 @@ private fun FloatingEditorToolbar(
 
             VerticalPillDivider()
 
-            // 3 Quick Favorite Ink Color Swatches + Tune/Palette
-            favoriteColors.forEach { argb ->
-                val isSelected = toolState.colorArgb == argb && isDraw && toolState.penTool != PenTool.HIGHLIGHTER
+            // Quick Favorite Ink Swatches + Full HSV Color Picker Trigger
+            quickColors.forEach { argb ->
+                val isSelected = (toolState.colorArgb and 0x00FFFFFF) == (argb and 0x00FFFFFF) &&
+                    isDraw && toolState.penTool != PenTool.HIGHLIGHTER
+                val swatchScale by animateFloatAsState(if (isSelected) 1.15f else 1.0f, label = "swatchScale")
                 Box(
                     modifier = Modifier
                         .padding(horizontal = 2.dp)
                         .size(24.dp)
+                        .scale(swatchScale)
                         .clip(CircleShape)
                         .background(Color(argb))
                         .border(
@@ -837,13 +922,15 @@ private fun FloatingEditorToolbar(
                         .clickable { onSelectColor(argb) },
                 )
             }
-            IconButton(onClick = onOpenPenSettings, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Tune, "Atur Pena & Warna", tint = VelvetColors.P3RAqua, modifier = Modifier.size(18.dp))
-            }
+            ToolbarIconToggle(
+                icon = Icons.Default.Palette,
+                label = "Color Picker & Pena",
+                active = penPopoverOpen,
+                onClick = onOpenPenSettings,
+            )
 
             VerticalPillDivider()
 
-            // Undo & Redo
             IconButton(onClick = onUndo, enabled = canUndo, modifier = Modifier.size(34.dp)) {
                 Icon(
                     Icons.AutoMirrored.Filled.Undo,
@@ -863,7 +950,6 @@ private fun FloatingEditorToolbar(
 
             VerticalPillDivider()
 
-            // Quick Palm Rejection (Stylus Only) & Auto-Shape Toggles
             ToolbarIconToggle(
                 icon = if (toolState.stylusOnlyDraw) Icons.Default.Draw else Icons.Default.TouchApp,
                 label = if (toolState.stylusOnlyDraw) "Stylus Only" else "Touch+Stylus",
@@ -877,7 +963,6 @@ private fun FloatingEditorToolbar(
                 onClick = onToggleAutoShape,
             )
 
-            // Document Options (Template, Paper Color, Share PDF, Sync Now)
             IconButton(onClick = onOpenDocOptions, modifier = Modifier.size(34.dp)) {
                 if (isSaving) {
                     CircularProgressIndicator(
@@ -903,17 +988,32 @@ private fun ToolbarIconToggle(
     active: Boolean,
     onClick: () -> Unit,
 ) {
+    val bg by animateColorAsState(
+        targetValue = if (active) VelvetColors.P3RCyan else Color.Transparent,
+        animationSpec = tween(140),
+        label = "toolBg",
+    )
+    val tint by animateColorAsState(
+        targetValue = if (active) VelvetColors.P3RNavy else Color.White,
+        animationSpec = tween(140),
+        label = "toolTint",
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (active) 1.06f else 1.0f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+        label = "toolScale",
+    )
     Surface(
         onClick = onClick,
         shape = CircleShape,
-        color = if (active) VelvetColors.P3RCyan else Color.Transparent,
-        modifier = Modifier.size(36.dp),
+        color = bg,
+        modifier = Modifier.size(36.dp).scale(scale),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                tint = if (active) VelvetColors.P3RNavy else Color.White,
+                tint = tint,
                 modifier = Modifier.size(19.dp),
             )
         }
@@ -932,27 +1032,33 @@ private fun VerticalPillDivider() {
 }
 
 @Composable
-private fun PenSettingsPopover(
-    toolState: com.velvetstorage.notes.engine.CanvasToolState,
+private fun PenAndColorPopover(
+    toolState: CanvasToolState,
     isDarkPaper: Boolean,
+    customFavorites: List<Int>,
     onSelectTool: (PenTool) -> Unit,
     onSelectColor: (Int) -> Unit,
     onWidthChange: (Float) -> Unit,
+    onOpacityChange: (Float) -> Unit,
+    onPinFavoriteColor: (Int) -> Unit,
+    onRemoveFavoriteColor: (Int) -> Unit,
     onToggleHighlighterStraight: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
         color = VelvetColors.BgPanel.copy(alpha = 0.97f),
-        border = BorderStroke(1.dp, VelvetColors.P3RCyan.copy(alpha = 0.7f)),
-        shadowElevation = 10.dp,
-        modifier = Modifier.fillMaxWidth(0.92f),
+        border = BorderStroke(1.dp, VelvetColors.P3RCyan.copy(alpha = 0.72f)),
+        shadowElevation = 12.dp,
+        modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(0.94f),
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // 5 Pen & 2 Eraser Tool Chips
+            // 1. 5 Pen & 2 Eraser Tool Chips
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -966,7 +1072,7 @@ private fun PenSettingsPopover(
                 }
             }
 
-            // Stroke / Eraser Width Slider
+            // 2. Stroke / Eraser Width Slider
             val (sliderVal, sliderRange, unitLabel) = when (toolState.penTool) {
                 PenTool.HIGHLIGHTER -> Triple(toolState.highlighterWidth, 6f..42f, "Lebar Stabilo")
                 PenTool.ERASER_STROKE, PenTool.ERASER_AREA -> Triple(toolState.eraserRadius, 6f..48f, "Ukuran Penghapus")
@@ -987,38 +1093,29 @@ private fun PenSettingsPopover(
                         thumbColor = VelvetColors.P3RCyan,
                         activeTrackColor = VelvetColors.P3RCyan,
                     ),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).height(28.dp),
                 )
             }
 
-            // Color Palette (for Ink or Highlighter)
+            // 3. Full Interactive HSV Color Picker (for all Ink & Highlighter tools)
             if (toolState.penTool != PenTool.ERASER_STROKE && toolState.penTool != PenTool.ERASER_AREA) {
-                val swatches = when {
+                val presets = when {
                     toolState.penTool == PenTool.HIGHLIGHTER -> VelvetColors.HighlighterPresets
                     isDarkPaper -> VelvetColors.InkPresetsDarkPaper
                     else -> VelvetColors.InkPresetsLightPaper
                 }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                ) {
-                    swatches.forEach { argb ->
-                        val active = toolState.colorArgb == argb
-                        Box(
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .background(Color(argb))
-                                .border(
-                                    width = if (active) 3.dp else 1.dp,
-                                    color = if (active) VelvetColors.P3RCyan else Color.White.copy(alpha = 0.5f),
-                                    shape = CircleShape,
-                                )
-                                .clickable { onSelectColor(argb) },
-                        )
-                    }
-                }
+                val isHl = toolState.penTool == PenTool.HIGHLIGHTER
+                HsvPenColorPicker(
+                    selectedColorArgb = toolState.colorArgb,
+                    opacity = if (isHl) toolState.highlighterOpacity else toolState.inkOpacity,
+                    opacityRange = if (isHl) 0.14f..0.70f else 0.20f..1.0f,
+                    presetColors = presets,
+                    customFavorites = customFavorites,
+                    onColorSelected = onSelectColor,
+                    onOpacityChanged = onOpacityChange,
+                    onPinFavoriteColor = onPinFavoriteColor,
+                    onRemoveFavoriteColor = onRemoveFavoriteColor,
+                )
             }
 
             if (toolState.penTool == PenTool.HIGHLIGHTER) {

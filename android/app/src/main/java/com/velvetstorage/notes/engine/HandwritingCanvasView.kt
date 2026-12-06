@@ -7,7 +7,6 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -42,6 +41,7 @@ data class CanvasToolState(
     val penTool: PenTool = PenTool.BALLPOINT,
     val colorArgb: Int = 0xFF102A43.toInt(),
     val strokeWidth: Float = 2.8f,
+    val inkOpacity: Float = 1.0f,
     val highlighterWidth: Float = 16f,
     val highlighterOpacity: Float = 0.34f,
     val eraserRadius: Float = 16f,
@@ -52,13 +52,15 @@ data class CanvasToolState(
 )
 
 /**
- * Low-latency 120Hz handwriting & PDF annotation View designed for Android tablets + stylus:
- * - Native palm rejection (`TOOL_TYPE_STYLUS` draws; `TOOL_TYPE_FINGER` pans/pinch-zooms)
- * - Automatic stylus tail eraser support (`TOOL_TYPE_ERASER`)
- * - 2-finger quick tap = Undo, 3-finger quick tap = Redo
- * - Historical `MotionEvent` sampling + pressure + tilt
- * - Hold-to-snap Auto-Shape (~400ms dwell) with haptic snap feedback
- * - Offscreen static layer bitmap caching for silky active-stroke rendering
+ * Pure GPU-vector 120Hz handwriting & PDF annotation View designed for Android tablets + stylus:
+ * - Zero pixelation in Paper Mode (`PAGED`), Infinite Canvas (`INFINITE`), AND `PDF_ANNOTATION`:
+ *   paper templates, strokes, and text render directly as hardware-accelerated vectors at native
+ *   display resolution × zoom scale, accelerated with fast viewport culling & Bézier Path caching.
+ * - Dynamic Hi-Res PDF background re-render callback when zooming into lecture slides.
+ * - Native palm rejection (`TOOL_TYPE_STYLUS` draws; `TOOL_TYPE_FINGER` pans/pinch-zooms;
+ *   `TOOL_TYPE_ERASER` automatically erases).
+ * - 2-finger quick tap = Undo, 3-finger quick tap = Redo.
+ * - Historical `MotionEvent` sampling + pressure + tilt + Hold-to-Snap Auto-Shape (~400ms).
  */
 @SuppressLint("ViewConstructor")
 class HandwritingCanvasView(context: Context) : View(context) {
@@ -85,6 +87,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     var onTwoFingerUndo: (() -> Unit)? = null
     var onThreeFingerRedo: (() -> Unit)? = null
     var onZoomChanged: ((Float) -> Unit)? = null
+    var onZoomSettledForPdf: ((Float) -> Unit)? = null
     var onAutoShapeSnapped: ((RecognizedShapeType) -> Unit)? = null
 
     // World -> Screen transform
@@ -103,6 +106,13 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var dwellAnchorX = 0f
     private var dwellAnchorY = 0f
     private val holdSnapRunnable = Runnable { performHoldToSnap() }
+
+    // Debounced hi-res PDF re-render on zoom settle
+    private val pdfZoomSettleRunnable = Runnable {
+        if (pageMode == PageMode.PDF_ANNOTATION) {
+            onZoomSettledForPdf?.invoke(zoomScale)
+        }
+    }
 
     // Eraser gesture state
     private var isErasing = false
@@ -130,11 +140,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var multiTapAnchorX = 0f
     private var multiTapAnchorY = 0f
 
-    // Offscreen static cache (for PAGED / PDF_ANNOTATION pages)
-    private var cachedStaticBitmap: Bitmap? = null
-    private var cachedStaticCanvas: Canvas? = null
-    private var cachedStaticScale = 0f
-    private var staticCacheDirty = true
+    // Pure GPU Vector cache (stroke bounds + Bézier paths — never pixelates!)
+    private val strokeRenderCache = StrokeRenderCache()
 
     // Cached decoded image assets
     private val assetBitmapCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
@@ -143,6 +150,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     // Reusable UI overlay paints
     private val backdropPaint = Paint().apply { style = Paint.Style.FILL }
+    private val pdfBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val pageShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(95, 2, 11, 31)
         style = Paint.Style.FILL
@@ -174,6 +182,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         strokeWidth = 1.8f
     }
     private val tempRect = RectF()
+    private val visibleWorldRect = RectF()
     private val tempPath = Path()
 
     private val scaleDetector = ScaleGestureDetector(
@@ -181,17 +190,17 @@ class HandwritingCanvasView(context: Context) : View(context) {
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 val prevZoom = zoomScale
-                val nextZoom = (zoomScale * detector.scaleFactor).coerceIn(0.35f, 5.5f)
+                val nextZoom = (zoomScale * detector.scaleFactor).coerceIn(0.35f, 6.0f)
                 if (nextZoom == prevZoom) return false
                 val focusX = detector.focusX
                 val focusY = detector.focusY
-                // Keep world coordinate under pinch focus stationary
                 val worldX = (focusX - panX) / prevZoom
                 val worldY = (focusY - panY) / prevZoom
                 zoomScale = nextZoom
                 panX = focusX - worldX * zoomScale
                 panY = focusY - worldY * zoomScale
                 onZoomChanged?.invoke(zoomScale)
+                schedulePdfZoomRefresh()
                 invalidate()
                 return true
             }
@@ -216,9 +225,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
             page.widthPt != newPage.widthPt ||
             page.heightPt != newPage.heightPt ||
             pageMode != newMode
-        val contentChanged = page != newPage ||
-            templateConfig != newTemplate ||
-            pdfBackgroundBitmap !== newPdfBitmap
+
+        if (pageChanged) {
+            strokeRenderCache.clear()
+        } else if (page.strokes !== newPage.strokes) {
+            strokeRenderCache.pruneTo(newPage.strokes.mapTo(HashSet(newPage.strokes.size)) { it.id })
+        }
 
         page = newPage
         pageMode = newMode
@@ -228,9 +240,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         pdfBackgroundBitmap = newPdfBitmap
         assetsDir = newAssetsDir
 
-        if (contentChanged) {
-            staticCacheDirty = true
-        }
         if (pageChanged && width > 0 && height > 0) {
             fitPageToView()
         }
@@ -254,6 +263,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
         hasInitializedViewport = true
         onZoomChanged?.invoke(zoomScale)
+        schedulePdfZoomRefresh()
         invalidate()
     }
 
@@ -291,9 +301,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         removeCallbacks(holdSnapRunnable)
-        cachedStaticBitmap?.recycle()
-        cachedStaticBitmap = null
-        cachedStaticCanvas = null
+        removeCallbacks(pdfZoomSettleRunnable)
+        strokeRenderCache.clear()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -307,6 +316,15 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), backdropPaint)
 
+        // Compute visible world rectangle once per frame for fast stroke culling
+        val padWorld = 48f / zoomScale
+        visibleWorldRect.set(
+            -panX / zoomScale - padWorld,
+            -panY / zoomScale - padWorld,
+            (width - panX) / zoomScale + padWorld,
+            (height - panY) / zoomScale + padWorld,
+        )
+
         canvas.save()
         canvas.translate(panX, panY)
         canvas.scale(zoomScale, zoomScale)
@@ -314,12 +332,19 @@ class HandwritingCanvasView(context: Context) : View(context) {
         if (pageMode == PageMode.INFINITE) {
             drawInfiniteWorld(canvas)
         } else {
-            drawBoundedPage(canvas)
+            drawBoundedPageVector(canvas)
         }
 
         // Draw live active stroke directly on top for minimum stylus latency
         activeStroke?.let { live ->
-            BrushRenderer.drawStroke(canvas, live)
+            if (pageMode != PageMode.INFINITE) {
+                canvas.save()
+                canvas.clipRect(0f, 0f, page.widthPt, page.heightPt)
+                BrushRenderer.drawStroke(canvas, live)
+                canvas.restore()
+            } else {
+                BrushRenderer.drawStroke(canvas, live)
+            }
         }
 
         // Draw active lasso freehand loop
@@ -352,15 +377,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     private fun drawInfiniteWorld(canvas: Canvas) {
-        val left = -panX / zoomScale - 64f
-        val top = -panY / zoomScale - 64f
-        val right = (width - panX) / zoomScale + 64f
-        val bottom = (height - panY) / zoomScale + 64f
-        tempRect.set(left, top, right, bottom)
-
         TemplateRenderer.drawInfiniteBackground(
             canvas = canvas,
-            worldBounds = tempRect,
+            worldBounds = visibleWorldRect,
             config = templateConfig,
         )
         BrushRenderer.drawPageContents(
@@ -368,10 +387,16 @@ class HandwritingCanvasView(context: Context) : View(context) {
             page = page,
             assetsDir = assetsDir,
             bitmapResolver = ::resolveCachedAssetBitmap,
+            visibleWorldRect = visibleWorldRect,
+            renderCache = strokeRenderCache,
         )
     }
 
-    private fun drawBoundedPage(canvas: Canvas) {
+    /**
+     * Renders bounded Paper Mode (`PAGED`) and `PDF_ANNOTATION` pages directly via hardware-accelerated
+     * GPU vectors — eliminating bitmap raster pixelation at all zoom levels (up to 600%)!
+     */
+    private fun drawBoundedPageVector(canvas: Canvas) {
         val w = page.widthPt
         val h = page.heightPt
 
@@ -380,67 +405,37 @@ class HandwritingCanvasView(context: Context) : View(context) {
         tempRect.set(shadowOff, shadowOff, w + shadowOff, h + shadowOff)
         canvas.drawRoundRect(tempRect, 4f / zoomScale, 4f / zoomScale, pageShadowPaint)
 
-        // Ensure static page cache bitmap is up to date (2x crisp oversampling capped safely)
-        val cacheBmp = ensureStaticPageCache()
-        if (cacheBmp != null) {
-            tempRect.set(0f, 0f, w, h)
-            canvas.drawBitmap(cacheBmp, null, tempRect, null)
-        } else {
-            drawBoundedPageDirect(canvas)
-        }
+        // Clip cleanly to page bounds and render paper/PDF + crisp GPU vector strokes
+        canvas.save()
+        canvas.clipRect(0f, 0f, w, h)
 
-        // Subtle crisp page border
-        pageBorderPaint.strokeWidth = 1.0f / zoomScale
-        canvas.drawRect(0f, 0f, w, h, pageBorderPaint)
-    }
-
-    private fun ensureStaticPageCache(): Bitmap? {
-        val wPt = page.widthPt.coerceAtLeast(100f)
-        val hPt = page.heightPt.coerceAtLeast(100f)
-        val maxDim = 2200f
-        val scale = min(2.0f, min(maxDim / wPt, maxDim / hPt)).coerceIn(0.8f, 2.0f)
-        val targetW = (wPt * scale).toInt().coerceAtLeast(100)
-        val targetH = (hPt * scale).toInt().coerceAtLeast(100)
-
-        var bmp = cachedStaticBitmap
-        if (bmp == null || bmp.isRecycled || bmp.width != targetW || bmp.height != targetH) {
-            bmp?.recycle()
-            bmp = runCatching {
-                Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-            }.getOrNull() ?: return null
-            cachedStaticBitmap = bmp
-            cachedStaticCanvas = Canvas(bmp)
-            cachedStaticScale = scale
-            staticCacheDirty = true
-        }
-
-        if (staticCacheDirty) {
-            val c = cachedStaticCanvas ?: return null
-            c.save()
-            c.scale(cachedStaticScale, cachedStaticScale)
-            drawBoundedPageDirect(c)
-            c.restore()
-            staticCacheDirty = false
-        }
-        return bmp
-    }
-
-    private fun drawBoundedPageDirect(canvas: Canvas) {
-        val w = page.widthPt
-        val h = page.heightPt
         val pdfBmp = pdfBackgroundBitmap
         if (pageMode == PageMode.PDF_ANNOTATION && pdfBmp != null && !pdfBmp.isRecycled) {
             tempRect.set(0f, 0f, w, h)
-            canvas.drawBitmap(pdfBmp, null, tempRect, null)
+            canvas.drawBitmap(pdfBmp, null, tempRect, pdfBitmapPaint)
         } else {
             TemplateRenderer.drawPageBackground(canvas, w, h, templateConfig)
         }
+
         BrushRenderer.drawPageContents(
             canvas = canvas,
             page = page,
             assetsDir = assetsDir,
             bitmapResolver = ::resolveCachedAssetBitmap,
+            visibleWorldRect = visibleWorldRect,
+            renderCache = strokeRenderCache,
         )
+        canvas.restore()
+
+        // Crisp hairline page frame
+        pageBorderPaint.strokeWidth = 1.0f / zoomScale
+        canvas.drawRect(0f, 0f, w, h, pageBorderPaint)
+    }
+
+    private fun schedulePdfZoomRefresh() {
+        if (pageMode != PageMode.PDF_ANNOTATION) return
+        removeCallbacks(pdfZoomSettleRunnable)
+        postDelayed(pdfZoomSettleRunnable, 220L)
     }
 
     private fun resolveCachedAssetBitmap(item: CanvasImageItem): Bitmap? {
@@ -466,20 +461,14 @@ class HandwritingCanvasView(context: Context) : View(context) {
             primaryToolType == MotionEvent.TOOL_TYPE_ERASER
         val isStylusTailEraser = primaryToolType == MotionEvent.TOOL_TYPE_ERASER
 
-        // Track 2-finger tap (Undo) & 3-finger tap (Redo) on finger touches
         if (!isStylus && toolState.multiFingerUndoRedo) {
             handleMultiFingerTapTracker(event)
         }
 
-        // Pinch-to-zoom is always handled by fingers (never interferes with stylus)
         if (!isStylus && (pointerCount >= 2 || toolState.stylusOnlyDraw || toolState.interactionMode == CanvasInteractionMode.HAND_PAN)) {
             scaleDetector.onTouchEvent(event)
         }
 
-        // Palm rejection & Navigation routing:
-        // - If finger + multi-touch -> always pan/zoom (and cancel accidental in-flight finger stroke)
-        // - If finger + stylusOnlyDraw == true -> always pan/zoom, NEVER draw!
-        // - If interactionMode == HAND_PAN -> always pan/zoom
         val shouldNavigateOnly =
             toolState.interactionMode == CanvasInteractionMode.HAND_PAN ||
                 (!isStylus && pointerCount >= 2) ||
@@ -490,7 +479,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
             return handlePanTouch(event)
         }
 
-        // Text placement mode: single tap opens typed text box dialog at that world location
         if (toolState.interactionMode == CanvasInteractionMode.TEXT_PLACE) {
             if (actionMasked == MotionEvent.ACTION_UP) {
                 val (wx, wy) = screenToWorld(event.x, event.y)
@@ -499,18 +487,15 @@ class HandwritingCanvasView(context: Context) : View(context) {
             return true
         }
 
-        // Lasso Select mode
         if (toolState.interactionMode == CanvasInteractionMode.LASSO) {
             return handleLassoTouch(event)
         }
 
-        // Eraser mode (either selected tool or physical stylus tail eraser!)
         val effectiveTool = if (isStylusTailEraser) PenTool.ERASER_STROKE else toolState.penTool
         if (effectiveTool == PenTool.ERASER_STROKE || effectiveTool == PenTool.ERASER_AREA) {
             return handleEraserTouch(event, effectiveTool)
         }
 
-        // Active Ink Drawing (Ballpoint, Fountain, Pencil, Highlighter)
         return handleDrawingTouch(event, effectiveTool, isStylus)
     }
 
@@ -569,7 +554,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 lastPanScreenY = cy
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                // Re-anchor remaining fingers smoothly so canvas doesn't jump
                 val remaining = focalExcluding(event, event.actionIndex)
                 lastPanScreenX = remaining.first
                 lastPanScreenY = remaining.second
@@ -601,7 +585,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 activeStrokePoints = mutableListOf(StrokePoint(wx, wy, pressure, tilt, 0))
 
                 val width = if (tool == PenTool.HIGHLIGHTER) toolState.highlighterWidth else toolState.strokeWidth
-                val opacity = if (tool == PenTool.HIGHLIGHTER) toolState.highlighterOpacity else 1.0f
+                val opacity = if (tool == PenTool.HIGHLIGHTER) toolState.highlighterOpacity else toolState.inkOpacity
                 activeStroke = VectorStroke(
                     id = UUID.randomUUID().toString(),
                     tool = tool,
@@ -616,7 +600,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
             MotionEvent.ACTION_MOVE -> {
                 val live = activeStroke ?: return true
-                // Consume all historical stylus samples (120Hz/240Hz Xiaomi Smart Pen!)
                 val histSize = event.historySize
                 for (h in 0 until histSize) {
                     val (hx, hy) = screenToWorld(event.getHistoricalX(0, h), event.getHistoricalY(0, h))
@@ -648,7 +631,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 removeCallbacks(holdSnapRunnable)
                 var committed = activeStroke
                 if (committed != null && committed.points.isNotEmpty()) {
-                    // Optional Highlighter Auto-Straight Line for clean PDF lecture highlighting
                     if (committed.tool == PenTool.HIGHLIGHTER &&
                         toolState.highlighterAutoStraight &&
                         !committed.isAutoShape &&
@@ -741,7 +723,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
             val shouldRecordUndo = !eraserUndoPushedForGesture
             eraserUndoPushedForGesture = true
             page = updated
-            staticCacheDirty = true
             onPageMutated?.invoke(updated, shouldRecordUndo)
         }
     }
@@ -753,13 +734,11 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 parent?.requestDisallowInterceptTouchEvent(true)
                 val existingBounds = lassoSelection.bounds
                 if (!lassoSelection.isEmpty && existingBounds != null && existingBounds.contains(wx, wy, padding = 18f)) {
-                    // Drag inside existing selection -> smoothly move selected strokes/text/images
                     isDraggingSelection = true
                     dragUndoPushedForGesture = false
                     lastDragWorldX = wx
                     lastDragWorldY = wy
                 } else {
-                    // Start a fresh lasso polygon loop
                     isDrawingLasso = true
                     lassoPolygon.clear()
                     lassoPolygon.add(StrokePoint(wx, wy))
@@ -781,7 +760,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         dragUndoPushedForGesture = true
                         page = updatedPage
                         lassoSelection = updatedSelection
-                        staticCacheDirty = true
                         onPageMutated?.invoke(updatedPage, shouldRecordUndo)
                         onLassoSelectionChanged?.invoke(updatedSelection)
                         lastDragWorldX = wx

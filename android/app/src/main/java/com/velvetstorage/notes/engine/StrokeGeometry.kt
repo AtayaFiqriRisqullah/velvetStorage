@@ -123,6 +123,36 @@ object StrokeGeometry {
         )
     }
 
+    fun computeStrokeBounds(stroke: VectorStroke): SelectionBounds? {
+        val pts = stroke.points
+        if (pts.isEmpty()) return null
+        val pad = stroke.baseWidth * 1.6f + 2f
+        var left = Float.POSITIVE_INFINITY
+        var top = Float.POSITIVE_INFINITY
+        var right = Float.NEGATIVE_INFINITY
+        var bottom = Float.NEGATIVE_INFINITY
+        for (p in pts) {
+            if (p.x < left) left = p.x
+            if (p.y < top) top = p.y
+            if (p.x > right) right = p.x
+            if (p.y > bottom) bottom = p.y
+        }
+        return SelectionBounds(left - pad, top - pad, right + pad, bottom + pad)
+    }
+
+    fun boundsIntersect(
+        bounds: SelectionBounds,
+        viewLeft: Float,
+        viewTop: Float,
+        viewRight: Float,
+        viewBottom: Float,
+    ): Boolean {
+        return bounds.right >= viewLeft &&
+            bounds.left <= viewRight &&
+            bounds.bottom >= viewTop &&
+            bounds.top <= viewBottom
+    }
+
     /**
      * When a user writes on Midnight Dark paper using white/ice-cyan ink and exports to a
      * light printable PDF, remaps very bright near-white ink to crisp dark navy so it stays readable.

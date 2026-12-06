@@ -23,6 +23,8 @@ import com.velvetstorage.notes.engine.LassoController
 import com.velvetstorage.notes.engine.LassoSelection
 import com.velvetstorage.notes.engine.PdfEngine
 import com.velvetstorage.notes.engine.RecognizedShapeType
+import com.velvetstorage.notes.engine.StylusShortcutAction
+import com.velvetstorage.notes.engine.StylusShortcutEvent
 import com.velvetstorage.notes.engine.UndoRedoManager
 import com.velvetstorage.notes.ui.theme.VelvetColors
 import kotlinx.coroutines.Dispatchers
@@ -33,9 +35,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import kotlin.math.roundToInt
 
 data class EditorUiState(
     val isLoading: Boolean = true,
@@ -43,17 +45,20 @@ data class EditorUiState(
     val currentPageIndex: Int = 0,
     val pdfPageBitmap: Bitmap? = null,
     val toolState: CanvasToolState = CanvasToolState(),
-    val favoriteColors: List<Int> = listOf(
+    val quickToolbarColors: List<Int> = listOf(
         0xFF102A43.toInt(),
         0xFF0E52E8.toInt(),
         0xFFE11D48.toInt(),
     ),
+    val customFavoriteColors: List<Int> = emptyList(),
+    val showPenPopover: Boolean = false,
     val lassoSelection: LassoSelection = LassoSelection(),
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
     val zoomPercent: Int = 100,
     val toolbarCollapsed: Boolean = false,
     val showPageStrip: Boolean = false,
+    val temporaryHoldBadge: String? = null,
     val isSaving: Boolean = false,
     val toastMessage: String? = null,
 ) {
@@ -70,9 +75,16 @@ class EditorViewModel(
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
 
     private val pageUndoManagers = mutableMapOf<Int, UndoRedoManager>()
-    private val pdfBitmapCache = mutableMapOf<Int, Bitmap>()
+    private val pdfBitmapCache = mutableMapOf<Int, Pair<Int, Bitmap>>() // pdfPageIdx -> (renderedWidthPx, Bitmap)
     private var autoSaveJob: Job? = null
+    private var pdfZoomJob: Job? = null
     private var hasUnsavedChanges = false
+
+    // Per-pen memory inside session (synced to SettingsStore)
+    private val toolColors = mutableMapOf<PenTool, Int>()
+    private val toolWidths = mutableMapOf<PenTool, Float>()
+    private var lastNonEraserPenTool: PenTool = PenTool.BALLPOINT
+    private var preTemporaryHoldToolState: CanvasToolState? = null
 
     val assetsDir: File get() = app.vaultPaths.assetsDir
 
@@ -94,20 +106,36 @@ class EditorViewModel(
             } else {
                 VelvetColors.InkPresetsLightPaper.first()
             }
-            val favs = if (isDarkPaper) {
+
+            // Initialize per-tool color & width memory from persisted settings
+            toolColors.putAll(s.rememberedColorsByTool)
+            toolWidths.putAll(s.rememberedWidthsByTool)
+            if (PenTool.HIGHLIGHTER !in toolColors) {
+                toolColors[PenTool.HIGHLIGHTER] = VelvetColors.HighlighterPresets.first()
+            }
+            if (s.defaultPenTool != PenTool.ERASER_STROKE && s.defaultPenTool != PenTool.ERASER_AREA) {
+                lastNonEraserPenTool = s.defaultPenTool
+            }
+
+            val startColor = toolColors[s.defaultPenTool] ?: if (s.defaultPenTool == PenTool.HIGHLIGHTER) {
+                VelvetColors.HighlighterPresets.first()
+            } else defaultInk
+            val startWidth = toolWidths[s.defaultPenTool] ?: if (s.defaultPenTool == PenTool.HIGHLIGHTER) 16f else 2.8f
+
+            val basePresets = if (isDarkPaper) {
                 VelvetColors.InkPresetsDarkPaper.take(3)
             } else {
                 VelvetColors.InkPresetsLightPaper.take(3)
             }
+            val quickColors = (s.customFavoriteColors + basePresets).distinct().take(4)
 
             val initialTool = CanvasToolState(
                 interactionMode = CanvasInteractionMode.DRAW,
                 penTool = s.defaultPenTool,
-                colorArgb = if (s.defaultPenTool == PenTool.HIGHLIGHTER) {
-                    VelvetColors.HighlighterPresets.first()
-                } else {
-                    defaultInk
-                },
+                colorArgb = startColor,
+                strokeWidth = if (s.defaultPenTool == PenTool.HIGHLIGHTER) (toolWidths[PenTool.BALLPOINT] ?: 2.8f) else startWidth,
+                highlighterWidth = toolWidths[PenTool.HIGHLIGHTER] ?: 16f,
+                eraserRadius = toolWidths[PenTool.ERASER_STROKE] ?: 16f,
                 stylusOnlyDraw = s.stylusOnlyDraw,
                 autoShapeHoldToSnap = s.autoShapeHoldToSnap,
                 multiFingerUndoRedo = s.multiFingerUndoRedo,
@@ -120,10 +148,11 @@ class EditorViewModel(
                     document = doc,
                     currentPageIndex = 0,
                     toolState = initialTool,
-                    favoriteColors = favs,
+                    quickToolbarColors = quickColors,
+                    customFavoriteColors = s.customFavoriteColors,
                 )
             }
-            loadPdfBackgroundIfNeeded(doc, 0)
+            loadPdfBackgroundIfNeeded(doc, 0, targetWidthPx = 1800)
         }
     }
 
@@ -131,7 +160,7 @@ class EditorViewModel(
         return pageUndoManagers.getOrPut(pageIndex) { UndoRedoManager() }
     }
 
-    private fun loadPdfBackgroundIfNeeded(doc: NoteDocument, pageIndex: Int) {
+    private fun loadPdfBackgroundIfNeeded(doc: NoteDocument, pageIndex: Int, targetWidthPx: Int = 1800) {
         if (doc.mode != PageMode.PDF_ANNOTATION) {
             _uiState.update { it.copy(pdfPageBitmap = null) }
             return
@@ -142,24 +171,33 @@ class EditorViewModel(
             _uiState.update { it.copy(pdfPageBitmap = null) }
             return
         }
-        pdfBitmapCache[pdfPageIdx]?.let { cached ->
-            if (!cached.isRecycled) {
-                _uiState.update { it.copy(pdfPageBitmap = cached) }
-                return
-            }
+        val clampedTarget = targetWidthPx.coerceIn(1600, 3200)
+        val cachedEntry = pdfBitmapCache[pdfPageIdx]
+        if (cachedEntry != null && !cachedEntry.second.isRecycled && cachedEntry.first >= clampedTarget - 180) {
+            _uiState.update { it.copy(pdfPageBitmap = cachedEntry.second) }
+            return
         }
         val origFile = app.noteRepository.getOriginalPdfFile(doc.pdfOriginalSha256)
             ?: app.vaultPaths.pdfFileForRelPath(doc.linkedPdfRelPath).takeIf { it.isFile }
             ?: return
 
-        viewModelScope.launch(Dispatchers.IO) {
-            val bmp = PdfEngine.renderPdfPageBitmap(origFile, pdfPageIdx, targetWidthPx = 1800)
+        pdfZoomJob?.cancel()
+        pdfZoomJob = viewModelScope.launch(Dispatchers.IO) {
+            val bmp = PdfEngine.renderPdfPageBitmap(origFile, pdfPageIdx, targetWidthPx = clampedTarget)
             if (bmp != null) {
-                if (pdfBitmapCache.size >= 6) {
-                    val oldestKey = pdfBitmapCache.keys.firstOrNull { it != pdfPageIdx }
-                    oldestKey?.let { pdfBitmapCache.remove(it)?.recycle() }
+                val old = pdfBitmapCache.put(pdfPageIdx, clampedTarget to bmp)
+                if (old != null && old.second !== bmp && _uiState.value.pdfPageBitmap !== old.second) {
+                    runCatching { old.second.recycle() }
                 }
-                pdfBitmapCache[pdfPageIdx] = bmp
+                if (pdfBitmapCache.size > 5) {
+                    val evictKey = pdfBitmapCache.keys.firstOrNull { it != pdfPageIdx }
+                    evictKey?.let {
+                        val removed = pdfBitmapCache.remove(it)
+                        if (removed != null && _uiState.value.pdfPageBitmap !== removed.second) {
+                            runCatching { removed.second.recycle() }
+                        }
+                    }
+                }
                 if (_uiState.value.currentPageIndex == pageIndex) {
                     _uiState.update { it.copy(pdfPageBitmap = bmp) }
                 }
@@ -167,22 +205,61 @@ class EditorViewModel(
         }
     }
 
+    /**
+     * Dynamically upgrades lecture PDF page resolution when the user zooms into small slide text.
+     */
+    fun onPdfZoomSettled(zoomScale: Float) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val page = state.currentPage ?: return
+        if (doc.mode != PageMode.PDF_ANNOTATION) return
+        val desiredWidth = (page.widthPt * zoomScale * 2.1f).roundToInt().coerceIn(1800, 3200)
+        loadPdfBackgroundIfNeeded(doc, state.currentPageIndex, targetWidthPx = desiredWidth)
+    }
+
+    fun setPenPopoverVisible(visible: Boolean) {
+        _uiState.update { it.copy(showPenPopover = visible) }
+    }
+
+    fun togglePenPopover() {
+        _uiState.update { it.copy(showPenPopover = !it.showPenPopover) }
+    }
+
     fun selectPenTool(tool: PenTool) {
+        if (tool != PenTool.ERASER_STROKE && tool != PenTool.ERASER_AREA) {
+            lastNonEraserPenTool = tool
+        }
         _uiState.update { state ->
             val isDark = state.document?.template?.paperColor?.isDark == true
-            val nextColor = when {
-                tool == PenTool.HIGHLIGHTER && state.toolState.penTool != PenTool.HIGHLIGHTER ->
-                    VelvetColors.HighlighterPresets.first()
-                tool != PenTool.HIGHLIGHTER && state.toolState.penTool == PenTool.HIGHLIGHTER ->
-                    if (isDark) VelvetColors.InkPresetsDarkPaper.first() else VelvetColors.InkPresetsLightPaper.first()
-                else -> state.toolState.colorArgb
+            val rememberedColor = toolColors[tool] ?: when {
+                tool == PenTool.HIGHLIGHTER -> VelvetColors.HighlighterPresets.first()
+                state.toolState.penTool != PenTool.HIGHLIGHTER -> state.toolState.colorArgb
+                isDark -> VelvetColors.InkPresetsDarkPaper.first()
+                else -> VelvetColors.InkPresetsLightPaper.first()
             }
-            state.copy(
-                toolState = state.toolState.copy(
+            val rememberedW = toolWidths[tool]
+            val ts = state.toolState
+            val nextTs = when (tool) {
+                PenTool.HIGHLIGHTER -> ts.copy(
                     interactionMode = CanvasInteractionMode.DRAW,
                     penTool = tool,
-                    colorArgb = nextColor,
-                ),
+                    colorArgb = rememberedColor,
+                    highlighterWidth = rememberedW ?: ts.highlighterWidth,
+                )
+                PenTool.ERASER_STROKE, PenTool.ERASER_AREA -> ts.copy(
+                    interactionMode = CanvasInteractionMode.DRAW,
+                    penTool = tool,
+                    eraserRadius = rememberedW ?: ts.eraserRadius,
+                )
+                else -> ts.copy(
+                    interactionMode = CanvasInteractionMode.DRAW,
+                    penTool = tool,
+                    colorArgb = rememberedColor,
+                    strokeWidth = rememberedW ?: ts.strokeWidth,
+                )
+            }
+            state.copy(
+                toolState = nextTs,
                 lassoSelection = LassoSelection(),
             )
         }
@@ -192,36 +269,219 @@ class EditorViewModel(
         _uiState.update {
             it.copy(
                 toolState = it.toolState.copy(interactionMode = mode),
+                showPenPopover = if (mode != CanvasInteractionMode.DRAW) false else it.showPenPopover,
                 lassoSelection = if (mode == CanvasInteractionMode.LASSO) it.lassoSelection else LassoSelection(),
             )
         }
     }
 
     fun selectColor(colorArgb: Int) {
+        val currentTool = _uiState.value.toolState.penTool
+        if (currentTool != PenTool.ERASER_STROKE && currentTool != PenTool.ERASER_AREA) {
+            toolColors[currentTool] = colorArgb
+            app.settingsStore.update { s ->
+                s.copy(rememberedColorsByTool = s.rememberedColorsByTool + (currentTool to colorArgb))
+            }
+        }
         _uiState.update { state ->
-            val updatedFavs = if (state.toolState.penTool == PenTool.HIGHLIGHTER) {
-                state.favoriteColors
+            val nextQuick = if (state.toolState.penTool == PenTool.HIGHLIGHTER) {
+                state.quickToolbarColors
             } else {
-                if (colorArgb in state.favoriteColors) state.favoriteColors
-                else listOf(colorArgb) + state.favoriteColors.take(2)
+                if (colorArgb in state.quickToolbarColors) state.quickToolbarColors
+                else (listOf(colorArgb) + state.quickToolbarColors).distinct().take(4)
             }
             state.copy(
                 toolState = state.toolState.copy(colorArgb = colorArgb),
-                favoriteColors = updatedFavs,
+                quickToolbarColors = nextQuick,
             )
         }
     }
 
+    fun pinFavoriteColor(colorArgb: Int) {
+        val opaqueColor = (0xFF shl 24) or (colorArgb and 0x00FFFFFF)
+        val current = app.settingsStore.current().customFavoriteColors
+        val next = (listOf(opaqueColor) + current).distinct().take(8)
+        app.settingsStore.update { it.copy(customFavoriteColors = next) }
+        _uiState.update { state ->
+            val quick = (listOf(opaqueColor) + state.quickToolbarColors).distinct().take(4)
+            state.copy(
+                customFavoriteColors = next,
+                quickToolbarColors = quick,
+                toastMessage = "Warna favorit disimpan",
+            )
+        }
+    }
+
+    fun removeFavoriteColor(colorArgb: Int) {
+        val targetRgb = colorArgb and 0x00FFFFFF
+        val next = app.settingsStore.current().customFavoriteColors.filterNot { (it and 0x00FFFFFF) == targetRgb }
+        app.settingsStore.update { it.copy(customFavoriteColors = next) }
+        _uiState.update { state ->
+            state.copy(customFavoriteColors = next)
+        }
+    }
+
     fun updateStrokeWidth(width: Float) {
+        val currentTool = _uiState.value.toolState.penTool
+        val clamped = when (currentTool) {
+            PenTool.HIGHLIGHTER -> width.coerceIn(6f, 44f)
+            PenTool.ERASER_STROKE, PenTool.ERASER_AREA -> width.coerceIn(6f, 52f)
+            else -> width.coerceIn(0.8f, 18f)
+        }
+        toolWidths[currentTool] = clamped
+        app.settingsStore.update { s ->
+            s.copy(rememberedWidthsByTool = s.rememberedWidthsByTool + (currentTool to clamped))
+        }
         _uiState.update { state ->
             val ts = state.toolState
             val nextTs = when (ts.penTool) {
-                PenTool.HIGHLIGHTER -> ts.copy(highlighterWidth = width.coerceIn(6f, 44f))
-                PenTool.ERASER_STROKE, PenTool.ERASER_AREA -> ts.copy(eraserRadius = width.coerceIn(6f, 52f))
-                else -> ts.copy(strokeWidth = width.coerceIn(0.8f, 18f))
+                PenTool.HIGHLIGHTER -> ts.copy(highlighterWidth = clamped)
+                PenTool.ERASER_STROKE, PenTool.ERASER_AREA -> ts.copy(eraserRadius = clamped)
+                else -> ts.copy(strokeWidth = clamped)
             }
             state.copy(toolState = nextTs)
         }
+    }
+
+    fun updateOpacity(opacity: Float) {
+        _uiState.update { state ->
+            val ts = state.toolState
+            val nextTs = if (ts.penTool == PenTool.HIGHLIGHTER) {
+                ts.copy(highlighterOpacity = opacity.coerceIn(0.14f, 0.70f))
+            } else {
+                ts.copy(inkOpacity = opacity.coerceIn(0.15f, 1.0f))
+            }
+            state.copy(toolState = nextTs)
+        }
+    }
+
+    /**
+     * Executes Xiaomi Smart Pen (`KEYCODE_PAGE_UP` / `KEYCODE_PAGE_DOWN`) Tap & Hold events!
+     */
+    fun handleStylusShortcutEvent(event: StylusShortcutEvent) {
+        when (event) {
+            is StylusShortcutEvent.StartTemporaryHold -> {
+                if (preTemporaryHoldToolState == null) {
+                    preTemporaryHoldToolState = _uiState.value.toolState
+                }
+                when (event.action) {
+                    StylusShortcutAction.HOLD_ERASER_STROKE -> {
+                        selectPenTool(PenTool.ERASER_STROKE)
+                        _uiState.update { it.copy(temporaryHoldBadge = "Hapus Coretan (Tahan)") }
+                    }
+                    StylusShortcutAction.HOLD_ERASER_AREA -> {
+                        selectPenTool(PenTool.ERASER_AREA)
+                        _uiState.update { it.copy(temporaryHoldBadge = "Hapus Area (Tahan)") }
+                    }
+                    StylusShortcutAction.HOLD_LASSO -> {
+                        selectInteractionMode(CanvasInteractionMode.LASSO)
+                        _uiState.update { it.copy(temporaryHoldBadge = "Lasso (Tahan)") }
+                    }
+                    StylusShortcutAction.HOLD_HIGHLIGHTER -> {
+                        selectPenTool(PenTool.HIGHLIGHTER)
+                        _uiState.update { it.copy(temporaryHoldBadge = "Stabilo (Tahan)") }
+                    }
+                    else -> Unit
+                }
+            }
+
+            is StylusShortcutEvent.EndTemporaryHold -> {
+                val saved = preTemporaryHoldToolState
+                preTemporaryHoldToolState = null
+                _uiState.update { state ->
+                    state.copy(
+                        toolState = saved ?: state.toolState,
+                        temporaryHoldBadge = null,
+                    )
+                }
+            }
+
+            is StylusShortcutEvent.TriggerAction -> {
+                executeDiscreteShortcut(event.action)
+            }
+        }
+    }
+
+    private fun executeDiscreteShortcut(action: StylusShortcutAction) {
+        when (action) {
+            StylusShortcutAction.NONE -> Unit
+            StylusShortcutAction.TOGGLE_PEN_ERASER -> {
+                val ts = _uiState.value.toolState
+                val isErasing = ts.interactionMode == CanvasInteractionMode.DRAW &&
+                    (ts.penTool == PenTool.ERASER_STROKE || ts.penTool == PenTool.ERASER_AREA)
+                if (isErasing) {
+                    selectPenTool(lastNonEraserPenTool)
+                    showToast("Pena: ${lastNonEraserPenTool.label}")
+                } else {
+                    selectPenTool(PenTool.ERASER_STROKE)
+                    showToast("Penghapus Coretan")
+                }
+            }
+            StylusShortcutAction.HOLD_ERASER_STROKE -> {
+                selectPenTool(PenTool.ERASER_STROKE)
+                showToast("Penghapus Coretan")
+            }
+            StylusShortcutAction.HOLD_ERASER_AREA -> {
+                selectPenTool(PenTool.ERASER_AREA)
+                showToast("Penghapus Area")
+            }
+            StylusShortcutAction.HOLD_LASSO, StylusShortcutAction.SELECT_LASSO -> {
+                val isLasso = _uiState.value.toolState.interactionMode == CanvasInteractionMode.LASSO
+                if (isLasso) {
+                    selectPenTool(lastNonEraserPenTool)
+                    showToast("Kembali ke ${lastNonEraserPenTool.label}")
+                } else {
+                    selectInteractionMode(CanvasInteractionMode.LASSO)
+                    showToast("Lasso Select")
+                }
+            }
+            StylusShortcutAction.HOLD_HIGHLIGHTER, StylusShortcutAction.TOGGLE_HIGHLIGHTER -> {
+                val isHl = _uiState.value.toolState.interactionMode == CanvasInteractionMode.DRAW &&
+                    _uiState.value.toolState.penTool == PenTool.HIGHLIGHTER
+                if (isHl) {
+                    selectPenTool(PenTool.BALLPOINT)
+                    showToast("Pulpen")
+                } else {
+                    selectPenTool(PenTool.HIGHLIGHTER)
+                    showToast("Stabilo")
+                }
+            }
+            StylusShortcutAction.CYCLE_PEN_TOOL -> {
+                val cycle = listOf(PenTool.BALLPOINT, PenTool.FOUNTAIN, PenTool.PENCIL, PenTool.HIGHLIGHTER)
+                val currIdx = cycle.indexOf(_uiState.value.toolState.penTool)
+                val nextTool = cycle[(currIdx + 1) % cycle.size]
+                selectPenTool(nextTool)
+                showToast("Alat: ${nextTool.label}")
+            }
+            StylusShortcutAction.UNDO -> {
+                if (_uiState.value.canUndo) {
+                    undo()
+                    showToast("Undo")
+                }
+            }
+            StylusShortcutAction.REDO -> {
+                if (_uiState.value.canRedo) {
+                    redo()
+                    showToast("Redo")
+                }
+            }
+            StylusShortcutAction.OPEN_COLOR_PICKER -> {
+                _uiState.update { it.copy(toolbarCollapsed = false, showPenPopover = !it.showPenPopover) }
+            }
+            StylusShortcutAction.TOGGLE_TOOLBAR -> {
+                toggleToolbarCollapsed()
+            }
+            StylusShortcutAction.PREV_PAGE -> {
+                goToPage(_uiState.value.currentPageIndex - 1)
+            }
+            StylusShortcutAction.NEXT_PAGE -> {
+                goToPage(_uiState.value.currentPageIndex + 1)
+            }
+        }
+    }
+
+    private fun showToast(msg: String) {
+        _uiState.update { it.copy(toastMessage = msg) }
     }
 
     fun toggleStylusOnlyDraw() {
@@ -255,7 +515,13 @@ class EditorViewModel(
     }
 
     fun toggleToolbarCollapsed() {
-        _uiState.update { it.copy(toolbarCollapsed = !it.toolbarCollapsed) }
+        _uiState.update {
+            val next = !it.toolbarCollapsed
+            it.copy(
+                toolbarCollapsed = next,
+                showPenPopover = if (next) false else it.showPenPopover,
+            )
+        }
     }
 
     fun togglePageStrip() {
@@ -384,7 +650,6 @@ class EditorViewModel(
         )
         val updatedPage = page.copy(textBoxes = page.textBoxes + tb)
         applyPageUpdate(doc, idx, updatedPage)
-        // Return cleanly to draw mode after dropping a text box
         selectInteractionMode(CanvasInteractionMode.DRAW)
     }
 
@@ -459,7 +724,7 @@ class EditorViewModel(
                 canRedo = mgr.canRedo,
             )
         }
-        loadPdfBackgroundIfNeeded(doc, clamped)
+        loadPdfBackgroundIfNeeded(doc, clamped, targetWidthPx = 1800)
     }
 
     fun addNewPageAfterCurrent() {
@@ -473,7 +738,7 @@ class EditorViewModel(
             index = insertAt,
             widthPt = refPage?.widthPt ?: doc.pageSizePreset.widthPt,
             heightPt = refPage?.heightPt ?: doc.pageSizePreset.heightPt,
-            pdfPageIndex = null, // blank/templated note page even inside annotated PDF!
+            pdfPageIndex = null,
         )
         val nextPages = doc.pages.toMutableList().apply { add(insertAt, newPage) }
             .mapIndexed { i, p -> p.copy(index = i) }
@@ -504,13 +769,13 @@ class EditorViewModel(
         val updatedDoc = doc.copy(template = nextTemplate, updatedAtMs = System.currentTimeMillis())
         hasUnsavedChanges = true
 
-        // Automatically adapt default pen color if switching between Dark Midnight & Light paper!
         val paperDarkChanged = paperColor != null && paperColor.isDark != doc.template.paperColor.isDark
-        val nextFavs = if (nextTemplate.paperColor.isDark) {
+        val basePresets = if (nextTemplate.paperColor.isDark) {
             VelvetColors.InkPresetsDarkPaper.take(3)
         } else {
             VelvetColors.InkPresetsLightPaper.take(3)
         }
+        val nextQuick = (state.customFavoriteColors + basePresets).distinct().take(4)
         val nextTool = if (paperDarkChanged && state.toolState.penTool != PenTool.HIGHLIGHTER) {
             state.toolState.copy(colorArgb = nextTemplate.paperColor.defaultInkArgb)
         } else {
@@ -521,7 +786,7 @@ class EditorViewModel(
             it.copy(
                 document = updatedDoc,
                 toolState = nextTool,
-                favoriteColors = nextFavs,
+                quickToolbarColors = nextQuick,
             )
         }
         scheduleAutoSave(updatedDoc)
@@ -544,9 +809,6 @@ class EditorViewModel(
         scheduleAutoSave(updatedDoc)
     }
 
-    /**
-     * Full save: writes `.vnote.json` + flattens & exports `.pdf` + schedules Drive sync.
-     */
     fun saveAndExportNow(triggerImmediateDriveSync: Boolean = false, onDone: ((Boolean) -> Unit)? = null) {
         autoSaveJob?.cancel()
         val doc = _uiState.value.document
@@ -596,10 +858,6 @@ class EditorViewModel(
         scheduleAutoSave(updatedDoc)
     }
 
-    /**
-     * Lightweight debounced auto-save writes `.vnote.json` rapidly without blocking
-     * 120Hz writing; full PDF flattening happens on manual save or editor exit.
-     */
     private fun scheduleAutoSave(doc: NoteDocument) {
         autoSaveJob?.cancel()
         autoSaveJob = viewModelScope.launch(Dispatchers.IO) {
@@ -610,11 +868,10 @@ class EditorViewModel(
 
     override fun onCleared() {
         super.onCleared()
-        pdfBitmapCache.values.forEach { runCatching { it.recycle() } }
+        pdfBitmapCache.values.forEach { runCatching { it.second.recycle() } }
         pdfBitmapCache.clear()
         val doc = _uiState.value.document
         if (doc != null && hasUnsavedChanges) {
-            // Best-effort synchronous vector backup so no stroke is ever lost
             runCatching { VNoteCodec.writeNoteAtomic(app.vaultPaths.vnoteFile(doc.noteId), doc) }
         }
     }

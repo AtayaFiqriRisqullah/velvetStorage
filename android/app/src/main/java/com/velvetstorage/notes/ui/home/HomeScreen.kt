@@ -4,12 +4,32 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -27,7 +47,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -95,6 +115,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -112,6 +133,7 @@ import com.velvetstorage.notes.data.model.PageTemplateConfig
 import com.velvetstorage.notes.data.model.PaperColor
 import com.velvetstorage.notes.data.model.PaperTemplate
 import com.velvetstorage.notes.ui.theme.VelvetColors
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -272,9 +294,11 @@ fun HomeScreen(
                             verticalArrangement = Arrangement.spacedBy(14.dp),
                             modifier = Modifier.fillMaxSize(),
                         ) {
-                            items(state.visibleNotes, key = { it.noteId }) { note ->
+                            itemsIndexed(state.visibleNotes, key = { _, n -> n.noteId }) { idx, note ->
                                 NoteGridCard(
                                     note = note,
+                                    staggerIndex = idx,
+                                    destinationKey = state.destination,
                                     onClick = { onOpenNote(note.noteId) },
                                     onRenameMove = { renameTarget = note },
                                     onSharePdf = {
@@ -422,7 +446,17 @@ private fun CourseNavigationSidebar(
             )
             .border(width = 1.dp, color = VelvetColors.BorderSubtle),
     ) {
-        // P3R stylized brand header with subtle diagonal cyan shard
+        // Expressive P3R stylized brand header with animated oceanic diagonal shard
+        val infiniteTransition = rememberInfiniteTransition(label = "p3rHeaderShimmer")
+        val shardShift by infiniteTransition.animateFloat(
+            initialValue = -0.06f,
+            targetValue = 0.08f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 4200, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "shardShift",
+        )
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -430,14 +464,23 @@ private fun CourseNavigationSidebar(
                 .background(VelvetColors.BgPanel),
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
+                val shiftPx = size.width * shardShift
                 val shard = Path().apply {
-                    moveTo(size.width * 0.68f, 0f)
+                    moveTo(size.width * 0.64f + shiftPx, 0f)
                     lineTo(size.width, 0f)
                     lineTo(size.width, size.height)
-                    lineTo(size.width * 0.52f, size.height)
+                    lineTo(size.width * 0.48f + shiftPx, size.height)
                     close()
                 }
-                drawPath(shard, color = VelvetColors.P3RCerulean.copy(alpha = 0.28f))
+                drawPath(shard, color = VelvetColors.P3RCerulean.copy(alpha = 0.32f))
+                val accentRibbon = Path().apply {
+                    moveTo(size.width * 0.62f + shiftPx, 0f)
+                    lineTo(size.width * 0.655f + shiftPx, 0f)
+                    lineTo(size.width * 0.495f + shiftPx, size.height)
+                    lineTo(size.width * 0.46f + shiftPx, size.height)
+                    close()
+                }
+                drawPath(accentRibbon, color = VelvetColors.P3RCyan.copy(alpha = 0.35f))
                 drawLine(
                     color = VelvetColors.P3RCyan,
                     start = Offset(0f, size.height - 2f),
@@ -588,7 +631,21 @@ private fun SidebarNavItem(
     indented: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val bg = if (selected) VelvetColors.BgSelected else Color.Transparent
+    val bg by animateColorAsState(
+        targetValue = if (selected) VelvetColors.BgSelected else Color.Transparent,
+        animationSpec = tween(180),
+        label = "navBg",
+    )
+    val iconTint by animateColorAsState(
+        targetValue = if (selected) VelvetColors.P3RCyan else VelvetColors.TextSecondary,
+        animationSpec = tween(180),
+        label = "navTint",
+    )
+    val slideOffset by animateFloatAsState(
+        targetValue = if (selected) 4f else 0f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+        label = "navSlide",
+    )
     val border = if (selected) BorderStroke(1.dp, VelvetColors.P3RCyan) else null
     Surface(
         onClick = onClick,
@@ -597,16 +654,27 @@ private fun SidebarNavItem(
         shape = RoundedCornerShape(10.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = if (indented) 10.dp else 0.dp),
+            .padding(start = if (indented) 10.dp else 0.dp)
+            .graphicsLayer { translationX = slideOffset },
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (selected) {
+                Box(
+                    modifier = Modifier
+                        .width(3.dp)
+                        .height(16.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(VelvetColors.P3RCrimson),
+                )
+                Spacer(Modifier.width(8.dp))
+            }
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = if (selected) VelvetColors.P3RCyan else VelvetColors.TextSecondary,
+                tint = iconTint,
                 modifier = Modifier.size(18.dp),
             )
             Spacer(Modifier.width(10.dp))
@@ -760,29 +828,39 @@ private fun SectionHeaderStrip(
             append(destination.courseName)
         }
     }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Column {
-            Text(
-                text = heading,
-                color = Color.White,
-                fontWeight = FontWeight.ExtraBold,
-                fontSize = 20.sp,
-            )
-            val subtitle = buildString {
-                append("$totalShown dokumen")
-                if (driveFolderName.isNotBlank()) append(" • Drive: $driveFolderName")
+    AnimatedContent(
+        targetState = heading,
+        transitionSpec = {
+            (slideInHorizontally(initialOffsetX = { 32 }, animationSpec = tween(220, easing = FastOutSlowInEasing)) +
+                fadeIn(tween(200))) togetherWith
+                (slideOutHorizontally(targetOffsetX = { -20 }, animationSpec = tween(140)) + fadeOut(tween(120)))
+        },
+        label = "sectionHeaderSlide",
+    ) { title ->
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column {
+                Text(
+                    text = title,
+                    color = Color.White,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 20.sp,
+                )
+                val subtitle = buildString {
+                    append("$totalShown dokumen")
+                    if (driveFolderName.isNotBlank()) append(" • Drive: $driveFolderName")
+                }
+                Text(
+                    text = subtitle,
+                    color = VelvetColors.TextSecondary,
+                    fontSize = 12.sp,
+                )
             }
-            Text(
-                text = subtitle,
-                color = VelvetColors.TextSecondary,
-                fontSize = 12.sp,
-            )
         }
     }
 }
@@ -790,12 +868,36 @@ private fun SectionHeaderStrip(
 @Composable
 private fun NoteGridCard(
     note: NoteEntity,
+    staggerIndex: Int,
+    destinationKey: NavDestination,
     onClick: () -> Unit,
     onRenameMove: () -> Unit,
     onSharePdf: () -> Unit,
     onDelete: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.96f else 1f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+        label = "cardPressScale",
+    )
+
+    // Expressive P3R staggered spring entrance when switching course/folder
+    val entranceProgress = remember(note.noteId, destinationKey) { Animatable(0f) }
+    LaunchedEffect(note.noteId, destinationKey) {
+        val delayMs = (staggerIndex.coerceAtMost(8) * 32L)
+        if (delayMs > 0L) delay(delayMs)
+        entranceProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioLowBouncy,
+                stiffness = Spring.StiffnessMediumLow,
+            ),
+        )
+    }
+
     val paperColor = runCatching { PaperColor.valueOf(note.paperColor) }.getOrDefault(PaperColor.CREAM)
     val mode = runCatching { PageMode.valueOf(note.mode) }.getOrDefault(PageMode.PAGED)
     val template = runCatching { PaperTemplate.valueOf(note.templateStyle) }.getOrDefault(PaperTemplate.LINED)
@@ -812,12 +914,22 @@ private fun NoteGridCard(
         PageMode.PAGED -> VelvetColors.P3RCyan
     }
 
+    val p = entranceProgress.value
     Card(
         onClick = onClick,
+        interactionSource = interactionSource,
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = VelvetColors.BgCard),
         border = BorderStroke(1.dp, VelvetColors.BorderSubtle),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                alpha = p.coerceIn(0f, 1f)
+                translationY = (1f - p) * 28f
+                val s = (0.94f + 0.06f * p) * pressScale
+                scaleX = s
+                scaleY = s
+            },
     ) {
         Column {
             // Miniature paper / template preview banner

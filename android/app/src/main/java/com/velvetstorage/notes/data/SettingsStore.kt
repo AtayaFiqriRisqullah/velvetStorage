@@ -7,6 +7,8 @@ import com.velvetstorage.notes.data.model.PageSizePreset
 import com.velvetstorage.notes.data.model.PaperColor
 import com.velvetstorage.notes.data.model.PaperTemplate
 import com.velvetstorage.notes.data.model.PenTool
+import com.velvetstorage.notes.engine.StylusShortcutAction
+import com.velvetstorage.notes.engine.StylusShortcutConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,6 +34,13 @@ data class VelvetSettings(
     val defaultPaperColor: PaperColor = PaperColor.CREAM,
     val defaultPageMode: PageMode = PageMode.PAGED,
     val defaultPageSize: PageSizePreset = PageSizePreset.A4_PORTRAIT,
+    // Xiaomi Smart Pen (PageUp / PageDown) Tap + Hold shortcut config
+    val stylusShortcuts: StylusShortcutConfig = StylusShortcutConfig(),
+    // User-pinned custom colors from the HSV Color Picker
+    val customFavoriteColors: List<Int> = emptyList(),
+    // Remembered ink color & stroke width per pen tool
+    val rememberedColorsByTool: Map<PenTool, Int> = emptyMap(),
+    val rememberedWidthsByTool: Map<PenTool, Float> = emptyMap(),
 ) {
     val isDriveConfigured: Boolean
         get() = driveFolderId.isNotBlank() &&
@@ -55,6 +64,32 @@ class SettingsStore(context: Context) {
     }
 
     private fun load(): VelvetSettings {
+        val shortcuts = StylusShortcutConfig(
+            pageUpTap = enumOrDefault(prefs.getString(KEY_PEN_UP_TAP, null), StylusShortcutAction.TOGGLE_PEN_ERASER),
+            pageUpHold = enumOrDefault(prefs.getString(KEY_PEN_UP_HOLD, null), StylusShortcutAction.HOLD_ERASER_STROKE),
+            pageDownTap = enumOrDefault(prefs.getString(KEY_PEN_DOWN_TAP, null), StylusShortcutAction.UNDO),
+            pageDownHold = enumOrDefault(prefs.getString(KEY_PEN_DOWN_HOLD, null), StylusShortcutAction.SELECT_LASSO),
+        )
+        val customFavs = prefs.getString(KEY_CUSTOM_FAV_COLORS, "")
+            .orEmpty()
+            .split(",")
+            .mapNotNull { it.trim().toLongOrNull(16)?.toInt() }
+            .distinct()
+            .take(8)
+
+        val rememberedColors = mutableMapOf<PenTool, Int>()
+        val rememberedWidths = mutableMapOf<PenTool, Float>()
+        for (tool in PenTool.entries) {
+            val cKey = "${KEY_TOOL_COLOR_PREFIX}${tool.name}"
+            if (prefs.contains(cKey)) {
+                rememberedColors[tool] = prefs.getInt(cKey, 0xFF102A43.toInt())
+            }
+            val wKey = "${KEY_TOOL_WIDTH_PREFIX}${tool.name}"
+            if (prefs.contains(wKey)) {
+                rememberedWidths[tool] = prefs.getFloat(wKey, 2.8f)
+            }
+        }
+
         return VelvetSettings(
             googleAccountEmail = prefs.getString(KEY_ACCOUNT_EMAIL, "").orEmpty(),
             googleAccountName = prefs.getString(KEY_ACCOUNT_NAME, "").orEmpty(),
@@ -76,11 +111,15 @@ class SettingsStore(context: Context) {
             defaultPaperColor = enumOrDefault(prefs.getString(KEY_DEFAULT_PAPER_COLOR, null), PaperColor.CREAM),
             defaultPageMode = enumOrDefault(prefs.getString(KEY_DEFAULT_PAGE_MODE, null), PageMode.PAGED),
             defaultPageSize = enumOrDefault(prefs.getString(KEY_DEFAULT_PAGE_SIZE, null), PageSizePreset.A4_PORTRAIT),
+            stylusShortcuts = shortcuts,
+            customFavoriteColors = customFavs,
+            rememberedColorsByTool = rememberedColors,
+            rememberedWidthsByTool = rememberedWidths,
         )
     }
 
     private fun save(s: VelvetSettings) {
-        prefs.edit()
+        val editor = prefs.edit()
             .putString(KEY_ACCOUNT_EMAIL, s.googleAccountEmail)
             .putString(KEY_ACCOUNT_NAME, s.googleAccountName)
             .putString(KEY_DRIVE_FOLDER_ID, s.driveFolderId)
@@ -101,7 +140,22 @@ class SettingsStore(context: Context) {
             .putString(KEY_DEFAULT_PAPER_COLOR, s.defaultPaperColor.name)
             .putString(KEY_DEFAULT_PAGE_MODE, s.defaultPageMode.name)
             .putString(KEY_DEFAULT_PAGE_SIZE, s.defaultPageSize.name)
-            .apply()
+            .putString(KEY_PEN_UP_TAP, s.stylusShortcuts.pageUpTap.name)
+            .putString(KEY_PEN_UP_HOLD, s.stylusShortcuts.pageUpHold.name)
+            .putString(KEY_PEN_DOWN_TAP, s.stylusShortcuts.pageDownTap.name)
+            .putString(KEY_PEN_DOWN_HOLD, s.stylusShortcuts.pageDownHold.name)
+            .putString(
+                KEY_CUSTOM_FAV_COLORS,
+                s.customFavoriteColors.take(8).joinToString(",") { "%08X".format(it) },
+            )
+
+        for ((tool, color) in s.rememberedColorsByTool) {
+            editor.putInt("${KEY_TOOL_COLOR_PREFIX}${tool.name}", color)
+        }
+        for ((tool, width) in s.rememberedWidthsByTool) {
+            editor.putFloat("${KEY_TOOL_WIDTH_PREFIX}${tool.name}", width)
+        }
+        editor.apply()
     }
 
     private inline fun <reified T : Enum<T>> enumOrDefault(name: String?, fallback: T): T {
@@ -131,5 +185,12 @@ class SettingsStore(context: Context) {
         private const val KEY_DEFAULT_PAPER_COLOR = "default_paper_color"
         private const val KEY_DEFAULT_PAGE_MODE = "default_page_mode"
         private const val KEY_DEFAULT_PAGE_SIZE = "default_page_size"
+        private const val KEY_PEN_UP_TAP = "stylus_pageup_tap"
+        private const val KEY_PEN_UP_HOLD = "stylus_pageup_hold"
+        private const val KEY_PEN_DOWN_TAP = "stylus_pagedown_tap"
+        private const val KEY_PEN_DOWN_HOLD = "stylus_pagedown_hold"
+        private const val KEY_CUSTOM_FAV_COLORS = "custom_fav_colors"
+        private const val KEY_TOOL_COLOR_PREFIX = "tool_color_"
+        private const val KEY_TOOL_WIDTH_PREFIX = "tool_width_"
     }
 }

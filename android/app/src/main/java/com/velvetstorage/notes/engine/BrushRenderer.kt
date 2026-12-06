@@ -25,9 +25,91 @@ import kotlin.math.min
 import kotlin.math.sin
 
 /**
+ * Lightweight per-View vector geometry cache storing bounding boxes (for 120fps viewport culling)
+ * and pre-built Bézier [Path] instances for committed strokes so pure GPU vector rendering stays
+ * razor-sharp and ultra-fast at every zoom level.
+ */
+class StrokeRenderCache {
+    private data class CachedEntry(
+        val pointCount: Int,
+        val firstX: Float,
+        val firstY: Float,
+        val baseWidth: Float,
+        val bounds: SelectionBounds,
+        val smoothPath: Path?,
+    )
+
+    private val entries = HashMap<String, CachedEntry>(256)
+
+    fun boundsFor(stroke: VectorStroke): SelectionBounds? {
+        val pts = stroke.points
+        if (pts.isEmpty()) return null
+        val first = pts.first()
+        val cached = entries[stroke.id]
+        if (cached != null &&
+            cached.pointCount == pts.size &&
+            cached.firstX == first.x &&
+            cached.firstY == first.y &&
+            cached.baseWidth == stroke.baseWidth
+        ) {
+            return cached.bounds
+        }
+        val b = StrokeGeometry.computeStrokeBounds(stroke) ?: return null
+        entries[stroke.id] = CachedEntry(
+            pointCount = pts.size,
+            firstX = first.x,
+            firstY = first.y,
+            baseWidth = stroke.baseWidth,
+            bounds = b,
+            smoothPath = null,
+        )
+        return b
+    }
+
+    fun smoothPathFor(stroke: VectorStroke): Path {
+        val pts = stroke.points
+        if (pts.isEmpty()) return Path()
+        val first = pts.first()
+        val cached = entries[stroke.id]
+        if (cached != null &&
+            cached.pointCount == pts.size &&
+            cached.firstX == first.x &&
+            cached.firstY == first.y &&
+            cached.baseWidth == stroke.baseWidth &&
+            cached.smoothPath != null
+        ) {
+            return cached.smoothPath
+        }
+        val path = BrushRenderer.buildSmoothPath(pts)
+        val bounds = cached?.bounds ?: StrokeGeometry.computeStrokeBounds(stroke)
+        if (bounds != null) {
+            entries[stroke.id] = CachedEntry(
+                pointCount = pts.size,
+                firstX = first.x,
+                firstY = first.y,
+                baseWidth = stroke.baseWidth,
+                bounds = bounds,
+                smoothPath = path,
+            )
+        }
+        return path
+    }
+
+    fun pruneTo(validIds: Set<String>) {
+        if (entries.size > validIds.size + 64) {
+            entries.keys.retainAll(validIds)
+        }
+    }
+
+    fun clear() {
+        entries.clear()
+    }
+}
+
+/**
  * Renders vector strokes for all 4 Xiaomi-Notes-style ink tools (Ballpoint, Fountain,
  * Pencil, Highlighter), plus embedded whiteboard images and typed text boxes onto
- * any Android [Canvas] (live 120Hz editor or PDF exporter).
+ * any Android [Canvas] (live 120Hz GPU vector editor or PDF exporter).
  */
 object BrushRenderer {
 
@@ -37,36 +119,71 @@ object BrushRenderer {
         assetsDir: File?,
         bitmapResolver: ((CanvasImageItem) -> Bitmap?)? = null,
         remapDarkInkForLightPdf: Boolean = false,
+        visibleWorldRect: RectF? = null,
+        renderCache: StrokeRenderCache? = null,
     ) {
-        // 1. Embedded photos / whiteboard captures underneath ink so user can annotate over photos!
+        // 1. Embedded photos / whiteboard captures underneath ink so user can annotate over photos
         for (img in page.images) {
+            if (visibleWorldRect != null) {
+                if (img.x + img.width < visibleWorldRect.left ||
+                    img.x > visibleWorldRect.right ||
+                    img.y + img.height < visibleWorldRect.top ||
+                    img.y > visibleWorldRect.bottom
+                ) continue
+            }
             drawImageItem(canvas, img, assetsDir, bitmapResolver)
         }
 
         // 2. Highlighter underlay layer (semi-transparent, behind dark ink)
         for (stroke in page.strokes) {
-            if (stroke.tool == PenTool.HIGHLIGHTER) {
-                drawStroke(canvas, stroke, remapDarkInkForLightPdf)
-            }
+            if (stroke.tool != PenTool.HIGHLIGHTER) continue
+            if (!isStrokeVisible(stroke, visibleWorldRect, renderCache)) continue
+            drawStroke(canvas, stroke, remapDarkInkForLightPdf, renderCache)
         }
 
-        // 3. Opaque ink tools (Ballpoint, Fountain, Pencil)
+        // 3. Opaque / semi-transparent ink tools (Ballpoint, Fountain, Pencil)
         for (stroke in page.strokes) {
-            if (stroke.tool != PenTool.HIGHLIGHTER) {
-                drawStroke(canvas, stroke, remapDarkInkForLightPdf)
-            }
+            if (stroke.tool == PenTool.HIGHLIGHTER) continue
+            if (!isStrokeVisible(stroke, visibleWorldRect, renderCache)) continue
+            drawStroke(canvas, stroke, remapDarkInkForLightPdf, renderCache)
         }
 
         // 4. Typed text boxes
         for (tb in page.textBoxes) {
+            if (visibleWorldRect != null) {
+                val estH = tb.text.lines().size.coerceAtLeast(1) * tb.fontSizeSp * 1.6f + 16f
+                if (tb.x + tb.width < visibleWorldRect.left ||
+                    tb.x > visibleWorldRect.right ||
+                    tb.y + estH < visibleWorldRect.top ||
+                    tb.y > visibleWorldRect.bottom
+                ) continue
+            }
             drawTextBox(canvas, tb, remapDarkInkForLightPdf)
         }
+    }
+
+    private fun isStrokeVisible(
+        stroke: VectorStroke,
+        visibleWorldRect: RectF?,
+        renderCache: StrokeRenderCache?,
+    ): Boolean {
+        if (visibleWorldRect == null) return true
+        val bounds = renderCache?.boundsFor(stroke) ?: StrokeGeometry.computeStrokeBounds(stroke)
+            ?: return false
+        return StrokeGeometry.boundsIntersect(
+            bounds = bounds,
+            viewLeft = visibleWorldRect.left,
+            viewTop = visibleWorldRect.top,
+            viewRight = visibleWorldRect.right,
+            viewBottom = visibleWorldRect.bottom,
+        )
     }
 
     fun drawStroke(
         canvas: Canvas,
         stroke: VectorStroke,
         remapDarkInkForLightPdf: Boolean = false,
+        renderCache: StrokeRenderCache? = null,
     ) {
         val pts = stroke.points
         if (pts.isEmpty()) return
@@ -78,17 +195,21 @@ object BrushRenderer {
         }
 
         when (stroke.tool) {
-            PenTool.HIGHLIGHTER -> drawHighlighter(canvas, stroke, effectiveColor)
-            PenTool.BALLPOINT -> drawBallpoint(canvas, stroke, effectiveColor)
-            PenTool.FOUNTAIN -> drawFountainPen(canvas, stroke, effectiveColor)
+            PenTool.HIGHLIGHTER -> drawHighlighter(canvas, stroke, effectiveColor, renderCache)
+            PenTool.BALLPOINT -> drawBallpoint(canvas, stroke, effectiveColor, renderCache)
+            PenTool.FOUNTAIN -> drawFountainPen(canvas, stroke, effectiveColor, renderCache)
             PenTool.PENCIL -> drawPencil(canvas, stroke, effectiveColor)
             PenTool.ERASER_STROKE, PenTool.ERASER_AREA -> Unit
         }
     }
 
-    private fun drawHighlighter(canvas: Canvas, stroke: VectorStroke, colorArgb: Int) {
-        val pts = stroke.points
-        val alphaInt = ((stroke.opacity.coerceIn(0.15f, 0.55f)) * 255f).toInt().coerceIn(38, 130)
+    private fun drawHighlighter(
+        canvas: Canvas,
+        stroke: VectorStroke,
+        colorArgb: Int,
+        renderCache: StrokeRenderCache?,
+    ) {
+        val alphaInt = ((stroke.opacity.coerceIn(0.12f, 0.70f)) * 255f).toInt().coerceIn(32, 178)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = colorArgb
             alpha = alphaInt
@@ -97,13 +218,18 @@ object BrushRenderer {
             strokeCap = Paint.Cap.SQUARE
             strokeJoin = Paint.Join.ROUND
         }
-        val path = buildSmoothPath(pts)
+        val path = renderCache?.smoothPathFor(stroke) ?: buildSmoothPath(stroke.points)
         canvas.drawPath(path, paint)
     }
 
-    private fun drawBallpoint(canvas: Canvas, stroke: VectorStroke, colorArgb: Int) {
+    private fun drawBallpoint(
+        canvas: Canvas,
+        stroke: VectorStroke,
+        colorArgb: Int,
+        renderCache: StrokeRenderCache?,
+    ) {
         val pts = stroke.points
-        val alphaInt = (stroke.opacity.coerceIn(0.1f, 1f) * 255f).toInt()
+        val alphaInt = (stroke.opacity.coerceIn(0.08f, 1f) * 255f).toInt()
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = colorArgb
             alpha = alphaInt
@@ -118,14 +244,14 @@ object BrushRenderer {
             return
         }
 
-        // Auto-shapes or uniform pressure strokes draw fastest as a single smooth quadratic path
+        // Auto-shapes or uniform pressure strokes draw fastest as a single cached smooth GPU path
         if (stroke.isAutoShape || !hasPressureVariation(pts)) {
             paint.strokeWidth = stroke.baseWidth
-            canvas.drawPath(buildSmoothPath(pts), paint)
+            val path = renderCache?.smoothPathFor(stroke) ?: buildSmoothPath(pts)
+            canvas.drawPath(path, paint)
             return
         }
 
-        // Subtle pressure-responsive segmented quadratic curves for crisp ballpoint feel
         var prevMidX = pts[0].x
         var prevMidY = pts[0].y
         val segPath = Path()
@@ -151,9 +277,14 @@ object BrushRenderer {
         canvas.drawLine(prevMidX, prevMidY, last.x, last.y, paint)
     }
 
-    private fun drawFountainPen(canvas: Canvas, stroke: VectorStroke, colorArgb: Int) {
+    private fun drawFountainPen(
+        canvas: Canvas,
+        stroke: VectorStroke,
+        colorArgb: Int,
+        renderCache: StrokeRenderCache?,
+    ) {
         val pts = stroke.points
-        val alphaInt = (stroke.opacity.coerceIn(0.1f, 1f) * 255f).toInt()
+        val alphaInt = (stroke.opacity.coerceIn(0.08f, 1f) * 255f).toInt()
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = colorArgb
             alpha = alphaInt
@@ -170,11 +301,11 @@ object BrushRenderer {
 
         if (stroke.isAutoShape) {
             paint.strokeWidth = stroke.baseWidth
-            canvas.drawPath(buildSmoothPath(pts), paint)
+            val path = renderCache?.smoothPathFor(stroke) ?: buildSmoothPath(pts)
+            canvas.drawPath(path, paint)
             return
         }
 
-        // Expressive calligraphy modulation: pressure + velocity + 45° nib direction bias
         val nibAngleRad = Math.toRadians(45.0)
         val nibCos = cos(nibAngleRad).toFloat()
         val nibSin = sin(nibAngleRad).toFloat()
@@ -191,11 +322,10 @@ object BrushRenderer {
             val dy = p1.y - p0.y
             val dist = hypot(dx, dy).coerceAtLeast(0.01f)
             val dt = p1.dtMs.coerceAtLeast(4).toFloat()
-            val velocity = dist / dt // pt per ms
+            val velocity = dist / dt
 
             val pressure = ((p0.pressure + p1.pressure) * 0.5f).coerceIn(0.08f, 1.3f)
             val velocityFactor = (1.18f - (velocity * 0.28f)).coerceIn(0.55f, 1.20f)
-            // Strokes perpendicular to 45° nib are thicker; strokes parallel are razor-thin
             val dirCross = kotlin.math.abs((dx / dist) * nibSin - (dy / dist) * nibCos)
             val nibFactor = 0.68f + dirCross * 0.56f
             val tiltBonus = 1f + (p1.tilt.coerceIn(0f, 1.2f) * 0.25f)
@@ -225,8 +355,7 @@ object BrushRenderer {
         val pts = stroke.points
         if (pts.isEmpty()) return
 
-        // Graphite soft core + micro-grain texture scatter + tilt shading width
-        val baseAlpha = (stroke.opacity.coerceIn(0.15f, 1f) * 195f).toInt().coerceIn(30, 210)
+        val baseAlpha = (stroke.opacity.coerceIn(0.10f, 1f) * 195f).toInt().coerceIn(24, 210)
         val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = colorArgb
             style = Paint.Style.STROKE
@@ -254,16 +383,15 @@ object BrushRenderer {
             val p1 = pts[i]
             val pressure = ((p0.pressure + p1.pressure) * 0.5f).coerceIn(0.15f, 1.2f)
             val tilt = p1.tilt.coerceIn(0f, 1.3f)
-            // Tilting stylus > 0.45 rad produces wider, softer graphite shading!
             val tiltShadeFactor = if (tilt > 0.45f) 1f + (tilt - 0.45f) * 2.2f else 1f
             val width = (stroke.baseWidth * (0.7f + pressure * 0.55f) * tiltShadeFactor)
                 .coerceIn(0.8f, stroke.baseWidth * 3.4f)
 
             val segAlpha = (baseAlpha * (0.55f + pressure * 0.45f) / (1f + (tiltShadeFactor - 1f) * 0.35f))
-                .toInt().coerceIn(28, 225)
+                .toInt().coerceIn(22, 225)
 
             corePaint.strokeWidth = width
-            corePaint.alpha = (segAlpha * 0.72f).toInt().coerceIn(20, 200)
+            corePaint.alpha = (segAlpha * 0.72f).toInt().coerceIn(18, 200)
 
             val midX = (p0.x + p1.x) * 0.5f
             val midY = (p0.y + p1.y) * 0.5f
@@ -272,10 +400,9 @@ object BrushRenderer {
             segPath.quadTo(p0.x, p0.y, midX, midY)
             canvas.drawPath(segPath, corePaint)
 
-            // Deterministic graphite grain speckles along the segment
             val dist = hypot(p1.x - p0.x, p1.y - p0.y)
             val dots = min(6, max(1, (dist / 3.5f).toInt()))
-            grainPaint.alpha = (segAlpha * 0.55f).toInt().coerceIn(18, 160)
+            grainPaint.alpha = (segAlpha * 0.55f).toInt().coerceIn(14, 160)
             for (k in 0 until dots) {
                 val h = ((seedBase * 31 + i * 17 + k * 53) and 0xFFFF)
                 val t = (k + 0.5f) / dots

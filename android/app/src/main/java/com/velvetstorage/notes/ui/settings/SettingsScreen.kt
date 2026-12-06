@@ -4,7 +4,6 @@ import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -27,17 +26,21 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Logout
-import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -77,6 +80,8 @@ import com.velvetstorage.notes.data.drive.DriveSyncWorker
 import com.velvetstorage.notes.data.drive.TokenFetchResult
 import com.velvetstorage.notes.data.model.PaperColor
 import com.velvetstorage.notes.data.model.PaperTemplate
+import com.velvetstorage.notes.engine.StylusShortcutAction
+import com.velvetstorage.notes.engine.StylusShortcutConfig
 import com.velvetstorage.notes.ui.theme.VelvetColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -85,9 +90,18 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class StylusKeyTestInfo(
+    val keyCodeName: String,
+    val slotLabel: String,
+    val gestureLabel: String,
+    val mappedActionLabel: String,
+    val timestampMs: Long,
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
+    latestKeyTest: StylusKeyTestInfo? = null,
     onNavigateBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -161,7 +175,117 @@ fun SettingsScreen(
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // 1. Google Drive Sync Card
+            // 1. Xiaomi Smart Pen Shortcuts (PageUp / PageDown Tap & Hold) + Live Key Tester
+            SettingsCard(title = "Shortcut Xiaomi Smart Pen (PageUp / PageDown)") {
+                Text(
+                    text = "Tombol samping Xiaomi Smart Pen terdeteksi sebagai KEYCODE_PAGE_UP dan KEYCODE_PAGE_DOWN. Atur aksi Tap (tekan singkat) dan Hold (tahan ≥260ms) secara terpisah:",
+                    color = VelvetColors.TextSecondary,
+                    fontSize = 12.5.sp,
+                )
+
+                // Live Stylus Button Tester Box
+                Surface(
+                    color = VelvetColors.BgAbyss,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (latestKeyTest != null) VelvetColors.P3RCyan else VelvetColors.BorderSubtle,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Draw,
+                            contentDescription = null,
+                            tint = if (latestKeyTest != null) VelvetColors.P3RCyan else VelvetColors.TextMuted,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Tes Tombol Stylus Langsung",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                            )
+                            if (latestKeyTest == null) {
+                                Text(
+                                    text = "Tekan singkat atau tahan tombol samping Smart Pen sekarang untuk melihat deteksi PageUp/PageDown.",
+                                    color = VelvetColors.TextMuted,
+                                    fontSize = 11.5.sp,
+                                )
+                            } else {
+                                Text(
+                                    text = "${latestKeyTest.keyCodeName} (${latestKeyTest.slotLabel}) • ${latestKeyTest.gestureLabel}",
+                                    color = VelvetColors.P3RCyan,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                )
+                                Text(
+                                    text = "Aksi aktif: ${latestKeyTest.mappedActionLabel}",
+                                    color = VelvetColors.Mint,
+                                    fontSize = 11.5.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val sc = settings.stylusShortcuts
+                val tapOptions = remember { StylusShortcutAction.entries.filterNot { it.isTemporaryHold } }
+                val holdOptions = remember { StylusShortcutAction.entries }
+
+                ShortcutDropdownRow(
+                    label = "PageUp — Tap (Tekan Singkat)",
+                    selected = sc.pageUpTap,
+                    options = tapOptions,
+                    onSelect = { act ->
+                        app.settingsStore.update { it.copy(stylusShortcuts = it.stylusShortcuts.copy(pageUpTap = act)) }
+                    },
+                )
+                ShortcutDropdownRow(
+                    label = "PageUp — Hold (Tahan)",
+                    selected = sc.pageUpHold,
+                    options = holdOptions,
+                    onSelect = { act ->
+                        app.settingsStore.update { it.copy(stylusShortcuts = it.stylusShortcuts.copy(pageUpHold = act)) }
+                    },
+                )
+                ShortcutDropdownRow(
+                    label = "PageDown — Tap (Tekan Singkat)",
+                    selected = sc.pageDownTap,
+                    options = tapOptions,
+                    onSelect = { act ->
+                        app.settingsStore.update { it.copy(stylusShortcuts = it.stylusShortcuts.copy(pageDownTap = act)) }
+                    },
+                )
+                ShortcutDropdownRow(
+                    label = "PageDown — Hold (Tahan)",
+                    selected = sc.pageDownHold,
+                    options = holdOptions,
+                    onSelect = { act ->
+                        app.settingsStore.update { it.copy(stylusShortcuts = it.stylusShortcuts.copy(pageDownHold = act)) }
+                    },
+                )
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(
+                        onClick = {
+                            app.settingsStore.update { it.copy(stylusShortcuts = StylusShortcutConfig()) }
+                            scope.launch { snackbarHostState.showSnackbar("Shortcut Smart Pen dikembalikan ke default.") }
+                        },
+                    ) {
+                        Icon(Icons.Default.RestartAlt, null, tint = VelvetColors.P3RAqua, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Reset Default", color = VelvetColors.P3RAqua, fontSize = 12.sp)
+                    }
+                }
+            }
+
+            // 2. Google Drive Sync Card
             SettingsCard(title = "Sinkronisasi Google Drive (Windows ↔ Android)") {
                 Text(
                     text = "Pilih akun Google dan folder kuliah yang sama dengan Velvet Storage Windows. PDF catatan langsung tampil di Windows, sementara stroke vektor editable disimpan aman di folder tersembunyi .velvet/.",
@@ -344,7 +468,7 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. Stylus & Canvas Defaults Card
+            // 3. Stylus & Canvas Defaults Card
             SettingsCard(title = "Stylus, Palm Rejection & Kanvas") {
                 ToggleSettingRow(
                     title = "Palm Rejection Native (Hanya Stylus Menggambar)",
@@ -405,7 +529,7 @@ fun SettingsScreen(
                 }
             }
 
-            // 3. Recent Sync Activity Logs
+            // 4. Recent Sync Activity Logs
             if (syncLogs.isNotEmpty()) {
                 SettingsCard(title = "Riwayat Sinkronisasi Terakhir") {
                     syncLogs.take(5).forEach { entry ->
@@ -432,7 +556,7 @@ fun SettingsScreen(
                 }
             }
 
-            // 4. Developer / OAuth Info Box
+            // 5. Developer / OAuth Info Box
             SettingsCard(title = "Info Koneksi Google Cloud Android") {
                 Text(
                     text = "Agar tombol Login Google langsung berfungsi di APK debug/release pribadi, tambahkan OAuth Client ID bertipe Android di Google Cloud Console pada proyek yang sama dengan Velvet Storage Windows:\n" +
@@ -514,6 +638,76 @@ fun SettingsScreen(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun ShortcutDropdownRow(
+    label: String,
+    selected: StylusShortcutAction,
+    options: List<StylusShortcutAction>,
+    onSelect: (StylusShortcutAction) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.weight(1f).padding(end = 10.dp),
+        )
+        Box {
+            Surface(
+                onClick = { expanded = true },
+                shape = RoundedCornerShape(10.dp),
+                color = VelvetColors.BgCard,
+                border = BorderStroke(1.dp, VelvetColors.BorderHighlight.copy(alpha = 0.7f)),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = selected.label,
+                        color = VelvetColors.P3RIce,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Icon(Icons.Default.ArrowDropDown, null, tint = VelvetColors.P3RCyan, modifier = Modifier.size(18.dp))
+                }
+            }
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+                containerColor = VelvetColors.BgPanel,
+            ) {
+                options.forEach { act ->
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = act.label,
+                                color = if (act == selected) VelvetColors.P3RCyan else VelvetColors.TextPrimary,
+                                fontWeight = if (act == selected) FontWeight.Bold else FontWeight.Normal,
+                                fontSize = 13.sp,
+                            )
+                        },
+                        onClick = {
+                            expanded = false
+                            onSelect(act)
+                        },
+                    )
+                }
+            }
+        }
     }
 }
 
