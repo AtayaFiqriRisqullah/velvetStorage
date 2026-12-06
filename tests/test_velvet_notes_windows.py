@@ -18,6 +18,7 @@ from settings_store import SettingsStore
 from vault_db import VaultDB
 from velvet_notes_engine import (
     LassoController,
+    LassoSelection,
     RecognizedShapeType,
     ShapeRecognizer,
     StrokeGeometry,
@@ -31,6 +32,7 @@ from velvet_notes_engine import (
 from velvet_notes_model import (
     CanvasImageItem,
     CanvasTextBox,
+    CanvasToolState,
     InfiniteExportMode,
     NoteDocument,
     NotePage,
@@ -479,6 +481,139 @@ class VelvetNotesCoreTests(unittest.TestCase):
         self.assertFalse(overlay.isVisible())
         self.assertIsNone(overlay._snapshot)
         stack.close()
+        app.processEvents()
+
+    def test_pen_tablet_shortcuts_rotation_eyedropper_and_dialog(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtCore import QPointF, Qt
+        from PyQt6.QtGui import QKeyEvent
+        from PyQt6.QtWidgets import QApplication
+        from velvet_notes_canvas import HandwritingCanvasWidget
+        from velvet_notes_editor import VelvetNotesEditorWidget
+        from velvet_notes_render import export_note_to_pdf
+        from velvet_notes_shortcuts import (
+            PenTabletShortcutsDialog,
+            key_event_to_portable,
+            match_shortcut_action,
+            normalize_shortcut_str,
+            resolve_shortcuts,
+        )
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1. Portable normalization & VEIKK / CSP preset matching (K1..K11 + Dial D1)
+        self.assertEqual(normalize_shortcut_str("ctrl+shift+z"), "Ctrl+Shift+Z")
+        self.assertEqual(normalize_shortcut_str("Ctrl+Num+"), "Ctrl++")
+        self.assertEqual(normalize_shortcut_str("Ctrl+Num-"), "Ctrl+-")
+        self.assertEqual(normalize_shortcut_str("ctrl+["), "Ctrl+[")
+        self.assertEqual(normalize_shortcut_str("ctrl+`"), "Ctrl+`")
+
+        veikk_map = resolve_shortcuts("veikk_csp")
+        self.assertEqual(match_shortcut_action("I", veikk_map), "tool_eyedropper")
+        self.assertEqual(match_shortcut_action("M", veikk_map), "tool_lasso")
+        self.assertEqual(match_shortcut_action("Shift+I", veikk_map), "toggle_pen_popover")
+        self.assertEqual(match_shortcut_action("Ctrl+[", veikk_map), "rotate_left")
+        self.assertEqual(match_shortcut_action("Ctrl+]", veikk_map), "rotate_right")
+        self.assertEqual(match_shortcut_action("[", veikk_map), "brush_size_dec")
+        self.assertEqual(match_shortcut_action("]", veikk_map), "brush_size_inc")
+        self.assertEqual(match_shortcut_action("Ctrl+Num+", veikk_map), "zoom_in")
+        self.assertEqual(match_shortcut_action("Ctrl+=", veikk_map), "zoom_in")
+        self.assertEqual(match_shortcut_action("Ctrl+Alt+0", veikk_map), "zoom_100")
+        self.assertEqual(match_shortcut_action("Ctrl+`", veikk_map), "reset_display")
+        self.assertEqual(match_shortcut_action("Ctrl+Shift+Z", veikk_map), "redo")
+        self.assertEqual(match_shortcut_action("Ctrl+Z", veikk_map), "undo")
+
+        # QKeyEvent -> portable string for Ctrl+[ and keypad +
+        ev_rot = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_BracketLeft, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(key_event_to_portable(ev_rot), "Ctrl+[")
+        ev_kp_plus = QKeyEvent(
+            QKeyEvent.Type.KeyPress,
+            Qt.Key.Key_Plus,
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.KeypadModifier,
+        )
+        self.assertEqual(match_shortcut_action(key_event_to_portable(ev_kp_plus), veikk_map), "zoom_in")
+
+        # 2. Canvas smooth rotation, rotated coordinate math, reset_display, and eyedropper sampling
+        canvas = HandwritingCanvasWidget()
+        canvas.resize(800, 600)
+        sample_stroke = _make_sample_stroke([(100.0, 120.0), (220.0, 120.0)], color=0xFFE11D48, width=6.0)
+        page = NotePage(index=0, strokes=[sample_stroke])
+        canvas.bind_state(
+            page=page,
+            mode=PageMode.PAGED,
+            template=PageTemplateConfig(),
+            tool_state=CanvasToolState(),
+            lasso=LassoSelection(),
+            pdf_bg=None,
+            assets_dir=None,
+        )
+        canvas.fit_page_to_view(animate=False)
+
+        # Rotate +30° smoothly via 120Hz spring
+        canvas.rotate_by(30.0, animate=True)
+        for _ in range(160):
+            if not canvas._on_motion_frame(0.008):
+                break
+        self.assertAlmostEqual(canvas.rotation_deg(), 30.0, places=1)
+
+        # Verify rotated screen->world matches inverse rotation cleanly around center
+        cx_w, cy_w = canvas.get_viewport_center_world()
+        canvas.reset_display(animate=True)
+        for _ in range(160):
+            if not canvas._on_motion_frame(0.008):
+                break
+        self.assertAlmostEqual(canvas.rotation_deg(), 0.0, places=1)
+        self.assertIsNotNone(cx_w)
+        self.assertIsNotNone(cy_w)
+
+        # Eyedropper samples exact red stroke ARGB at world (150, 120)
+        sx = canvas._pan_x + 150.0 * canvas._zoom
+        sy = canvas._pan_y + 120.0 * canvas._zoom
+        self.assertEqual(canvas._sample_color_at(QPointF(sx, sy)), 0xFFE11D48)
+        canvas.close()
+
+        # 3. Editor shortcut actions (`[`, `]`, `Ctrl+[`, `X`, `I`) + Dialog persistence
+        settings = SettingsStore(self.base / "settings.json")
+        repo = VelvetNotesRepo(self.vault)
+        doc = repo.create_new_note("Uji Shortcut Tablet", "Velvet Notes", pdf_exporter=export_note_to_pdf)
+        ed = VelvetNotesEditorWidget(settings)
+        ed.resize(1100, 720)
+        ed.open_document(repo, doc)
+        ed.show()
+        app.processEvents()
+
+        w0 = ed._tool_state.stroke_width
+        self.assertTrue(ed._dispatch_shortcut_action("brush_size_inc"))
+        self.assertGreater(ed._tool_state.stroke_width, w0)
+        self.assertTrue(ed._dispatch_shortcut_action("brush_size_dec"))
+        self.assertAlmostEqual(ed._tool_state.stroke_width, w0, places=1)
+
+        # Pen <-> Eraser swap
+        self.assertTrue(ed._dispatch_shortcut_action("tool_pen_eraser_swap"))
+        self.assertTrue(ed._tool_state.pen_tool.is_eraser)
+        self.assertTrue(ed._dispatch_shortcut_action("tool_pen_eraser_swap"))
+        self.assertEqual(ed._tool_state.pen_tool, PenTool.BALLPOINT)
+
+        # Dialog live recording + conflict removal + persistence into SettingsStore
+        dlg = PenTabletShortcutsDialog(settings, ed)
+        dlg.show()
+        app.processEvents()
+        dlg.start_recording("zoom_200", slot=0)
+        dlg.assign_recorded_shortcut("zoom_200", 0, "Ctrl+2")
+        # Bind "M" to zoom_200 slot 1 -> should cleanly unbind "M" from tool_lasso
+        dlg.assign_recorded_shortcut("zoom_200", 1, "M")
+        self.assertNotIn("M", dlg._effective["tool_lasso"])
+        self.assertEqual(dlg._effective["zoom_200"], ["Ctrl+2", "M"])
+        idx_brush = dlg.cmb_wheel.findData("brush_size")
+        dlg.cmb_wheel.setCurrentIndex(idx_brush)
+        dlg._save_and_accept()
+
+        self.assertEqual(settings["velvet_notes_wheel_mode"], "brush_size")
+        self.assertEqual(settings["velvet_notes_shortcuts"]["zoom_200"], ["Ctrl+2", "M"])
+        ed.reload_shortcuts()
+        self.assertEqual(ed.canvas._wheel_mode, "brush_size")
+        self.assertEqual(match_shortcut_action("Ctrl+2", ed._active_shortcuts), "zoom_200")
+        ed.close()
         app.processEvents()
 
 

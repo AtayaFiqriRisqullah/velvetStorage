@@ -192,6 +192,21 @@ class MainActivity : ComponentActivity() {
 
         val slot = StylusShortcutStateMachine.keyCodeToSlot(event.keyCode)
         if (slot == null) {
+            if (
+                screen is AppScreen.Editor
+                && event.action == KeyEvent.ACTION_DOWN
+                && currentFocus !is android.widget.EditText
+            ) {
+                val handled = activeEditorViewModel?.handleHardwareTabletKey(
+                    keyCode = event.keyCode,
+                    isCtrl = event.isCtrlPressed,
+                    isShift = event.isShiftPressed,
+                ) == true
+                if (handled) {
+                    window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    return true
+                }
+            }
             return super.dispatchKeyEvent(event)
         }
 

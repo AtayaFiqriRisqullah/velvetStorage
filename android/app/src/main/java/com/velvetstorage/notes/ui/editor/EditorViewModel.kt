@@ -364,6 +364,88 @@ class EditorViewModel(
         }
     }
 
+    fun stepActiveToolSize(delta: Int) {
+        if (delta == 0) return
+        val sign = if (delta > 0) 1f else -1f
+        val ts = _uiState.value.toolState
+        val next = when (ts.penTool) {
+            PenTool.HIGHLIGHTER -> (ts.highlighterWidth + sign * 2f).coerceIn(6f, 44f)
+            PenTool.ERASER_STROKE, PenTool.ERASER_AREA -> (ts.eraserRadius + sign * 3f).coerceIn(6f, 52f)
+            else -> {
+                val step = if (ts.strokeWidth < 4f) 0.4f else 0.8f
+                (ts.strokeWidth + sign * step).coerceIn(0.8f, 18f)
+            }
+        }
+        updateStrokeWidth(next)
+        val label = when (ts.penTool) {
+            PenTool.HIGHLIGHTER -> "Lebar Stabilo: %.1fpt".format(next)
+            PenTool.ERASER_STROKE, PenTool.ERASER_AREA -> "Ukuran Penghapus: %.1fpt".format(next)
+            else -> "Ketebalan Pena: %.1fpt".format(next)
+        }
+        _uiState.update { it.copy(toastMessage = label) }
+    }
+
+    /**
+     * Handles USB-OTG Pen Tablet (VEIKK / Huion / Wacom / XP-Pen) & Hardware Keyboard shortcuts
+     * inside the Android Editor for seamless cross-platform muscle memory with Windows.
+     */
+    fun handleHardwareTabletKey(keyCode: Int, isCtrl: Boolean, isShift: Boolean): Boolean {
+        if (isCtrl) {
+            return when (keyCode) {
+                android.view.KeyEvent.KEYCODE_Z -> {
+                    if (isShift) redo() else undo()
+                    true
+                }
+                android.view.KeyEvent.KEYCODE_Y -> {
+                    redo()
+                    true
+                }
+                android.view.KeyEvent.KEYCODE_S -> {
+                    saveAndExportNow(triggerImmediateDriveSync = false)
+                    _uiState.update { it.copy(toastMessage = "Tersimpan & PDF diperbarui") }
+                    true
+                }
+                else -> false
+            }
+        }
+        return when (keyCode) {
+            android.view.KeyEvent.KEYCODE_B -> { selectPenTool(PenTool.BALLPOINT); true }
+            android.view.KeyEvent.KEYCODE_F -> { selectPenTool(PenTool.FOUNTAIN); true }
+            android.view.KeyEvent.KEYCODE_P -> { selectPenTool(PenTool.PENCIL); true }
+            android.view.KeyEvent.KEYCODE_H -> { selectPenTool(PenTool.HIGHLIGHTER); true }
+            android.view.KeyEvent.KEYCODE_E -> {
+                val cur = _uiState.value.toolState.penTool
+                val nxt = if (cur == PenTool.ERASER_STROKE) PenTool.ERASER_AREA else PenTool.ERASER_STROKE
+                selectPenTool(nxt)
+                true
+            }
+            android.view.KeyEvent.KEYCODE_X -> {
+                val cur = _uiState.value.toolState.penTool
+                if (cur == PenTool.ERASER_STROKE || cur == PenTool.ERASER_AREA) {
+                    selectPenTool(PenTool.BALLPOINT)
+                } else {
+                    selectPenTool(PenTool.ERASER_STROKE)
+                }
+                true
+            }
+            android.view.KeyEvent.KEYCODE_L, android.view.KeyEvent.KEYCODE_M -> {
+                selectInteractionMode(CanvasInteractionMode.LASSO)
+                true
+            }
+            android.view.KeyEvent.KEYCODE_T -> {
+                selectInteractionMode(CanvasInteractionMode.TEXT_PLACE)
+                true
+            }
+            android.view.KeyEvent.KEYCODE_LEFT_BRACKET -> { stepActiveToolSize(-1); true }
+            android.view.KeyEvent.KEYCODE_RIGHT_BRACKET -> { stepActiveToolSize(1); true }
+            android.view.KeyEvent.KEYCODE_C -> { togglePenPopover(); true }
+            android.view.KeyEvent.KEYCODE_I -> { if (isShift) { togglePenPopover(); true } else false }
+            android.view.KeyEvent.KEYCODE_TAB -> { toggleToolbarCollapsed(); true }
+            android.view.KeyEvent.KEYCODE_FORWARD_DEL -> { deleteLassoSelection(); true }
+            else -> false
+        }
+    }
+
     /**
      * Executes Xiaomi Smart Pen (`KEYCODE_PAGE_UP` / `KEYCODE_PAGE_DOWN`) Tap & Hold events!
      */

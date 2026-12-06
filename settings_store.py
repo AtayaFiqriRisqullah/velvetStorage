@@ -135,7 +135,19 @@ SETTINGS_DEFAULTS: dict = {
     "velvet_notes_fav_colors": [],           # Up to 8 custom ARGB ints
     "velvet_notes_tool_colors": {},          # tool -> ARGB int
     "velvet_notes_tool_widths": {},          # tool -> float pt
+
+    # Velvet Notes Pen Tablet & Keyboard Shortcuts (VEIKK / Wacom / Huion / XP-Pen)
+    "velvet_notes_shortcut_preset": "veikk_csp",        # "veikk_csp" | "photoshop" | "minimal"
+    "velvet_notes_shortcuts": {},                       # action_id -> list[str] (overrides)
+    "velvet_notes_wheel_mode": "scroll_ctrl_zoom",      # "scroll_ctrl_zoom" | "zoom" | "brush_size"
+    "velvet_notes_alt_hold_action": "eyedropper",       # "eyedropper" | "pan" | "eraser_stroke" | "eraser_area" | "none"
+    "velvet_notes_right_click_action": "pan",           # "pan" | "eraser_stroke" | "eraser_area" | "pen_erase_toggle" | "eyedropper"
 }
+
+VELVET_SHORTCUT_PRESETS: tuple[str, ...] = ("veikk_csp", "photoshop", "minimal")
+VELVET_WHEEL_MODES: tuple[str, ...] = ("scroll_ctrl_zoom", "zoom", "brush_size")
+VELVET_ALT_HOLD_ACTIONS: tuple[str, ...] = ("eyedropper", "pan", "eraser_stroke", "eraser_area", "none")
+VELVET_RIGHT_CLICK_ACTIONS: tuple[str, ...] = ("pan", "eraser_stroke", "eraser_area", "pen_erase_toggle", "eyedropper")
 
 _INT_RANGES: dict[str, tuple[int, int]] = {
     "max_sync_file_mb": (1, 2048),
@@ -229,6 +241,7 @@ class SettingsStore:
         d["velvet_notes_fav_colors"] = []
         d["velvet_notes_tool_colors"] = {}
         d["velvet_notes_tool_widths"] = {}
+        d["velvet_notes_shortcuts"] = {}
         return d
 
     def load(self) -> None:
@@ -274,6 +287,33 @@ class SettingsStore:
             elif key == "explorer_sort_by":
                 if isinstance(value, str) and value.strip().lower() in EXPLORER_SORT_MODES:
                     self.data[key] = value.strip().lower()
+            elif key == "velvet_notes_shortcut_preset":
+                if isinstance(value, str) and value.strip().lower() in VELVET_SHORTCUT_PRESETS:
+                    self.data[key] = value.strip().lower()
+            elif key == "velvet_notes_wheel_mode":
+                if isinstance(value, str) and value.strip().lower() in VELVET_WHEEL_MODES:
+                    self.data[key] = value.strip().lower()
+            elif key == "velvet_notes_alt_hold_action":
+                if isinstance(value, str) and value.strip().lower() in VELVET_ALT_HOLD_ACTIONS:
+                    self.data[key] = value.strip().lower()
+            elif key == "velvet_notes_right_click_action":
+                if isinstance(value, str) and value.strip().lower() in VELVET_RIGHT_CLICK_ACTIONS:
+                    self.data[key] = value.strip().lower()
+            elif key == "velvet_notes_shortcuts":
+                if isinstance(value, dict):
+                    cleaned_map: dict[str, list[str]] = {}
+                    for act_id, seqs in value.items():
+                        aid = str(act_id or "").strip()[:64]
+                        if not aid:
+                            continue
+                        if isinstance(seqs, str):
+                            seq_list = [seqs.strip()[:32]] if seqs.strip() else []
+                        elif isinstance(seqs, (list, tuple)):
+                            seq_list = [str(s).strip()[:32] for s in seqs if str(s).strip()][:3]
+                        else:
+                            continue
+                        cleaned_map[aid] = seq_list
+                    self.data[key] = cleaned_map
             elif key == "ignore_patterns":
                 if isinstance(value, (list, tuple)):
                     cleaned = [str(x).strip() for x in value if str(x).strip()]

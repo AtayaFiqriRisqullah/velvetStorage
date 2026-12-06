@@ -12,17 +12,15 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QBuffer, QEvent, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QImage,
     QKeyEvent,
-    QKeySequence,
     QLinearGradient,
     QMouseEvent,
     QPainter,
     QPen,
-    QShortcut,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -82,6 +80,12 @@ from velvet_notes_render import (
     export_note_to_pdf,
     qcolor_from_argb,
     render_pdf_page_qimage,
+)
+from velvet_notes_shortcuts import (
+    PenTabletShortcutsDialog,
+    key_event_to_portable,
+    match_shortcut_action,
+    resolve_shortcuts,
 )
 
 
@@ -803,6 +807,7 @@ class DocumentOptionsDialog(QDialog):
     infinite_export_changed = pyqtSignal(object)           # InfiniteExportMode
     save_now_requested = pyqtSignal()
     open_pdf_requested = pyqtSignal()
+    open_shortcuts_requested = pyqtSignal()
 
     def __init__(self, doc: NoteDocument, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -872,6 +877,9 @@ class DocumentOptionsDialog(QDialog):
         lay.addLayout(act_row)
 
         close_row = QHBoxLayout()
+        btn_sc = QPushButton("⌨ Shortcut Pen Tablet & Keyboard…")
+        btn_sc.clicked.connect(lambda: (self.accept(), self.open_shortcuts_requested.emit()))
+        close_row.addWidget(btn_sc)
         close_row.addStretch(1)
         b_close = QPushButton("Tutup")
         b_close.clicked.connect(self.accept)
@@ -943,6 +951,9 @@ class VelvetNotesEditorWidget(QWidget):
         self._quick_colors: list[int] = list(INK_PRESETS_LIGHT_PAPER[:3])
         self._custom_favorites: list[int] = []
         self._tool_state = CanvasToolState()
+        self._last_draw_tool: PenTool = PenTool.BALLPOINT
+        self._last_eraser_tool: PenTool = PenTool.ERASER_STROKE
+        self._active_shortcuts: dict[str, list[str]] = {}
         self._lasso = LassoSelection()
         self._toolbar_collapsed = False
         self._pen_popover_open = False
@@ -962,6 +973,10 @@ class VelvetNotesEditorWidget(QWidget):
         self.canvas.request_insert_text_at.connect(self._on_request_insert_text)
         self.canvas.zoom_changed.connect(self._on_zoom_changed)
         self.canvas.zoom_settled_for_pdf.connect(self._on_pdf_zoom_settled)
+        self.canvas.rotation_changed.connect(self._on_rotation_changed)
+        self.canvas.color_eyedropped.connect(self._on_color_eyedropped)
+        self.canvas.wheel_brush_size_delta.connect(self._step_brush_size)
+        self.canvas.toggle_pen_eraser_requested.connect(self._toggle_pen_eraser_swap)
         self.canvas.auto_shape_snapped.connect(self._on_auto_shape_snapped)
 
         # --- Floating Expanded Top Toolbar Pill ---
@@ -971,7 +986,7 @@ class VelvetNotesEditorWidget(QWidget):
         tb.setContentsMargins(8, 5, 8, 5)
         tb.setSpacing(3)
 
-        self.btn_back = _pill_btn("←", "Kembali & Simpan (Esc)")
+        self.btn_back = _pill_btn("←", "Kembali & Simpan")
         self.btn_back.clicked.connect(self.save_and_exit)
         tb.addWidget(self.btn_back)
 
@@ -987,7 +1002,7 @@ class VelvetNotesEditorWidget(QWidget):
         self.btn_eraser.clicked.connect(self._on_eraser_toolbar_clicked)
         tb.addWidget(self.btn_eraser)
 
-        self.btn_lasso = _pill_btn("⬡ Lasso", "Lasso Select (lingkari untuk geser/ubah ukuran/warna) [L]", checkable=True)
+        self.btn_lasso = _pill_btn("⬡ Lasso", "Lasso Select (lingkari untuk geser/ubah ukuran/warna) [L / M]", checkable=True)
         self.btn_lasso.clicked.connect(lambda: self._select_interaction_mode(CanvasInteractionMode.LASSO))
         tb.addWidget(self.btn_lasso)
 
@@ -1011,7 +1026,11 @@ class VelvetNotesEditorWidget(QWidget):
         self._quick_swatch_lay.setSpacing(5)
         tb.addWidget(self._quick_swatch_host)
 
-        self.btn_palette = _pill_btn("🎨", "Color Picker HSV, Ketebalan & Stabilizer", checkable=True)
+        self.btn_eyedropper = _pill_btn("💧", "Pipet Warna / Eyedropper [I atau tahan Alt]", checkable=True, min_w=32)
+        self.btn_eyedropper.clicked.connect(lambda: self._select_interaction_mode(CanvasInteractionMode.EYEDROPPER))
+        tb.addWidget(self.btn_eyedropper)
+
+        self.btn_palette = _pill_btn("🎨", "Color Picker HSV, Ketebalan & Stabilizer [C]", checkable=True)
         self.btn_palette.clicked.connect(self._toggle_pen_popover)
         tb.addWidget(self.btn_palette)
 
@@ -1021,21 +1040,25 @@ class VelvetNotesEditorWidget(QWidget):
         self.btn_undo.clicked.connect(self.undo)
         tb.addWidget(self.btn_undo)
 
-        self.btn_redo = _pill_btn("↷", "Redo (Ctrl+Y)")
+        self.btn_redo = _pill_btn("↷", "Redo (Ctrl+Shift+Z / Ctrl+Y)")
         self.btn_redo.clicked.connect(self.redo)
         tb.addWidget(self.btn_redo)
 
         tb.addWidget(self._vdiv())
 
-        self.btn_autoshape = _pill_btn("✨", "Auto-Shape Hold-to-Snap (~400ms)", checkable=True)
+        self.btn_autoshape = _pill_btn("✨", "Auto-Shape Hold-to-Snap (~400ms) [Shift+A]", checkable=True)
         self.btn_autoshape.clicked.connect(self._toggle_auto_shape)
         tb.addWidget(self.btn_autoshape)
+
+        self.btn_shortcuts = _pill_btn("⌨", "Pengaturan Shortcut Pen Tablet (VEIKK / Wacom / Huion) & Keyboard", min_w=32)
+        self.btn_shortcuts.clicked.connect(self.open_shortcuts_dialog)
+        tb.addWidget(self.btn_shortcuts)
 
         self.btn_more = _pill_btn("⋮", "Template Kertas, Warna, Ekspor & Simpan")
         self.btn_more.clicked.connect(self._open_doc_options)
         tb.addWidget(self.btn_more)
 
-        self.btn_collapse = _pill_btn("▴", "Lipat Toolbar")
+        self.btn_collapse = _pill_btn("▴", "Lipat Toolbar [Tab]")
         self.btn_collapse.clicked.connect(self._toggle_toolbar_collapsed)
         tb.addWidget(self.btn_collapse)
 
@@ -1194,6 +1217,11 @@ class VelvetNotesEditorWidget(QWidget):
         bp.setContentsMargins(8, 4, 8, 4)
         bp.setSpacing(3)
 
+        self.btn_rotation = _pill_btn("0°", "Klik untuk reset rotasi kanvas ke 0° (Ctrl+`)", min_w=38, height=28)
+        self.btn_rotation.clicked.connect(lambda: self.canvas.reset_rotation(animate=True))
+        self.btn_rotation.setVisible(False)
+        bp.addWidget(self.btn_rotation)
+
         self.btn_zoom = _pill_btn("100%", "Klik untuk pas ke layar (Ctrl+0)")
         self.btn_zoom.clicked.connect(lambda: self.canvas.fit_page_to_view(animate=True))
         bp.addWidget(self.btn_zoom)
@@ -1261,20 +1289,219 @@ class VelvetNotesEditorWidget(QWidget):
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self._hide_toast)
 
-        for seq, cb in (
-            ("Ctrl+Z", self.undo),
-            ("Ctrl+Y", self.redo),
-            ("Ctrl+Shift+Z", self.redo),
-            ("Ctrl+S", lambda: (self.save_now(), self._show_toast("Tersimpan & PDF diperbarui"))),
-            ("Ctrl+V", self._paste_clipboard_image),
-            ("Ctrl+0", lambda: self.canvas.fit_page_to_view(animate=True)),
-            ("Delete", self._delete_lasso),
-            ("PgUp", lambda: self.go_to_page(self._current_page_idx - 1)),
-            ("PgDown", lambda: self.go_to_page(self._current_page_idx + 1)),
-        ):
-            sc = QShortcut(QKeySequence(seq), self)
-            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            sc.activated.connect(cb)
+        self.canvas.installEventFilter(self)
+        self.installEventFilter(self)
+        self.reload_shortcuts()
+
+    def reload_shortcuts(self) -> None:
+        """Reload Pen Tablet & Keyboard shortcuts + Dial/Stylus hardware prefs from SettingsStore."""
+        preset = str(self.settings["velvet_notes_shortcut_preset"] or "veikk_csp")
+        overrides = self.settings["velvet_notes_shortcuts"] or {}
+        self._active_shortcuts = resolve_shortcuts(preset, overrides)
+        self.canvas.set_tablet_hardware_prefs(
+            wheel_mode=str(self.settings["velvet_notes_wheel_mode"] or "scroll_ctrl_zoom"),
+            alt_hold_action=str(self.settings["velvet_notes_alt_hold_action"] or "eyedropper"),
+            right_click_action=str(self.settings["velvet_notes_right_click_action"] or "pan"),
+        )
+
+    @staticmethod
+    def _is_text_input_focused() -> bool:
+        fw = QApplication.focusWidget()
+        return isinstance(fw, (QLineEdit, QPlainTextEdit))
+
+    def eventFilter(self, obj, event) -> bool:
+        if event is None or not self.isVisible():
+            return super().eventFilter(obj, event)
+        etype = event.type()
+        if etype == QEvent.Type.WindowDeactivate:
+            self.canvas.set_space_pan_held(False)
+            self.canvas.set_alt_hold(False)
+            return super().eventFilter(obj, event)
+
+        if etype == QEvent.Type.ShortcutOverride and isinstance(event, QKeyEvent):
+            if self._is_text_input_focused():
+                return super().eventFilter(obj, event)
+            key = event.key()
+            if key in (Qt.Key.Key_Space, Qt.Key.Key_Alt, Qt.Key.Key_Tab):
+                event.accept()
+                return True
+            portable = key_event_to_portable(event)
+            if portable and match_shortcut_action(portable, self._active_shortcuts) is not None:
+                event.accept()
+                return True
+
+        if etype == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+            if self._handle_editor_key_press(event):
+                return True
+
+        if etype == QEvent.Type.KeyRelease and isinstance(event, QKeyEvent):
+            if self._handle_editor_key_release(event):
+                return True
+
+        return super().eventFilter(obj, event)
+
+    def _handle_editor_key_press(self, event: QKeyEvent) -> bool:
+        if self._is_text_input_focused():
+            return False
+
+        key = event.key()
+        if key == Qt.Key.Key_Escape and self._pen_popover_open:
+            self._set_pen_popover_open(False)
+            event.accept()
+            return True
+
+        if key == Qt.Key.Key_Space:
+            if not event.isAutoRepeat():
+                self.canvas.set_space_pan_held(True)
+            event.accept()
+            return True
+
+        if key == Qt.Key.Key_Alt:
+            if not event.isAutoRepeat():
+                self.canvas.set_alt_hold(True)
+            event.accept()
+            return True
+
+        portable = key_event_to_portable(event)
+        if not portable:
+            return False
+        action_id = match_shortcut_action(portable, self._active_shortcuts)
+        if action_id is None:
+            return False
+        # Allow key repeat only for continuous actions (brush size, zoom, rotate, undo/redo)
+        repeatable = action_id in (
+            "brush_size_dec", "brush_size_inc", "zoom_in", "zoom_out",
+            "rotate_left", "rotate_right", "undo", "redo", "prev_page", "next_page",
+        )
+        if event.isAutoRepeat() and not repeatable:
+            event.accept()
+            return True
+        if self._dispatch_shortcut_action(action_id):
+            event.accept()
+            return True
+        return False
+
+    def _handle_editor_key_release(self, event: QKeyEvent) -> bool:
+        key = event.key()
+        if key == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self.canvas.set_space_pan_held(False)
+            event.accept()
+            return True
+        if key == Qt.Key.Key_Alt and not event.isAutoRepeat():
+            self.canvas.set_alt_hold(False)
+            event.accept()
+            return True
+        return False
+
+    def _dispatch_shortcut_action(self, action_id: str) -> bool:
+        if action_id == "tool_ballpoint":
+            self._select_pen_tool(PenTool.BALLPOINT)
+            return True
+        if action_id == "tool_fountain":
+            self._select_pen_tool(PenTool.FOUNTAIN)
+            return True
+        if action_id == "tool_pencil":
+            self._select_pen_tool(PenTool.PENCIL)
+            return True
+        if action_id == "tool_highlighter":
+            self._select_pen_tool(PenTool.HIGHLIGHTER)
+            return True
+        if action_id == "tool_eraser_toggle":
+            if self._tool_state.interaction_mode == CanvasInteractionMode.DRAW and self._tool_state.pen_tool.is_eraser:
+                nxt = PenTool.ERASER_AREA if self._tool_state.pen_tool == PenTool.ERASER_STROKE else PenTool.ERASER_STROKE
+                self._select_pen_tool(nxt)
+                self._show_toast(f"Mode: {nxt.label}")
+            else:
+                self._select_pen_tool(self._last_eraser_tool)
+            return True
+        if action_id == "tool_pen_eraser_swap":
+            self._toggle_pen_eraser_swap()
+            return True
+        if action_id == "tool_lasso":
+            self._select_interaction_mode(CanvasInteractionMode.LASSO)
+            return True
+        if action_id == "tool_text":
+            self._select_interaction_mode(CanvasInteractionMode.TEXT_PLACE)
+            return True
+        if action_id == "tool_eyedropper":
+            self._select_interaction_mode(CanvasInteractionMode.EYEDROPPER)
+            self._show_toast("Pipet Warna aktif — klik warna di kanvas")
+            return True
+        if action_id == "tool_hand":
+            self._select_interaction_mode(CanvasInteractionMode.HAND_PAN)
+            return True
+        if action_id == "brush_size_dec":
+            self._step_brush_size(-1)
+            return True
+        if action_id == "brush_size_inc":
+            self._step_brush_size(1)
+            return True
+        if action_id == "toggle_pen_popover":
+            self._toggle_pen_popover()
+            return True
+        if action_id == "cycle_quick_color":
+            self._cycle_quick_color()
+            return True
+        if action_id == "toggle_auto_shape":
+            self._toggle_auto_shape()
+            return True
+        if action_id == "rotate_left":
+            self.canvas.rotate_by(-15.0, animate=True)
+            return True
+        if action_id == "rotate_right":
+            self.canvas.rotate_by(15.0, animate=True)
+            return True
+        if action_id == "zoom_in":
+            self.canvas.set_zoom_around_center(self.canvas.zoom_scale() * 1.18, animate=True)
+            return True
+        if action_id == "zoom_out":
+            self.canvas.set_zoom_around_center(self.canvas.zoom_scale() / 1.18, animate=True)
+            return True
+        if action_id == "zoom_100":
+            self.canvas.set_zoom_around_center(1.0, animate=True)
+            return True
+        if action_id == "zoom_200":
+            self.canvas.set_zoom_around_center(2.0, animate=True)
+            return True
+        if action_id == "fit_screen":
+            self.canvas.fit_page_to_view(animate=True)
+            return True
+        if action_id == "reset_display":
+            self.canvas.reset_display(animate=True)
+            self._show_toast("Tampilan direset (0° + Fit)")
+            return True
+        if action_id == "undo":
+            self.undo()
+            return True
+        if action_id == "redo":
+            self.redo()
+            return True
+        if action_id == "save_pdf":
+            self.save_now()
+            self._show_toast("Tersimpan & PDF diperbarui")
+            return True
+        if action_id == "paste_image":
+            self._paste_clipboard_image()
+            return True
+        if action_id == "delete_lasso":
+            self._delete_lasso()
+            return True
+        if action_id == "prev_page":
+            self.go_to_page(self._current_page_idx - 1)
+            return True
+        if action_id == "next_page":
+            self.go_to_page(self._current_page_idx + 1)
+            return True
+        if action_id == "add_page":
+            self.add_new_page_after_current()
+            return True
+        if action_id == "toggle_page_strip":
+            self._toggle_page_strip()
+            return True
+        if action_id == "toggle_toolbar":
+            self._toggle_toolbar_collapsed()
+            return True
+        return False
 
     def _set_overlay_target(
         self,
@@ -1354,34 +1581,17 @@ class VelvetNotesEditorWidget(QWidget):
 
     def hideEvent(self, event) -> None:
         self._ui_ticker.stop()
+        self.canvas.set_space_pan_held(False)
+        self.canvas.set_alt_hold(False)
         super().hideEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
-            self.canvas.set_space_pan_held(True)
-            event.accept()
-            return
-        if event.key() == Qt.Key.Key_B:
-            self._select_pen_tool(PenTool.BALLPOINT)
-            return
-        if event.key() == Qt.Key.Key_H:
-            self._select_pen_tool(PenTool.HIGHLIGHTER)
-            return
-        if event.key() == Qt.Key.Key_E:
-            self._select_pen_tool(PenTool.ERASER_STROKE)
-            return
-        if event.key() == Qt.Key.Key_L:
-            self._select_interaction_mode(CanvasInteractionMode.LASSO)
-            return
-        if event.key() == Qt.Key.Key_T:
-            self._select_interaction_mode(CanvasInteractionMode.TEXT_PLACE)
+        if self._handle_editor_key_press(event):
             return
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
-            self.canvas.set_space_pan_held(False)
-            event.accept()
+        if self._handle_editor_key_release(event):
             return
         super().keyReleaseEvent(event)
 
@@ -1471,6 +1681,7 @@ class VelvetNotesEditorWidget(QWidget):
         self._set_overlay_target(self._toast_spring, self._toast_pill, self._fx_toast, False, instant=True)
 
         self._load_tool_prefs_for_doc(doc)
+        self.reload_shortcuts()
         self.canvas.reset_viewport_fit()
         self._sync_ui_and_canvas(fit_view=False)
         self._refresh_page_strip()
@@ -1594,6 +1805,7 @@ class VelvetNotesEditorWidget(QWidget):
         self.btn_lasso.setChecked(self._tool_state.interaction_mode == CanvasInteractionMode.LASSO)
         self.btn_text.setChecked(self._tool_state.interaction_mode == CanvasInteractionMode.TEXT_PLACE)
         self.btn_hand.setChecked(self._tool_state.interaction_mode == CanvasInteractionMode.HAND_PAN)
+        self.btn_eyedropper.setChecked(self._tool_state.interaction_mode == CanvasInteractionMode.EYEDROPPER)
         self.btn_palette.setChecked(self._pen_popover_open)
         self.btn_autoshape.setChecked(self._tool_state.auto_shape_hold_to_snap)
 
@@ -1753,6 +1965,10 @@ class VelvetNotesEditorWidget(QWidget):
 
         self._tool_state.interaction_mode = CanvasInteractionMode.DRAW
         self._tool_state.pen_tool = tool
+        if tool.is_eraser:
+            self._last_eraser_tool = tool
+        else:
+            self._last_draw_tool = tool
         if tool == PenTool.HIGHLIGHTER:
             self._tool_state.color_argb = rem_col
             if rem_w is not None:
@@ -2116,7 +2332,66 @@ class VelvetNotesEditorWidget(QWidget):
         dlg.infinite_export_changed.connect(self._on_infinite_export_changed)
         dlg.save_now_requested.connect(self._on_manual_save_now)
         dlg.open_pdf_requested.connect(self._on_open_exported_pdf)
+        dlg.open_shortcuts_requested.connect(self.open_shortcuts_dialog)
         dlg.exec()
+
+    def open_shortcuts_dialog(self) -> None:
+        dlg = PenTabletShortcutsDialog(self.settings, self)
+        dlg.shortcuts_applied.connect(self._on_shortcuts_applied)
+        dlg.exec()
+        self.canvas.setFocus()
+
+    def _on_shortcuts_applied(self) -> None:
+        self.reload_shortcuts()
+        self._show_toast("Shortcut Pen Tablet diperbarui")
+
+    def _step_brush_size(self, delta: int) -> None:
+        """Increment or decrement active pen/highlighter/eraser size (`[` / `]` or VEIKK Dial)."""
+        if delta == 0:
+            return
+        sign = 1 if delta > 0 else -1
+        t = self._tool_state.pen_tool
+        if t == PenTool.HIGHLIGHTER:
+            nxt = round(clamp(self._tool_state.highlighter_width + sign * 2.0, 6.0, 42.0), 1)
+            self._tool_state.highlighter_width = nxt
+            self._tool_widths[t] = nxt
+            label = f"Lebar Stabilo: {nxt:.1f}pt"
+        elif t.is_eraser:
+            nxt = round(clamp(self._tool_state.eraser_radius + sign * 3.0, 6.0, 48.0), 1)
+            self._tool_state.eraser_radius = nxt
+            self._tool_widths[t] = nxt
+            label = f"Ukuran Penghapus: {nxt:.1f}pt"
+        else:
+            step = 0.4 if self._tool_state.stroke_width < 4.0 else 0.8
+            nxt = round(clamp(self._tool_state.stroke_width + sign * step, 1.0, 14.0), 1)
+            self._tool_state.stroke_width = nxt
+            self._tool_widths[t] = nxt
+            label = f"Ketebalan Pena: {nxt:.1f}pt"
+        self._persist_tool_prefs()
+        self._sync_pen_popover_controls()
+        self.canvas.update()
+        self._show_toast(label)
+
+    def _toggle_pen_eraser_swap(self) -> None:
+        if self._tool_state.interaction_mode == CanvasInteractionMode.DRAW and self._tool_state.pen_tool.is_eraser:
+            self._select_pen_tool(self._last_draw_tool)
+            self._show_toast(f"Pena: {self._last_draw_tool.label}")
+        else:
+            self._select_pen_tool(self._last_eraser_tool)
+            self._show_toast(f"Penghapus: {self._last_eraser_tool.label}")
+
+    def _cycle_quick_color(self) -> None:
+        if not self._quick_colors:
+            return
+        cur_rgb = self._tool_state.color_argb & 0x00FFFFFF
+        idx = 0
+        for i, c in enumerate(self._quick_colors):
+            if (c & 0x00FFFFFF) == cur_rgb:
+                idx = (i + 1) % len(self._quick_colors)
+                break
+        chosen = self._quick_colors[idx]
+        self._on_quick_swatch_clicked(chosen)
+        self._show_toast(f"Warna: {to_hex_rgb(chosen)}")
 
     def _on_template_changed(self, style: PaperTemplate | None, paper: PaperColor | None) -> None:
         if self._doc is None:
@@ -2164,6 +2439,25 @@ class VelvetNotesEditorWidget(QWidget):
     def _on_zoom_changed(self, scale: float) -> None:
         self.btn_zoom.setText(f"{int(round(scale * 100))}%")
         self._layout_overlays()
+
+    def _on_rotation_changed(self, deg: float) -> None:
+        norm = ((deg + 180.0) % 360.0) - 180.0
+        rounded = int(round(norm))
+        if abs(rounded) < 1:
+            self.btn_rotation.setVisible(False)
+        else:
+            self.btn_rotation.setText(f"{rounded:+d}°" if rounded > 0 else f"{rounded}°")
+            self.btn_rotation.setVisible(True)
+        self._layout_overlays()
+
+    def _on_color_eyedropped(self, argb: int) -> None:
+        self._on_color_selected(argb)
+        if self._tool_state.interaction_mode == CanvasInteractionMode.EYEDROPPER:
+            self._tool_state.interaction_mode = CanvasInteractionMode.DRAW
+            if self._tool_state.pen_tool.is_eraser:
+                self._tool_state.pen_tool = self._last_draw_tool
+            self._sync_ui_and_canvas()
+        self._show_toast(f"Warna diambil: {to_hex_rgb(argb)}")
 
     def _on_pdf_zoom_settled(self, scale: float) -> None:
         page = self._current_page()

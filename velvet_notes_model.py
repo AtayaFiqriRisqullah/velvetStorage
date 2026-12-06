@@ -234,6 +234,7 @@ class CanvasInteractionMode(str, Enum):
     LASSO = "lasso"
     TEXT_PLACE = "text_place"
     HAND_PAN = "hand_pan"
+    EYEDROPPER = "eyedropper"
 
 
 INK_PRESETS_LIGHT_PAPER: list[int] = [
