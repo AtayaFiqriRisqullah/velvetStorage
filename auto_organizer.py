@@ -37,6 +37,7 @@ from indexer import (
     classify_doc_kind,
     classify_smart_category,
     detect_academic_metadata,
+    is_code_project_dir,
     is_ignored_path,
     is_messy_location,
     list_vault_folders,
@@ -104,11 +105,29 @@ class SortExecutionReport:
             self.errors = []
 
 
+def _is_inside_code_project(vault_root: Path, folder_rel: str, cache: dict[str, bool]) -> bool:
+    """Return True if `folder_rel` or any of its non-root parent folders is a code repository/project."""
+    clean = (folder_rel or "").strip("/")
+    if not clean:
+        return False
+    parts = [p for p in clean.split("/") if p]
+    cur = ""
+    for part in parts:
+        cur = f"{cur}/{part}" if cur else part
+        hit = cache.get(cur)
+        if hit is None:
+            hit = is_code_project_dir(vault_root / cur)
+            cache[cur] = hit
+        if hit:
+            return True
+    return False
+
+
 def _discover_course_targets(vault_root: Path, db: VaultDB, ignore_patterns: list[str] | None = None) -> list[tuple[str, str, int]]:
     """Return `[(folder_rel, course_name_lower, semester_num), ...]` sorted newest semester first."""
     targets: list[tuple[str, str, int]] = []
     seen: set[str] = set()
-    for rel_f in list_vault_folders(vault_root, ignore_patterns):
+    for rel_f in list_vault_folders(vault_root, ignore_patterns, skip_code_subtrees=True):
         parts = [p for p in rel_f.split("/") if p]
         if len(parts) == 2:
             sem, sem_num, course, _ = detect_academic_metadata(f"{rel_f}/_probe.txt")
@@ -255,6 +274,7 @@ def build_sort_plan(
 
     proposals: list[MoveProposal] = []
     reserved_dsts: set[str] = set()
+    code_proj_cache: dict[str, bool] = {}
 
     for it in all_items:
         src_rel = it["rel_path"]
@@ -269,6 +289,9 @@ def build_sort_plan(
         extracted = it.get("extracted_text") or ""
 
         if is_ignored_path(src_rel, ignore_patterns):
+            continue
+        # Never move files inside a detected OpenGL / Python / Git / IDE code project!
+        if _is_inside_code_project(root, folder_rel, code_proj_cache):
             continue
 
         dest_folder = ""

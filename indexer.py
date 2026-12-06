@@ -38,10 +38,55 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset({
     ".py", ".c", ".cpp", ".cc", ".h", ".hpp", ".cs", ".java", ".kt",
     ".js", ".jsx", ".ts", ".tsx", ".html", ".htm", ".css", ".scss",
     ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".sql", ".sh", ".bat", ".ps1", ".tex",
+    ".glsl", ".vert", ".frag", ".geom", ".comp", ".hlsl", ".wgsl",
 })
 IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
 OFFICE_EXTENSIONS: frozenset[str] = frozenset({".docx", ".pptx", ".xlsx"})
 NOTE_EXTENSIONS: frozenset[str] = frozenset({".md", ".markdown", ".txt"})
+
+# Study-focused extension sets (tailored for CS students who want PDFs/Docs/PPTs without coding clutter!)
+STRICT_ACADEMIC_EXTENSIONS: frozenset[str] = frozenset({
+    ".pdf", ".docx", ".doc", ".pptx", ".ppt", ".odt", ".odp", ".rtf",
+})
+ACADEMIC_DOC_EXTENSIONS: frozenset[str] = (
+    STRICT_ACADEMIC_EXTENSIONS
+    | frozenset({".xlsx", ".xls", ".ods"})
+    | IMAGE_EXTENSIONS
+)
+
+_CODE_PROJECT_MARKER_FILES: frozenset[str] = frozenset({
+    "cmakelists.txt",
+    "makefile",
+    "gnumakefile",
+    "package.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
+    "cargo.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "meson.build",
+    "composer.json",
+    "pubspec.yaml",
+    "glad.c",
+})
+_CODE_PROJECT_MARKER_DIRS: frozenset[str] = frozenset({
+    ".git",
+    ".vs",
+    "venv",
+    ".venv",
+    "node_modules",
+    "__pycache__",
+})
+_CODE_PROJECT_MARKER_EXTS: frozenset[str] = frozenset({
+    ".sln",
+    ".vcxproj",
+    ".csproj",
+    ".xcodeproj",
+    ".pro",
+})
 
 _SEMESTER_RE = re.compile(r"^(?:semester|sem|smt)[\s_\-]*(\d{1,2})\b", re.IGNORECASE)
 _ADMIN_KEYWORDS: tuple[str, ...] = (
@@ -85,6 +130,63 @@ def is_ignored_path(rel_posix: str, ignore_patterns: list[str] | tuple[str, ...]
             if fnmatch.fnmatch(seg.lower(), p_low):
                 return True
     return False
+
+
+def is_code_project_dir(dir_path: Path) -> bool:
+    """Return True if `dir_path` looks like a software/OpenGL/Python/Web repository or IDE project."""
+    try:
+        with os.scandir(dir_path) as it:
+            for entry in it:
+                low = entry.name.lower()
+                if entry.is_dir(follow_symlinks=False):
+                    if low in _CODE_PROJECT_MARKER_DIRS:
+                        return True
+                else:
+                    if low in _CODE_PROJECT_MARKER_FILES:
+                        return True
+                    for ext in _CODE_PROJECT_MARKER_EXTS:
+                        if low.endswith(ext):
+                            return True
+    except OSError:
+        return False
+    return False
+
+
+def should_include_file(
+    rel_posix: str,
+    ext: str,
+    *,
+    profile: str = "academic_docs",
+    notes_inbox_folder: str = "Velvet Notes",
+    in_code_project: bool = False,
+) -> bool:
+    """Decide whether a file should be indexed under the active CS-friendly filter profile.
+
+    Profiles:
+      * `academic_docs` (default): PDF, Word, PPT, Excel & Images (outside code repos) + user notes
+        created inside `notes_inbox_folder` (`Velvet Notes`). Inside detected code projects, ONLY
+        strict study docs (PDF, Word, PPT) are included so reports aren't missed while OpenGL/Python
+        source, shaders, textures, and repo README.md files stay completely out of the way.
+      * `strict_docs`: Strictly PDF, Word, PPT + user notes inside `notes_inbox_folder`.
+      * `all_files`: Include every non-ignored file (including code & all `.md` files).
+    """
+    prof = (profile or "academic_docs").strip().lower()
+    if prof == "all_files":
+        return True
+
+    e = (ext or "").lower()
+    inbox = (notes_inbox_folder or "Velvet Notes").replace("\\", "/").strip("/").lower()
+    low_rel = (rel_posix or "").replace("\\", "/").strip("/").lower()
+    if inbox and low_rel.startswith(inbox + "/") and e in NOTE_EXTENSIONS:
+        return True
+
+    if prof == "strict_docs":
+        return e in STRICT_ACADEMIC_EXTENSIONS
+
+    # Default: `academic_docs`
+    if in_code_project:
+        return e in STRICT_ACADEMIC_EXTENSIONS
+    return e in ACADEMIC_DOC_EXTENSIONS
 
 
 def detect_academic_metadata(rel_posix: str) -> tuple[str, int, str, bool]:
@@ -221,7 +323,7 @@ def classify_smart_category(
     return "Archives & Other"
 
 
-def extract_file_text(path: Path) -> str:
+def extract_file_text(path: Path, *, max_chars: int = MAX_TEXT_CHARS) -> str:
     """Safely extract searchable text from Markdown, code, PDF, DOCX, PPTX, or XLSX.
 
     Never raises on corrupt, encrypted, 0-byte, or oversized files.
@@ -233,17 +335,18 @@ def extract_file_text(path: Path) -> str:
     if st.st_size <= 0 or st.st_size > MAX_EXTRACT_BYTES:
         return ""
 
+    cap = max(256, min(MAX_TEXT_CHARS, int(max_chars)))
     ext = path.suffix.lower()
     if ext in TEXT_EXTENSIONS:
-        return _extract_plain_text(path)
+        return _extract_plain_text(path)[:cap]
     if ext == ".pdf":
-        return _extract_pdf_text(path)
+        return _extract_pdf_text(path)[:cap]
     if ext == ".docx":
-        return _extract_docx_text(path)
+        return _extract_docx_text(path)[:cap]
     if ext == ".pptx":
-        return _extract_pptx_text(path)
+        return _extract_pptx_text(path)[:cap]
     if ext == ".xlsx":
-        return _extract_xlsx_text(path)
+        return _extract_xlsx_text(path)[:cap]
     return ""
 
 
@@ -360,6 +463,7 @@ class ScanReport:
     indexed: int = 0
     skipped_unchanged: int = 0
     skipped_ignored: int = 0
+    skipped_code_or_filtered: int = 0
     removed_stale: int = 0
     error: str = ""
 
@@ -369,6 +473,8 @@ def scan_vault(
     db: VaultDB,
     ignore_patterns: list[str] | None = None,
     *,
+    file_filter_profile: str = "academic_docs",
+    notes_inbox_folder: str = "Velvet Notes",
     force_reindex: bool = False,
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[int, str], None] | None = None,
@@ -383,15 +489,26 @@ def scan_vault(
     known = {} if force_reindex else db.get_mtime_size_map()
     seen_rel: set[str] = set()
     patterns = ignore_patterns if ignore_patterns is not None else DEFAULT_IGNORE_PATTERNS
+    code_project_roots: set[str] = set()
 
     for dirpath, dirnames, filenames in os.walk(root):
         if cancel_check and cancel_check():
             return report
 
-        rel_dir = Path(dirpath).relative_to(root)
+        dp = Path(dirpath)
+        rel_dir = dp.relative_to(root)
         rel_dir_posix = "" if str(rel_dir) == "." else rel_dir.as_posix()
 
-        # Prune ignored directories in-place so os.walk never enters .git / node_modules
+        # Detect code repositories / OpenGL / Python / Node projects (never flag vault root itself)
+        in_code_project = False
+        if rel_dir_posix:
+            if any(rel_dir_posix == cp or rel_dir_posix.startswith(cp + "/") for cp in code_project_roots):
+                in_code_project = True
+            elif is_code_project_dir(dp):
+                code_project_roots.add(rel_dir_posix)
+                in_code_project = True
+
+        # Prune ignored directories in-place so os.walk never enters .git / venv / build / node_modules
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
             d_rel = f"{rel_dir_posix}/{d}" if rel_dir_posix else d
@@ -409,7 +526,18 @@ def scan_vault(
                 report.skipped_ignored += 1
                 continue
 
-            fpath = Path(dirpath) / fname
+            fpath = dp / fname
+            ext = fpath.suffix.lower()
+            if not should_include_file(
+                rel_posix,
+                ext,
+                profile=file_filter_profile,
+                notes_inbox_folder=notes_inbox_folder,
+                in_code_project=in_code_project,
+            ):
+                report.skipped_code_or_filtered += 1
+                continue
+
             try:
                 st = fpath.stat()
             except OSError:
@@ -423,13 +551,12 @@ def scan_vault(
                 report.skipped_unchanged += 1
                 continue
 
-            ext = fpath.suffix.lower()
             semester, sem_num, course, is_admin = detect_academic_metadata(rel_posix)
             doc_kind = classify_doc_kind(ext)
             smart_cat = classify_smart_category(
                 rel_posix, ext, semester=semester, course=course, is_admin=is_admin
             )
-            messy = is_messy_location(rel_dir_posix, semester, course, is_admin)
+            messy = False if in_code_project else is_messy_location(rel_dir_posix, semester, course, is_admin)
             extracted = extract_file_text(fpath)
 
             db.upsert_file(
@@ -456,7 +583,12 @@ def scan_vault(
     return report
 
 
-def list_vault_folders(vault_root: Path, ignore_patterns: list[str] | None = None) -> list[str]:
+def list_vault_folders(
+    vault_root: Path,
+    ignore_patterns: list[str] | None = None,
+    *,
+    skip_code_subtrees: bool = False,
+) -> list[str]:
     """Return sorted list of relative POSIX directory paths inside `vault_root`."""
     root = Path(vault_root)
     if not root.is_dir():
@@ -464,14 +596,19 @@ def list_vault_folders(vault_root: Path, ignore_patterns: list[str] | None = Non
     patterns = ignore_patterns if ignore_patterns is not None else DEFAULT_IGNORE_PATTERNS
     folders: list[str] = []
     for dirpath, dirnames, _ in os.walk(root):
-        rel_dir = Path(dirpath).relative_to(root)
+        dp = Path(dirpath)
+        rel_dir = dp.relative_to(root)
         rel_posix = "" if str(rel_dir) == "." else rel_dir.as_posix()
         kept: list[str] = []
         for d in sorted(dirnames):
             cand = f"{rel_posix}/{d}" if rel_posix else d
-            if not is_ignored_path(cand, patterns):
-                kept.append(d)
-                folders.append(cand)
+            if is_ignored_path(cand, patterns):
+                continue
+            folders.append(cand)
+            if skip_code_subtrees and is_code_project_dir(dp / d):
+                # Keep top-level project folder visible, but don't flood folder tree with src/include/shaders!
+                continue
+            kept.append(d)
         dirnames[:] = kept
     return folders
 

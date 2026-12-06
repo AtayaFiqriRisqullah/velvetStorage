@@ -22,9 +22,11 @@ from indexer import (
     NOTE_EXTENSIONS,
     create_markdown_note,
     detect_academic_metadata,
+    is_code_project_dir,
     is_ignored_path,
     is_messy_location,
     resolve_safe_vault_path,
+    should_include_file,
 )
 from vault_db import VaultDB
 
@@ -76,15 +78,33 @@ def find_duplicate_files(
     ignore_patterns: list[str] | None = None,
     *,
     min_bytes: int = 1,
+    file_filter_profile: str = "academic_docs",
+    notes_inbox_folder: str = "Velvet Notes",
 ) -> list[DuplicateGroup]:
-    """Find byte-identical duplicate files inside `vault_root` using fast size-first hashing."""
+    """Find byte-identical duplicate study files inside `vault_root` using fast size-first hashing.
+
+    Respects `file_filter_profile` and skips code project subtrees so boilerplate source/shader
+    files inside OpenGL/Python/Git repositories are never mistakenly flagged for deletion.
+    """
     root = Path(vault_root).resolve()
     if not root.is_dir():
         return []
 
     by_size: dict[int, list[tuple[str, Path]]] = {}
+    code_project_roots: set[str] = set()
     for dirpath, dirnames, filenames in os.walk(root):
         dp = Path(dirpath)
+        rel_dir = dp.relative_to(root)
+        rel_dir_posix = "" if str(rel_dir) == "." else rel_dir.as_posix()
+
+        in_code_project = False
+        if rel_dir_posix:
+            if any(rel_dir_posix == cp or rel_dir_posix.startswith(cp + "/") for cp in code_project_roots):
+                in_code_project = True
+            elif is_code_project_dir(dp):
+                code_project_roots.add(rel_dir_posix)
+                in_code_project = True
+
         kept: list[str] = []
         for dn in sorted(dirnames):
             sub_rel = (dp / dn).relative_to(root).as_posix()
@@ -99,6 +119,14 @@ def find_duplicate_files(
                     continue
                 rel = fp.relative_to(root).as_posix()
                 if is_ignored_path(rel, ignore_patterns):
+                    continue
+                if not should_include_file(
+                    rel,
+                    fp.suffix.lower(),
+                    profile=file_filter_profile,
+                    notes_inbox_folder=notes_inbox_folder,
+                    in_code_project=in_code_project,
+                ):
                     continue
                 sz = fp.stat().st_size
                 if sz < min_bytes:

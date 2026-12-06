@@ -19,7 +19,7 @@ log = logging.getLogger("velvet.db")
 PARA_BUCKETS: tuple[str, ...] = ("", "Project", "Area", "Resource", "Archive")
 STUDY_STATUSES: tuple[str, ...] = ("unread", "reading", "mastered")
 MAX_SYNC_LOGS = 300
-_FTS_TOKEN_RE = re.compile(r"[0-9A-Za-z_\u00C0-\u024F]+")
+_FTS_TOKEN_RE = re.compile(r"[0-9A-Za-z\u00C0-\u024F]+")
 
 
 def now_iso() -> str:
@@ -483,6 +483,8 @@ class VaultDB:
 
         if view == "pinned":
             where.append("COALESCE(m.pinned, 0) = 1")
+        elif view == "important":
+            where.append("(COALESCE(m.pinned, 0) = 1 OR f.is_admin = 1)")
         elif view == "notes":
             where.append("f.doc_kind = 'note'")
         elif view == "admin":
@@ -743,13 +745,13 @@ class VaultDB:
         return list(found.values())[:limit]
 
     def get_academic_tree(self) -> list[dict]:
-        """Return detected Semesters and their Courses with file counts."""
+        """Return detected Semesters and their Courses with file counts (excluding messy dump folders)."""
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT semester, semester_num, course, COUNT(*) AS cnt
                 FROM files
-                WHERE semester != ''
+                WHERE semester != '' AND (course = '' OR is_messy = 0)
                 GROUP BY semester, semester_num, course
                 ORDER BY semester_num DESC, semester ASC, course ASC
                 """
@@ -838,6 +840,10 @@ class VaultDB:
             pinned = self._conn.execute(
                 "SELECT COUNT(*) FROM meta_overlay m JOIN files f ON f.rel_path=m.rel_path WHERE m.pinned=1"
             ).fetchone()[0]
+            important = self._conn.execute(
+                "SELECT COUNT(*) FROM files f LEFT JOIN meta_overlay m ON m.rel_path=f.rel_path "
+                "WHERE COALESCE(m.pinned, 0)=1 OR f.is_admin=1"
+            ).fetchone()[0]
             mastered = self._conn.execute(
                 "SELECT COUNT(*) FROM meta_overlay m JOIN files f ON f.rel_path=m.rel_path WHERE m.study_status='mastered'"
             ).fetchone()[0]
@@ -848,7 +854,7 @@ class VaultDB:
                 "SELECT COUNT(*) FROM drive_sync_state WHERE status='synced'"
             ).fetchone()[0]
             courses = self._conn.execute(
-                "SELECT COUNT(DISTINCT semester || '/' || course) FROM files WHERE course != ''"
+                "SELECT COUNT(DISTINCT semester || '/' || course) FROM files WHERE course != '' AND is_messy = 0"
             ).fetchone()[0]
         return {
             "total_files": int(total),
@@ -857,6 +863,7 @@ class VaultDB:
             "admin_docs": int(admin),
             "loose": int(loose),
             "pinned": int(pinned),
+            "important": int(important),
             "mastered": int(mastered),
             "reading": int(reading),
             "synced": int(synced),

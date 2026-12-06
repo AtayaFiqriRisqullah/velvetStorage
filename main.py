@@ -23,7 +23,6 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -71,7 +70,13 @@ from preview_widgets import (
     VelvetPdfPreviewWidget,
     copy_file_to_clipboard,
 )
-from settings_store import SettingsStore, UI_SCALE_PRESETS
+from settings_store import (
+    FILE_FILTER_LABELS,
+    FILE_FILTER_PROFILES,
+    FILE_FILTER_SHORT_LABELS,
+    SettingsStore,
+    UI_SCALE_PRESETS,
+)
 from theme import (
     app_qss,
     load_fonts,
@@ -91,7 +96,7 @@ from ui_dialogs import (
     QuickJumpDialog,
     SettingsDialog,
 )
-from vault_db import PARA_BUCKETS, STUDY_STATUSES, VaultDB
+from vault_db import STUDY_STATUSES, VaultDB
 from velvet_widgets import (
     P3RBreadcrumbBar,
     P3RDateMoonHud,
@@ -105,7 +110,6 @@ from velvet_widgets import (
     VelvetFluidButton,
     VelvetFluidDialog,
     VelvetHeaderBanner,
-    VelvetKpiCard,
     VelvetNavButton,
     VelvetSparkleOverlay,
     VelvetToastOverlay,
@@ -146,7 +150,7 @@ class _MainSignals(QObject):
 
 
 class VelvetMainWindow(QMainWindow):
-    """Main 3-pane Persona 3 Reload Second Brain desktop window with Smart Explorer & Auto-Sort."""
+    """Main 3-pane Persona 3 Reload academic organizer focused on study documents (PDF/Word/PPT/Images)."""
 
     def __init__(self, data_dir: Path | None = None) -> None:
         super().__init__()
@@ -170,29 +174,28 @@ class VelvetMainWindow(QMainWindow):
         self._signals.bridge_capture.connect(self._on_bridge_capture)
         self._signals.bridge_open.connect(self._on_bridge_open)
 
-        # Navigation, Explorer & Auto-Sort state
-        self._active_view = "all"
+        # Navigation & Explorer state (clean, zero clutter)
+        self._active_view = "all"     # "all" | "loose" | "important"
+        self._showing_home = True
         self._active_folder = ""
         self._active_semester = ""
         self._active_course = ""
-        self._active_para = ""
-        self._active_tag = ""
-        self._active_kind = ""        # "" | "pdf" | "office" | "note" | "code" | "image" | "loose"
-        self._active_category = ""    # Smart Category filter
+        self._active_kind = ""        # "" | "pdf" | "office" | "image"
         self._nav_history: list[dict] = []
         self._wide_mode = False
         self._current_item: dict | None = None
         self._pending_open_rel = ""
         self._note_dirty = False
         self._margin_dirty = False
+        self._margin_expanded = False
         self._loading_editor = False
         self._scan_busy = False
         self._drive_busy = False
         self._quitting = False
+        self._last_skipped_code = 0
 
         # Track scaled fluid widgets for live UI scale updates
         self._fluid_buttons: list[VelvetFluidButton] = []
-        self._kpi_cards: list[VelvetKpiCard] = []
 
         if not self.settings["morgana_data_dir"]:
             detected = morgana_bridge.auto_detect_morgana_dir(self.data_dir)
@@ -288,11 +291,11 @@ class VelvetMainWindow(QMainWindow):
         root_lay.setContentsMargins(0, 0, 0, 0)
         root_lay.setSpacing(0)
 
-        # --- Top Persona 3 Reload Underwater Header + Pure-White Anchor + Date/Moon HUD ---
+        # --- Top Persona 3 Reload Header (Clean & Spacious: Search + Rapikan + Tools + Drive + Morgana + HUD) ---
         self.header = VelvetHeaderBanner()
         h_lay = QHBoxLayout(self.header)
         h_lay.setContentsMargins(14, 8, 12, 8)
-        h_lay.setSpacing(6)
+        h_lay.setSpacing(7)
 
         self.emblem = VelvetButterflyEmblem(38)
         self.emblem.setToolTip("Velvet Storage — Persona 3 Reload Edition")
@@ -303,68 +306,57 @@ class VelvetMainWindow(QMainWindow):
         brand_col.setSpacing(0)
         self.lbl_brand = QLabel("VELVET STORAGE")
         self.lbl_brand.setObjectName("brandTitle")
-        self.lbl_vault_sub = QLabel("SECOND BRAIN // P3R")
+        self.lbl_vault_sub = QLabel("ORGANIZER KULIAH")
         self.lbl_vault_sub.setObjectName("brandSubtitle")
         self.lbl_vault_sub.setMaximumWidth(sp(175, self.ui_scale, 130))
         brand_col.addWidget(self.lbl_brand)
         brand_col.addWidget(self.lbl_vault_sub)
         h_lay.addLayout(brand_col)
 
-        h_lay.addSpacing(30)
+        h_lay.addSpacing(28)
         self.btn_switch_vault = self._fbtn("", variant="soft", icon="folder")
-        self.btn_switch_vault.setToolTip("Open / Switch Local Folder (e.g. D:\\Kuliah)")
+        self.btn_switch_vault.setToolTip("Pilih / Ganti Folder Kuliah (mis. D:\\Kuliah)")
         self.btn_switch_vault.clicked.connect(self._choose_vault_folder)
         h_lay.addWidget(self.btn_switch_vault)
 
-        self.btn_hub = self._fbtn("Hub", variant="soft", icon="hub", display=True)
-        self.btn_hub.setToolTip("Velvet Command Hub — Quick Essentials, Resume Reading & Study Progress (Ctrl+H)")
-        self.btn_hub.clicked.connect(self._show_command_hub)
-        h_lay.addWidget(self.btn_hub)
-
         self.omnibox = QLineEdit()
         self.omnibox.setObjectName("omnibox")
-        self.omnibox.setMinimumWidth(sp(135, self.ui_scale, 100))
+        self.omnibox.setMinimumWidth(sp(190, self.ui_scale, 130))
         self.omnibox.setClearButtonEnabled(True)
-        self.omnibox.setPlaceholderText("Search notes, PDFs, margin notes... (Ctrl+K / Ctrl+P)")
+        self.omnibox.setPlaceholderText("Cari judul atau isi PDF, Word, PPT, catatan... (Ctrl+K)")
         self.omnibox.textChanged.connect(lambda: self._search_debounce.start())
         h_lay.addWidget(self.omnibox, 1)
 
-        self.btn_jump = self._fbtn("", variant="soft", icon="jump")
-        self.btn_jump.setToolTip("Spotlight Quick Jump & Instant Copy File (Ctrl+P)")
-        self.btn_jump.clicked.connect(self._open_quick_jump)
-        self.btn_autosort = self._fbtn("Auto-Sort", variant="gold", icon="sort", display=True)
-        self.btn_autosort.setToolTip("Smart Auto-Sort messy files with preview & 1-click Undo (Ctrl+Shift+S)")
+        self.btn_autosort = self._fbtn("Rapikan", variant="gold", icon="sort", display=True)
+        self.btn_autosort.setToolTip("Rapikan dokumen lepas otomatis dengan preview & Undo (Ctrl+Shift+S)")
         self.btn_autosort.clicked.connect(lambda: self._open_auto_sort_dialog())
-        self.btn_new_note = self._fbtn("Note", variant="primary", icon="plus", display=True)
-        self.btn_new_note.clicked.connect(self._create_note_prompt)
-        self.btn_capture = self._fbtn("", variant="soft", icon="capture")
-        self.btn_capture.setToolTip("Quick Capture Note (Ctrl+Shift+V)")
-        self.btn_capture.clicked.connect(self._open_quick_capture)
-        self.btn_ask_ai = self._fbtn("AI", variant="soft", icon="sparkle", display=True)
-        self.btn_ask_ai.setToolTip("Ask Velvet Compendium AI (RAG)")
-        self.btn_ask_ai.clicked.connect(self._open_ask_vault)
+
+        self.btn_tools = self._fbtn("Tools ▾", variant="soft", icon="sparkle", display=True)
+        self.btn_tools.setToolTip("Alat Tambahan: Quick Jump, Buat Catatan, Bersihkan Duplikat, Cheat-Sheet & AI")
+        self.btn_tools.clicked.connect(self._show_tools_menu)
+
         self.btn_drive = self._fbtn("Drive", variant="soft", icon="cloud", display=True)
         self.btn_drive.setToolTip("Google Drive Auto-Sync")
         self.btn_drive.clicked.connect(self._open_drive_dialog)
+
         self.btn_morgana = self._fbtn("Morgana", variant="morgana", icon="morgana", display=True)
+        self.btn_morgana.setToolTip("Hubungkan dengan Morgana Companion")
         self.btn_morgana.clicked.connect(lambda: self._open_morgana_dialog(None))
+
         self.btn_settings = self._fbtn("", variant="soft", icon="gear")
-        self.btn_settings.setToolTip("Settings & Audio SFX")
+        self.btn_settings.setToolTip("Pengaturan Folder, Filter File & Audio SFX")
         self.btn_settings.clicked.connect(self._open_settings)
 
         for b in (
-            self.btn_jump,
             self.btn_autosort,
-            self.btn_new_note,
-            self.btn_capture,
-            self.btn_ask_ai,
+            self.btn_tools,
             self.btn_drive,
             self.btn_morgana,
             self.btn_settings,
         ):
             h_lay.addWidget(b)
 
-        # Iconic Persona 3 Reload top-right Date / Time-of-Day / Moon Phase HUD!
+        # Iconic Persona 3 Reload top-right Date / Time-of-Day / Moon Phase HUD
         self.p3r_hud = P3RDateMoonHud(scale=self.ui_scale)
         self.p3r_hud.clicked.connect(lambda: (self.celebrate(self.p3r_hud, tone="velvet"), self.header.pulse_shimmer()))
         h_lay.addWidget(self.p3r_hud)
@@ -375,55 +367,40 @@ class VelvetMainWindow(QMainWindow):
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
 
-        # PANE 1: Left Persona 3 Reload Camp-Menu + Full-Height Tabbed Explorer Tree
+        # PANE 1: Left Persona 3 Reload Camp-Menu (4 Clear Views + Full-Height Mata Kuliah / Folder Tree)
         self.rail = QWidget()
         self.rail.setObjectName("railPanel")
-        self.rail.setMinimumWidth(230)
+        self.rail.setMinimumWidth(226)
         r_lay = QVBoxLayout(self.rail)
         r_lay.setContentsMargins(10, 10, 10, 8)
         r_lay.setSpacing(6)
 
-        sec_views = QLabel("CAMP MENU // VIEWS")
+        sec_views = QLabel("MENU UTAMA")
         sec_views.setObjectName("sectionLabel")
         r_lay.addWidget(sec_views)
 
         self._nav_buttons: dict[str, VelvetNavButton] = {}
         for idx, (key, label, icon) in enumerate((
-            ("all", "All Vault", "folder"),
-            ("loose", "Needs Sorting", "sort"),
-            ("admin", "Admin & Essentials", "sparkle"),
-            ("pinned", "Pinned Favorites", "pin"),
-            ("recent", "Recently Modified", "refresh"),
+            ("home", "Beranda", "hub"),
+            ("all", "Semua Dokumen", "folder"),
+            ("loose", "Perlu Dirapikan", "sort"),
+            ("important", "Dokumen Penting", "pin"),
         )):
             btn = VelvetNavButton(label, icon=icon, scale=self.ui_scale, color_index=idx)
-            btn.clicked.connect(lambda _=False, k=key: self._select_view(k))
+            if key == "home":
+                btn.clicked.connect(self._show_command_hub)
+            else:
+                btn.clicked.connect(lambda _=False, k=key: self._select_view(k))
             r_lay.addWidget(btn)
             self._nav_buttons[key] = btn
 
         r_lay.addWidget(VelvetDivider())
-        sec_para = QLabel("PARA FILTER")
-        sec_para.setObjectName("sectionLabel")
-        r_lay.addWidget(sec_para)
 
-        para_grid = QGridLayout()
-        para_grid.setSpacing(4)
-        self._para_buttons: dict[str, QPushButton] = {}
-        for idx, p_name in enumerate(("Project", "Area", "Resource", "Archive")):
-            pb = QPushButton(p_name)
-            pb.setObjectName("pillBtn")
-            pb.setCursor(Qt.CursorShape.PointingHandCursor)
-            pb.clicked.connect(lambda _=False, p=p_name: self._toggle_para_filter(p))
-            para_grid.addWidget(pb, idx // 2, idx % 2)
-            self._para_buttons[p_name] = pb
-        r_lay.addLayout(para_grid)
-
-        r_lay.addWidget(VelvetDivider())
-
-        # Full-height 4-Pill Segmented Navigator (zero overflow or Qt scroll arrows at 85%-130%!)
+        # Clean 2-Pill Navigator: Mata Kuliah | Folder (maximum breathing room for courses!)
         tab_bar = QHBoxLayout()
-        tab_bar.setSpacing(3)
+        tab_bar.setSpacing(4)
         self._nav_tab_btns: list[QPushButton] = []
-        for t_idx, t_lbl in enumerate(("Courses", "Folders", "Smart", "Tags")):
+        for t_idx, t_lbl in enumerate(("Mata Kuliah", "Folder")):
             tb = QPushButton(t_lbl)
             tb.setObjectName("pillBtn")
             tb.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -446,43 +423,19 @@ class VelvetMainWindow(QMainWindow):
         self.folder_tree.itemClicked.connect(self._on_folder_clicked)
         self.nav_stack.addWidget(self.folder_tree)
 
-        self.category_list = QListWidget()
-        self.category_list.itemClicked.connect(self._on_category_clicked)
-        self.nav_stack.addWidget(self.category_list)
-
-        self.tags_list = QListWidget()
-        self.tags_list.itemClicked.connect(self._on_tag_clicked)
-        self.nav_stack.addWidget(self.tags_list)
-
         r_lay.addWidget(self.nav_stack, 1)
         self._select_sidebar_tab(0, quiet=True)
         self.splitter.addWidget(self.rail)
 
-        # PANE 2: Center High-Density Smart Explorer (Compact Stat Bar + Breadcrumbs + Chips + Grouped List)
+        # PANE 2: Center Clean Document Explorer (ONLY 2 Compact Rows above the File List!)
         self.list_panel = QWidget()
         self.list_panel.setObjectName("listPanel")
-        self.list_panel.setMinimumWidth(380)
+        self.list_panel.setMinimumWidth(365)
         l_lay = QVBoxLayout(self.list_panel)
         l_lay.setContentsMargins(10, 8, 10, 8)
         l_lay.setSpacing(6)
 
-        # Row 1: Sleek Single-Row Compact P3R Stat Strip (~36px high -> frees ~100px for files!)
-        kpi_row = QHBoxLayout()
-        kpi_row.setSpacing(5)
-        self.kpi_files = VelvetKpiCard("FILES", "#16CFFB", "#0A2E75", "ALL", scale=self.ui_scale, compact=True)
-        self.kpi_files.clicked.connect(self._clear_filters)
-        self.kpi_loose = VelvetKpiCard("LOOSE", "#FF3A62", "#3A0E24", "SORT", scale=self.ui_scale, compact=True)
-        self.kpi_loose.clicked.connect(lambda: self._select_view("loose"))
-        self.kpi_admin = VelvetKpiCard("ADMIN", "#FFFFFF", "#0E3685", "ADMIN", scale=self.ui_scale, compact=True)
-        self.kpi_admin.clicked.connect(lambda: self._select_view("admin"))
-        self.kpi_synced = VelvetKpiCard("SYNC", "#4CF0C4", "#083440", "DRIVE", scale=self.ui_scale, compact=True)
-        self.kpi_synced.clicked.connect(self._open_drive_dialog)
-        self._kpi_cards.extend([self.kpi_files, self.kpi_loose, self.kpi_admin, self.kpi_synced])
-        for kc in self._kpi_cards:
-            kpi_row.addWidget(kc, 1)
-        l_lay.addLayout(kpi_row)
-
-        # Row 2: Clickable Breadcrumb Trail + Item Count + Wide Explorer Toggle
+        # Row 1: Breadcrumb Navigation + Document Count + Compact Sort + Wide Toggle
         bc_row = QHBoxLayout()
         bc_row.setSpacing(5)
         self.breadcrumb = P3RBreadcrumbBar(scale=self.ui_scale)
@@ -490,27 +443,43 @@ class VelvetMainWindow(QMainWindow):
         self.breadcrumb.back_clicked.connect(self._navigate_back)
         self.breadcrumb.up_clicked.connect(self._navigate_up)
         bc_row.addWidget(self.breadcrumb, 1)
-        self.lbl_list_count = QLabel("0 items")
+
+        self.lbl_list_count = QLabel("0 dok")
         self.lbl_list_count.setObjectName("badgeCobalt")
         bc_row.addWidget(self.lbl_list_count)
-        self.btn_wide = self._fbtn("", variant="soft", icon="wide", px=11)
-        self.btn_wide.setToolTip("Toggle Wide Explorer (hide/show right preview pane)")
+
+        self.cmb_sort = VelvetComboBox()
+        self.cmb_sort.setToolTip("Urutkan dokumen")
+        self.cmb_sort.setFixedWidth(sp(102, self.ui_scale, 86))
+        for s_key, s_lbl in (
+            ("newest", "Terbaru"),
+            ("name_asc", "A → Z"),
+            ("name_desc", "Z → A"),
+            ("type", "Tipe"),
+            ("size_desc", "Terbesar"),
+        ):
+            self.cmb_sort.addItem(s_lbl, s_key)
+        s_idx = self.cmb_sort.findData(self.settings["explorer_sort_by"])
+        if s_idx >= 0:
+            self.cmb_sort.setCurrentIndex(s_idx)
+        self.cmb_sort.currentIndexChanged.connect(self._on_sort_changed)
+        bc_row.addWidget(self.cmb_sort)
+
+        self.btn_wide = self._fbtn("", variant="soft", icon="wide", px=10)
+        self.btn_wide.setToolTip("Perlebar daftar file (sembunyikan / tampilkan panel kanan)")
         self.btn_wide.clicked.connect(self._toggle_wide_explorer)
         bc_row.addWidget(self.btn_wide)
         l_lay.addLayout(bc_row)
 
-        # Row 3: 1-Click Quick Type Filter Chips + Reset Filters
+        # Row 2: 4 Clean Study-Document Filter Chips + Import & Rescan
         chip_row = QHBoxLayout()
         chip_row.setSpacing(4)
         self._kind_buttons: dict[str, QPushButton] = {}
         for k_key, k_lbl in (
-            ("", "All"),
+            ("", "Semua"),
             ("pdf", "PDF"),
-            ("office", "Docs"),
-            ("note", "Notes"),
-            ("code", "Code"),
-            ("image", "Img"),
-            ("loose", "Loose"),
+            ("office", "Word && PPT"),
+            ("image", "Gambar"),
         ):
             kb = QPushButton(k_lbl)
             kb.setObjectName("pillBtn")
@@ -518,80 +487,30 @@ class VelvetMainWindow(QMainWindow):
             kb.clicked.connect(lambda _=False, kk=k_key: self._select_kind_filter(kk))
             chip_row.addWidget(kb)
             self._kind_buttons[k_key] = kb
+
         chip_row.addStretch(1)
-        btn_clear_f = self._fbtn("", variant="soft", icon="reset", px=10)
-        btn_clear_f.setToolTip("Reset All Filters")
-        btn_clear_f.clicked.connect(self._clear_filters)
-        chip_row.addWidget(btn_clear_f)
+        btn_import = self._fbtn("", variant="soft", icon="import", px=10)
+        btn_import.setToolTip("Import dokumen ke folder kuliah (otomatis diarahkan ke matkul)")
+        btn_import.clicked.connect(self._import_files_prompt)
+        self.btn_scan = self._fbtn("", variant="soft", icon="refresh", px=10)
+        self.btn_scan.setToolTip("Scan ulang folder kuliah")
+        self.btn_scan.clicked.connect(lambda: self._trigger_scan(force=False, announce=True))
+        chip_row.addWidget(btn_import)
+        chip_row.addWidget(self.btn_scan)
         l_lay.addLayout(chip_row)
 
-        # Row 4: Group By + Sort By + Density Toggle + Quick Actions (spacious & unclipped at 85-130%!)
-        ctrl_row = QHBoxLayout()
-        ctrl_row.setSpacing(5)
-
-        self.cmb_group = VelvetComboBox()
-        self.cmb_group.setToolTip("Auto-group files visually (Smart, Course, Folder, Type, Flat)")
-        for g_key, g_lbl in (
-            ("smart", "Smart"),
-            ("course", "Course"),
-            ("folder", "Folder"),
-            ("type", "Type"),
-            ("none", "Flat"),
-        ):
-            self.cmb_group.addItem(g_lbl, g_key)
-        g_idx = self.cmb_group.findData(self.settings["explorer_group_by"])
-        if g_idx >= 0:
-            self.cmb_group.setCurrentIndex(g_idx)
-        self.cmb_group.currentIndexChanged.connect(self._on_group_changed)
-        ctrl_row.addWidget(self.cmb_group, 1)
-
-        self.cmb_sort = VelvetComboBox()
-        self.cmb_sort.setToolTip("Sort file order (Newest, A-Z, Z-A, Type, Largest, Oldest)")
-        for s_key, s_lbl in (
-            ("newest", "Newest"),
-            ("name_asc", "A → Z"),
-            ("name_desc", "Z → A"),
-            ("type", "Type"),
-            ("size_desc", "Largest"),
-            ("oldest", "Oldest"),
-        ):
-            self.cmb_sort.addItem(s_lbl, s_key)
-        s_idx = self.cmb_sort.findData(self.settings["explorer_sort_by"])
-        if s_idx >= 0:
-            self.cmb_sort.setCurrentIndex(s_idx)
-        self.cmb_sort.currentIndexChanged.connect(self._on_sort_changed)
-        ctrl_row.addWidget(self.cmb_sort, 1)
-
-        self.btn_density = self._fbtn("Compact", variant="soft", icon="compact", px=10)
-        self.btn_density.setToolTip("Switch between high-density Compact rows and full Detail Cards")
-        self.btn_density.clicked.connect(self._toggle_density)
-        ctrl_row.addWidget(self.btn_density)
-
-        btn_add_dir = self._fbtn("", variant="soft", icon="plus", px=11)
-        btn_add_dir.setToolTip("Create New Subfolder")
-        btn_add_dir.clicked.connect(self._create_subfolder_prompt)
-        btn_import = self._fbtn("", variant="soft", icon="import", px=11)
-        btn_import.setToolTip("Import Files into Vault (Auto-Routes if enabled)")
-        btn_import.clicked.connect(self._import_files_prompt)
-        self.btn_scan = self._fbtn("", variant="soft", icon="refresh", px=11)
-        self.btn_scan.setToolTip("Re-scan Local Vault Folder")
-        self.btn_scan.clicked.connect(lambda: self._trigger_scan(force=False, announce=True))
-        for b in (btn_add_dir, btn_import, self.btn_scan):
-            ctrl_row.addWidget(b)
-        l_lay.addLayout(ctrl_row)
-
-        # Row 5: Smart Messy-Files Tidy Banner (appears automatically when loose files need sorting!)
+        # Conditional 1-Line Tidy Banner (appears ONLY when loose documents exist or Undo is ready)
         self.tidy_banner = QFrame()
         self.tidy_banner.setObjectName("velvetGoldCard")
         tb_lay = QHBoxLayout(self.tidy_banner)
         tb_lay.setContentsMargins(10, 5, 8, 5)
         tb_lay.setSpacing(6)
-        self.lbl_tidy_msg = QLabel("Loose files detected — organize in 1 click!")
+        self.lbl_tidy_msg = QLabel("Ada dokumen lepas — rapikan otomatis?")
         self.lbl_tidy_msg.setObjectName("muted")
         self.lbl_tidy_msg.setWordWrap(False)
-        self.btn_tidy_go = self._fbtn("Auto-Sort", variant="primary", icon="sort", px=11)
+        self.btn_tidy_go = self._fbtn("Rapikan", variant="primary", icon="sort", px=10)
         self.btn_tidy_go.clicked.connect(lambda: self._open_auto_sort_dialog())
-        self.btn_tidy_undo = self._fbtn("Undo", variant="soft", icon="undo", px=11)
+        self.btn_tidy_undo = self._fbtn("Undo", variant="soft", icon="undo", px=10)
         self.btn_tidy_undo.setVisible(False)
         self.btn_tidy_undo.clicked.connect(self._undo_last_sort_quick)
         tb_lay.addWidget(self.lbl_tidy_msg, 1)
@@ -600,14 +519,13 @@ class VelvetMainWindow(QMainWindow):
         self.tidy_banner.setVisible(False)
         l_lay.addWidget(self.tidy_banner)
 
-        # Row 6: Grouped & Multi-Selectable Explorer List (Subfolders + Section Headers + Files)
+        # High-Density Clean Document List (Subfolders + Smart Sections + Compact Cards)
         self.file_list = QListWidget()
         self.file_list.setObjectName("vaultList")
         self.file_list.setMouseTracking(True)
         self.file_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        is_compact = self.settings["explorer_view_mode"] == "compact"
-        self._card_delegate = VelvetFileCardDelegate(self.file_list, scale=self.ui_scale, compact=is_compact)
+        self._card_delegate = VelvetFileCardDelegate(self.file_list, scale=self.ui_scale, compact=True)
         self.file_list.setItemDelegate(self._card_delegate)
         self.file_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.file_list.customContextMenuRequested.connect(self._file_context_menu)
@@ -617,19 +535,19 @@ class VelvetMainWindow(QMainWindow):
         self.file_list.itemDoubleClicked.connect(self._on_list_item_double_clicked)
         l_lay.addWidget(self.file_list, 1)
 
-        # Row 7: Contextual Multi-Select Bulk Action Bar (hidden until 2+ files selected!)
+        # Contextual Multi-Select Bulk Action Bar (hidden until 2+ files selected)
         self.bulk_bar = QFrame()
         self.bulk_bar.setObjectName("velvetGoldCard")
         bk_lay = QHBoxLayout(self.bulk_bar)
         bk_lay.setContentsMargins(10, 5, 8, 5)
         bk_lay.setSpacing(6)
-        self.lbl_bulk_cnt = QLabel("0 selected")
+        self.lbl_bulk_cnt = QLabel("0 dipilih")
         self.lbl_bulk_cnt.setObjectName("sectionLabel")
-        btn_bulk_sort = self._fbtn("Auto-Sort Selected", variant="primary", icon="sort", px=11)
+        btn_bulk_sort = self._fbtn("Rapikan", variant="primary", icon="sort", px=10)
         btn_bulk_sort.clicked.connect(self._auto_sort_selected)
-        btn_bulk_move = self._fbtn("Move to Folder...", variant="gold", icon="move", px=11)
+        btn_bulk_move = self._fbtn("Pindah...", variant="gold", icon="move", px=10)
         btn_bulk_move.clicked.connect(self._move_selected_files)
-        btn_bulk_clear = self._fbtn("Clear", variant="soft", px=11)
+        btn_bulk_clear = self._fbtn("Batal", variant="soft", px=10)
         btn_bulk_clear.clicked.connect(self.file_list.clearSelection)
         bk_lay.addWidget(self.lbl_bulk_cnt, 1)
         bk_lay.addWidget(btn_bulk_sort)
@@ -640,7 +558,7 @@ class VelvetMainWindow(QMainWindow):
 
         self.splitter.addWidget(self.list_panel)
 
-        # PANE 3: Right Workspace (P3R Underwater Welcome / Markdown Editor / Document Inspector)
+        # PANE 3: Right Spacious Workspace (Welcome / Note Editor / Visual Preview / Guided Beranda Hub)
         self.detail_panel = QWidget()
         self.detail_panel.setObjectName("detailPanel")
         d_lay = QVBoxLayout(self.detail_panel)
@@ -655,52 +573,42 @@ class VelvetMainWindow(QMainWindow):
         d_lay.addWidget(self.detail_stack, 1)
         self.splitter.addWidget(self.detail_panel)
 
-        self.splitter.setSizes([245, 455, 600])
+        self.splitter.setSizes([236, 444, 620])
         root_lay.addWidget(self.splitter, 1)
 
-        # --- Bottom Persona 3 Reload Context & Status Strip ---
+        # --- Bottom Status Strip (Clean Summary + Filter Mode + SFX + Compact Scale Dropdown) ---
         self.status_strip = QWidget()
         self.status_strip.setObjectName("statusStrip")
         st_lay = QHBoxLayout(self.status_strip)
         st_lay.setContentsMargins(12, 5, 12, 5)
         st_lay.setSpacing(8)
 
-        self.lbl_stats = QLabel("Ready")
+        self.lbl_stats = QLabel("Siap")
         self.lbl_stats.setObjectName("muted")
         st_lay.addWidget(self.lbl_stats, 1)
+
+        self.btn_filter_mode = QPushButton("Mode: Dokumen Kuliah ▾")
+        self.btn_filter_mode.setObjectName("pillBtn")
+        self.btn_filter_mode.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_filter_mode.setToolTip("Ganti jenis file yang ditampilkan (default: abaikan file coding & repo)")
+        self.btn_filter_mode.clicked.connect(self._show_filter_mode_menu)
+        st_lay.addWidget(self.btn_filter_mode)
 
         self.btn_status_sfx = QPushButton("SFX: ON")
         self.btn_status_sfx.setObjectName("pillBtn")
         self.btn_status_sfx.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_status_sfx.setToolTip("Toggle Persona 3 Reload UI sound effects")
+        self.btn_status_sfx.setToolTip("Aktifkan / matikan efek suara Persona 3 Reload")
         self.btn_status_sfx.clicked.connect(self._toggle_sfx_quick)
         st_lay.addWidget(self.btn_status_sfx)
 
-        self.btn_status_drive = QPushButton("Drive: Off")
-        self.btn_status_drive.setObjectName("pillBtn")
-        self.btn_status_drive.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_status_drive.clicked.connect(self._open_drive_dialog)
-        self.btn_status_morgana = QPushButton("Morgana: Unlinked")
-        self.btn_status_morgana.setObjectName("pillBtn")
-        self.btn_status_morgana.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_status_morgana.clicked.connect(lambda: self._open_morgana_dialog(None))
-        st_lay.addWidget(self.btn_status_drive)
-        st_lay.addWidget(self.btn_status_morgana)
-
-        scale_lbl = QLabel("Scale:")
-        scale_lbl.setObjectName("muted")
-        st_lay.addWidget(scale_lbl)
-        self._scale_btns: dict[int, QPushButton] = {}
-        for sc in UI_SCALE_PRESETS:
-            sb = QPushButton(f"{sc}%")
-            sb.setObjectName("pillBtn")
-            sb.setCursor(Qt.CursorShape.PointingHandCursor)
-            sb.clicked.connect(lambda _=False, val=sc: self._apply_ui_scale(val, persist=True))
-            st_lay.addWidget(sb)
-            self._scale_btns[sc] = sb
+        self.btn_scale_menu = QPushButton("Scale: 100% ▾")
+        self.btn_scale_menu.setObjectName("pillBtn")
+        self.btn_scale_menu.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_scale_menu.setToolTip("Ubah ukuran tampilan UI (85% - 130%)")
+        self.btn_scale_menu.clicked.connect(self._show_scale_menu)
+        st_lay.addWidget(self.btn_scale_menu)
 
         root_lay.addWidget(self.status_strip)
-        self._sync_density_label()
 
     def _build_welcome_page(self) -> None:
         page = VelvetWelcomeCanvas()
@@ -709,26 +617,26 @@ class VelvetMainWindow(QMainWindow):
 
         card = QFrame()
         card.setObjectName("velvetGoldCard")
-        card.setMaximumWidth(540)
+        card.setMaximumWidth(520)
         cl = QVBoxLayout(card)
         cl.setContentsMargins(28, 24, 28, 24)
         cl.setSpacing(12)
 
         em_row = QHBoxLayout()
         em_row.addStretch()
-        em_row.addWidget(VelvetButterflyEmblem(72))
+        em_row.addWidget(VelvetButterflyEmblem(68))
         em_row.addStretch()
         cl.addLayout(em_row)
 
-        h = QLabel("VELVET STORAGE // RELOAD")
+        h = QLabel("VELVET STORAGE")
         h.setObjectName("heading")
         h.setAlignment(Qt.AlignmentFlag.AlignCenter)
         cl.addWidget(h)
 
         sub = QLabel(
-            "Mount your existing Windows folder (such as D:\\Kuliah) in-place.\n"
-            "Instant visual PDF & Image previews, Margin Study Notes on any PDF, 1-click Copy File,\n"
-            "Smart Auto-Sorting with Undo, Google Drive Auto-Sync & Morgana Companion link."
+            "Organizer dokumen kuliah khusus mahasiswa.\n"
+            "Fokus pada PDF, Word, PPT, dan gambar — file coding (OpenGL/Python/.md) diabaikan otomatis.\n"
+            "Preview instan, 1-klik Copy File ke WhatsApp/Chrome, Auto-Sort + Undo & Google Drive Sync."
         )
         sub.setObjectName("muted")
         sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -736,15 +644,19 @@ class VelvetMainWindow(QMainWindow):
         cl.addWidget(sub)
         cl.addWidget(VelvetDivider())
 
-        b1 = self._fbtn("Open Existing Local Folder (e.g. D:\\Kuliah)", variant="primary", icon="folder", display=True)
+        b1 = self._fbtn("Pilih Folder Kuliah (mis. D:\\Kuliah)", variant="primary", icon="folder", display=True)
         b1.clicked.connect(self._choose_vault_folder)
-        b2 = self._fbtn("Configure Google Drive Auto-Sync", variant="gold", icon="cloud", display=True)
-        b2.clicked.connect(self._open_drive_dialog)
-        b3 = self._fbtn("Connect Morgana Companion", variant="morgana", icon="morgana", display=True)
-        b3.clicked.connect(lambda: self._open_morgana_dialog(None))
         cl.addWidget(b1)
-        cl.addWidget(b2)
-        cl.addWidget(b3)
+
+        sec_row = QHBoxLayout()
+        sec_row.setSpacing(8)
+        b2 = self._fbtn("Google Drive Sync", variant="soft", icon="cloud")
+        b2.clicked.connect(self._open_drive_dialog)
+        b3 = self._fbtn("Hubungkan Morgana", variant="soft", icon="morgana")
+        b3.clicked.connect(lambda: self._open_morgana_dialog(None))
+        sec_row.addWidget(b2, 1)
+        sec_row.addWidget(b3, 1)
+        cl.addLayout(sec_row)
 
         lay.addWidget(card)
         self.detail_stack.addWidget(page)  # index 0
@@ -760,57 +672,34 @@ class VelvetMainWindow(QMainWindow):
         self.note_title_lbl.setObjectName("heading")
         self.note_course_badge = QLabel("")
         self.note_course_badge.setObjectName("badgeGold")
-        self.note_save_lbl = QLabel("Saved")
+        self.note_save_lbl = QLabel("Tersimpan")
         self.note_save_lbl.setObjectName("muted")
         top.addWidget(self.note_title_lbl, 1)
         top.addWidget(self.note_course_badge)
         top.addWidget(self.note_save_lbl)
         lay.addLayout(top)
 
-        meta = QHBoxLayout()
-        meta.setSpacing(6)
-        self.btn_note_pin = self._fbtn("Pin", variant="soft", icon="pin", px=10)
-        self.btn_note_pin.clicked.connect(self._toggle_current_pin)
-        self.btn_note_study = self._fbtn("Unread", variant="soft", icon="study", px=10)
-        self.btn_note_study.setToolTip("Cycle Study Status: Unread -> Reading -> Mastered")
-        self.btn_note_study.clicked.connect(self._cycle_study_status)
-        self.cmb_note_para = VelvetComboBox()
-        self.cmb_note_para.addItems(["(PARA)", "Project", "Area", "Resource", "Archive"])
-        self.cmb_note_para.currentIndexChanged.connect(self._on_note_meta_changed)
-        self.edit_note_tags = QLineEdit()
-        self.edit_note_tags.setPlaceholderText("tags: uas, jarkom, penting...")
-        self.edit_note_tags.editingFinished.connect(self._on_note_meta_changed)
+        # Clean Single-Row Action Bar
+        act = QHBoxLayout()
+        act.setSpacing(6)
+        btn_copy = self._fbtn("Copy File", variant="gold", icon="copy", px=10)
+        btn_copy.setToolTip("Salin file ke clipboard (Ctrl+V di WhatsApp, Chrome, Explorer)")
+        btn_copy.clicked.connect(lambda: self._copy_file_clipboard())
+        btn_open = self._fbtn("Buka", variant="soft", icon="open", px=10)
+        btn_open.clicked.connect(self._open_selected_external)
+        btn_move = self._fbtn("Pindah", variant="soft", icon="move", px=10)
+        btn_move.clicked.connect(lambda: self._move_selected_files([self._current_item["rel_path"]] if self._current_item else []))
+        self.btn_note_more = self._fbtn("Lainnya ▾", variant="soft", px=10)
+        self.btn_note_more.clicked.connect(lambda: self._show_item_more_menu(self.btn_note_more))
+
         self.cmb_note_mode = VelvetComboBox()
         self.cmb_note_mode.addItems(["Split", "Edit", "Preview"])
         self.cmb_note_mode.currentIndexChanged.connect(self._update_note_view_mode)
-        meta.addWidget(self.btn_note_pin)
-        meta.addWidget(self.btn_note_study)
-        meta.addWidget(self.cmb_note_para)
-        meta.addWidget(self.edit_note_tags, 1)
-        meta.addWidget(self.cmb_note_mode)
-        lay.addLayout(meta)
 
-        act = QHBoxLayout()
-        act.setSpacing(5)
-        btn_open = self._fbtn("Open", variant="soft", icon="open", px=10)
-        btn_open.clicked.connect(self._open_selected_external)
-        btn_copy = self._fbtn("Copy File", variant="soft", icon="copy", px=10)
-        btn_copy.setToolTip("Copy actual file to clipboard (Ctrl+V in WhatsApp, Chrome, Explorer)")
-        btn_copy.clicked.connect(lambda: self._copy_file_clipboard())
-        btn_exp = self._fbtn("Explorer", variant="soft", icon="folder", px=10)
-        btn_exp.clicked.connect(self._reveal_selected_explorer)
-        btn_move = self._fbtn("Move", variant="soft", icon="move", px=10)
-        btn_move.setToolTip("Move this note to another folder")
-        btn_move.clicked.connect(lambda: self._move_selected_files([self._current_item["rel_path"]] if self._current_item else []))
-        btn_sum = self._fbtn("AI Summary", variant="gold", icon="sparkle", px=10)
-        btn_sum.clicked.connect(lambda: self._distill_current("summary"))
-        btn_quiz = self._fbtn("Quiz", variant="soft", icon="quiz", px=10)
-        btn_quiz.clicked.connect(lambda: self._distill_current("quiz"))
-        btn_morg = self._fbtn("Morgana", variant="morgana", icon="morgana", px=10)
-        btn_morg.clicked.connect(lambda: self._open_morgana_dialog(self._current_item))
-        for b in (btn_open, btn_copy, btn_exp, btn_move, btn_sum, btn_quiz, btn_morg):
+        for b in (btn_copy, btn_open, btn_move, self.btn_note_more):
             act.addWidget(b)
-        act.addStretch()
+        act.addStretch(1)
+        act.addWidget(self.cmb_note_mode)
         lay.addLayout(act)
 
         self.note_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -825,13 +714,13 @@ class VelvetMainWindow(QMainWindow):
         self.note_splitter.setSizes([310, 310])
         lay.addWidget(self.note_splitter, 1)
 
-        # Auto-discovered Related Files Strip
+        # Compact Related Files Strip
         self.note_related_bar = QFrame()
         self.note_related_bar.setObjectName("velvetCard")
         nrl = QHBoxLayout(self.note_related_bar)
         nrl.setContentsMargins(8, 4, 8, 4)
         nrl.setSpacing(5)
-        nr_lbl = QLabel("RELATED:")
+        nr_lbl = QLabel("TERKAIT:")
         nr_lbl.setObjectName("sectionLabel")
         nrl.addWidget(nr_lbl)
         self._note_rel_lay = QHBoxLayout()
@@ -848,14 +737,17 @@ class VelvetMainWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
 
+        # Clean Compact Document Header
         top = QHBoxLayout()
-        self.insp_title = QLabel("Document")
+        top.setSpacing(6)
+        self.insp_title = QLabel("Dokumen")
         self.insp_title.setObjectName("heading")
         self.insp_title.setWordWrap(True)
-        self.insp_sync_badge = QLabel("UNSYNCED")
-        self.insp_sync_badge.setObjectName("badgeCobalt")
+        self.insp_status_badge = QLabel("")
+        self.insp_status_badge.setObjectName("badgeCobalt")
+        self.insp_status_badge.setVisible(False)
         top.addWidget(self.insp_title, 1)
-        top.addWidget(self.insp_sync_badge)
+        top.addWidget(self.insp_status_badge)
         lay.addLayout(top)
 
         self.insp_path_lbl = QLabel("")
@@ -863,51 +755,28 @@ class VelvetMainWindow(QMainWindow):
         self.insp_path_lbl.setWordWrap(True)
         lay.addWidget(self.insp_path_lbl)
 
-        meta = QHBoxLayout()
-        meta.setSpacing(6)
-        self.btn_insp_pin = self._fbtn("Pin", variant="soft", icon="pin", px=10)
-        self.btn_insp_pin.clicked.connect(self._toggle_current_pin)
-        self.btn_insp_study = self._fbtn("Unread", variant="soft", icon="study", px=10)
-        self.btn_insp_study.setToolTip("Cycle Study Status: Unread -> Reading -> Mastered")
-        self.btn_insp_study.clicked.connect(self._cycle_study_status)
-        self.cmb_insp_para = VelvetComboBox()
-        self.cmb_insp_para.addItems(["(PARA)", "Project", "Area", "Resource", "Archive"])
-        self.cmb_insp_para.currentIndexChanged.connect(self._on_insp_meta_changed)
-        self.edit_insp_tags = QLineEdit()
-        self.edit_insp_tags.setPlaceholderText("tags: krs, uas, important...")
-        self.edit_insp_tags.editingFinished.connect(self._on_insp_meta_changed)
-        meta.addWidget(self.btn_insp_pin)
-        meta.addWidget(self.btn_insp_study)
-        meta.addWidget(self.cmb_insp_para)
-        meta.addWidget(self.edit_insp_tags, 1)
-        lay.addLayout(meta)
-
+        # Single Ultra-Clean Action Bar (ONLY 4 controls: Copy File, Buka, Pindah, Lainnya ▾)
         act = QHBoxLayout()
-        act.setSpacing(5)
-        btn_open = self._fbtn("Open", variant="primary", icon="open", px=10)
-        btn_open.clicked.connect(self._open_selected_external)
-        btn_copy = self._fbtn("Copy File", variant="gold", icon="copy", px=10)
-        btn_copy.setToolTip("Copy actual file to clipboard (Ctrl+V in WhatsApp, Chrome, Explorer)")
-        btn_copy.clicked.connect(lambda: self._copy_file_clipboard())
-        btn_exp = self._fbtn("Explorer", variant="soft", icon="folder", px=10)
-        btn_exp.clicked.connect(self._reveal_selected_explorer)
-        btn_move = self._fbtn("Move", variant="soft", icon="move", px=10)
-        btn_move.setToolTip("Move this file to another folder")
-        btn_move.clicked.connect(lambda: self._move_selected_files([self._current_item["rel_path"]] if self._current_item else []))
-        btn_sum = self._fbtn("AI Summary", variant="soft", icon="sparkle", px=10)
-        btn_sum.clicked.connect(lambda: self._distill_current("summary"))
-        btn_quiz = self._fbtn("Quiz", variant="soft", icon="quiz", px=10)
-        btn_quiz.clicked.connect(lambda: self._distill_current("quiz"))
-        btn_morg = self._fbtn("Morgana", variant="morgana", icon="morgana", px=10)
-        btn_morg.clicked.connect(lambda: self._open_morgana_dialog(self._current_item))
-        for b in (btn_open, btn_copy, btn_exp, btn_move, btn_sum, btn_quiz, btn_morg):
+        act.setSpacing(6)
+        self.btn_insp_copy = self._fbtn("Copy File", variant="gold", icon="copy", px=10)
+        self.btn_insp_copy.setToolTip("Salin file ke clipboard (langsung Ctrl+V ke WhatsApp, Chrome, atau Explorer)")
+        self.btn_insp_copy.clicked.connect(lambda: self._copy_file_clipboard())
+        self.btn_insp_open = self._fbtn("Buka", variant="primary", icon="open", px=10)
+        self.btn_insp_open.setToolTip("Buka dengan aplikasi bawaan Windows")
+        self.btn_insp_open.clicked.connect(self._open_selected_external)
+        self.btn_insp_move = self._fbtn("Pindah", variant="soft", icon="move", px=10)
+        self.btn_insp_move.setToolTip("Pindahkan dokumen ini ke folder lain")
+        self.btn_insp_move.clicked.connect(lambda: self._move_selected_files([self._current_item["rel_path"]] if self._current_item else []))
+        self.btn_insp_more = self._fbtn("Lainnya ▾", variant="soft", px=10)
+        self.btn_insp_more.setToolTip("Pin, Status Belajar, Explorer, AI Ringkas, Quiz, Morgana, Rename & Hapus")
+        self.btn_insp_more.clicked.connect(lambda: self._show_item_more_menu(self.btn_insp_more))
+
+        for b in (self.btn_insp_copy, self.btn_insp_open, self.btn_insp_move, self.btn_insp_more):
             act.addWidget(b)
-        act.addStretch()
+        act.addStretch(1)
         lay.addLayout(act)
 
-        # Vertical Splitter: Visual PDF / Image / Doc Preview (Top) + Per-File Study Notes & Related (Bottom)
-        self.insp_splitter = QSplitter(Qt.Orientation.Vertical)
-
+        # HUGE Visual PDF / Image / Document Preview Canvas (~85% of right pane!)
         self.preview_stack = QStackedWidget()
         self.pdf_preview = VelvetPdfPreviewWidget(ui_scale=self.ui_scale)
         self.pdf_preview.page_changed.connect(self._on_pdf_page_changed)
@@ -920,38 +789,43 @@ class VelvetMainWindow(QMainWindow):
 
         self.insp_text = QTextBrowser()
         self.insp_text.setOpenExternalLinks(True)
-        self.preview_stack.addWidget(self.insp_text)    # 2: Office / Code / Text Viewer
-        self.insp_splitter.addWidget(self.preview_stack)
+        self.preview_stack.addWidget(self.insp_text)    # 2: Word / PPT / Excel Text Preview
+        lay.addWidget(self.preview_stack, 1)
 
-        # Bottom Second-Brain Study Drawer (Per-File Margin Notes + Auto-Related Files!)
-        study_drawer = QFrame()
-        study_drawer.setObjectName("velvetCard")
-        sd_lay = QVBoxLayout(study_drawer)
-        sd_lay.setContentsMargins(10, 6, 10, 6)
+        # Collapsible 1-Line Bottom Drawer ("Catatan Saya" — collapsed by default unless file has a note!)
+        self.margin_drawer = QFrame()
+        self.margin_drawer.setObjectName("velvetCard")
+        sd_lay = QVBoxLayout(self.margin_drawer)
+        sd_lay.setContentsMargins(10, 5, 10, 5)
         sd_lay.setSpacing(5)
 
         sd_hdr = QHBoxLayout()
-        sd_lbl = QLabel("MY STUDY NOTES ON THIS FILE  (SEARCHABLE VIA CTRL+P / INCLUDED IN CHEAT-SHEET)")
-        sd_lbl.setObjectName("sectionLabel")
-        self.lbl_margin_state = QLabel("Saved")
+        sd_hdr.setSpacing(6)
+        self.btn_margin_toggle = QPushButton("▸ Catatan Saya (klik untuk tambah catatan)")
+        self.btn_margin_toggle.setObjectName("pillBtn")
+        self.btn_margin_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_margin_toggle.setStyleSheet("text-align: left; padding-left: 6px;")
+        self.btn_margin_toggle.clicked.connect(self._toggle_margin_drawer)
+        self.lbl_margin_state = QLabel("")
         self.lbl_margin_state.setObjectName("muted")
-        sd_hdr.addWidget(sd_lbl, 1)
+        sd_hdr.addWidget(self.btn_margin_toggle, 1)
         sd_hdr.addWidget(self.lbl_margin_state)
         sd_lay.addLayout(sd_hdr)
 
         self.insp_margin_note = QPlainTextEdit()
         self.insp_margin_note.setPlaceholderText(
-            "Jot down exam hints, page bookmarks, formulas, or reminders attached to this PDF/image/file..."
+            "Tulis catatan penting, halaman ujian, atau rumus untuk dokumen ini (bisa dicari lewat Ctrl+K / Ctrl+P)..."
         )
-        self.insp_margin_note.setMaximumHeight(sp(115, self.ui_scale, 76))
+        self.insp_margin_note.setFixedHeight(sp(96, self.ui_scale, 72))
         self.insp_margin_note.textChanged.connect(self._on_margin_note_changed)
-        sd_lay.addWidget(self.insp_margin_note, 1)
+        self.insp_margin_note.setVisible(False)
+        sd_lay.addWidget(self.insp_margin_note)
 
         self.insp_related_row = QWidget()
         irl = QHBoxLayout(self.insp_related_row)
         irl.setContentsMargins(0, 0, 0, 0)
         irl.setSpacing(5)
-        ir_lbl = QLabel("RELATED:")
+        ir_lbl = QLabel("TERKAIT:")
         ir_lbl.setObjectName("sectionLabel")
         irl.addWidget(ir_lbl)
         self._insp_rel_lay = QHBoxLayout()
@@ -960,10 +834,7 @@ class VelvetMainWindow(QMainWindow):
         self.insp_related_row.setVisible(False)
         sd_lay.addWidget(self.insp_related_row)
 
-        self.insp_splitter.addWidget(study_drawer)
-        self.insp_splitter.setSizes([470, 145])
-        lay.addWidget(self.insp_splitter, 1)
-
+        lay.addWidget(self.margin_drawer)
         self.detail_stack.addWidget(page)  # index 2
 
     def _build_command_hub_page(self) -> None:
@@ -973,8 +844,7 @@ class VelvetMainWindow(QMainWindow):
         self.command_hub.open_course_requested.connect(self._jump_to_course)
         self.command_hub.quick_jump_requested.connect(self._open_quick_jump)
         self.command_hub.auto_sort_requested.connect(lambda: self._open_auto_sort_dialog())
-        self.command_hub.duplicates_requested.connect(self._open_duplicate_finder)
-        self.command_hub.cheatsheet_requested.connect(self._open_cheatsheet_compiler)
+        self.command_hub.choose_vault_requested.connect(self._choose_vault_folder)
         self.detail_stack.addWidget(self.command_hub)  # index 3
 
     def _setup_shortcuts(self) -> None:
@@ -1058,7 +928,7 @@ class VelvetMainWindow(QMainWindow):
                 QTimer.singleShot(0, app.quit)
 
     # ------------------------------------------------------------------
-    # Live UI Scale (75% - 150%)
+    # Live UI Scale (75% - 150%) & Compact Pop-up Menus
     # ------------------------------------------------------------------
     def _apply_ui_scale(self, pct: int, *, persist: bool = True) -> None:
         pct = max(75, min(150, int(pct)))
@@ -1077,37 +947,128 @@ class VelvetMainWindow(QMainWindow):
         self.img_preview.set_scale(self.ui_scale)
         self.command_hub.set_scale(self.ui_scale)
         self.lbl_vault_sub.setMaximumWidth(sp(175, self.ui_scale, 130))
-        self.omnibox.setMinimumWidth(sp(135, self.ui_scale, 100))
-        self.rail.setMinimumWidth(sp(230, self.ui_scale, 196))
-        self.list_panel.setMinimumWidth(sp(370, self.ui_scale, 300))
+        self.omnibox.setMinimumWidth(sp(190, self.ui_scale, 130))
+        self.cmb_sort.setFixedWidth(sp(102, self.ui_scale, 86))
+        self.rail.setMinimumWidth(sp(226, self.ui_scale, 194))
+        self.list_panel.setMinimumWidth(sp(365, self.ui_scale, 300))
         self.header.set_banner_width(sp(218, self.ui_scale, 182))
         self.note_editor.setFont(velvet_mono_font(13, self.ui_scale))
-        self.insp_margin_note.setMaximumHeight(sp(115, self.ui_scale, 76))
+        self.insp_margin_note.setFixedHeight(sp(96, self.ui_scale, 72))
         self._card_delegate.set_scale(self.ui_scale)
         self.file_list.doItemsLayout()
         for btn in self._fluid_buttons:
             btn.set_scale(self.ui_scale)
         for nav in self._nav_buttons.values():
             nav.set_scale(self.ui_scale)
-        for card in self._kpi_cards:
-            card.set_scale(self.ui_scale)
         if hasattr(self, "_toast"):
             self._toast.set_scale(self.ui_scale)
-        for sc, btn in self._scale_btns.items():
-            btn.setProperty("active", "true" if sc == pct else "false")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+        self.btn_scale_menu.setText(f"Scale: {pct}% ▾")
         if self._current_item and self.detail_stack.currentIndex() == 1:
             self._render_note_preview()
         if persist:
-            self.notify(f"UI scale set to {pct}%", tone="velvet", ms=1600)
+            self.notify(f"Skala tampilan diubah ke {pct}%", tone="velvet", ms=1500)
+
+    def _show_tools_menu(self) -> None:
+        menu = QMenu(self)
+        menu.addAction("Cari Cepat / Quick Jump (Ctrl+P)", self._open_quick_jump)
+        menu.addAction("Buat Catatan Baru (Ctrl+N)", self._create_note_prompt)
+        menu.addAction("Quick Capture Catatan (Ctrl+Shift+V)", self._open_quick_capture)
+        menu.addSeparator()
+        menu.addAction("Bersihkan File Duplikat...", self._open_duplicate_finder)
+        menu.addAction("Buat Rangkuman Ujian (Cheat-Sheet)...", self._open_cheatsheet_compiler)
+        menu.addAction("Tanya AI Compendium...", self._open_ask_vault)
+        pos = self.btn_tools.mapToGlobal(self.btn_tools.rect().bottomLeft())
+        menu.exec(pos)
+
+    def _show_filter_mode_menu(self) -> None:
+        menu = QMenu(self)
+        cur = self.settings["file_filter_profile"]
+        for prof in FILE_FILTER_PROFILES:
+            act = menu.addAction(FILE_FILTER_LABELS.get(prof, prof))
+            act.setCheckable(True)
+            act.setChecked(prof == cur)
+            act.triggered.connect(lambda _=False, p=prof: self._set_filter_profile(p))
+        pos = self.btn_filter_mode.mapToGlobal(self.btn_filter_mode.rect().topLeft())
+        menu.exec(pos)
+
+    def _set_filter_profile(self, profile: str) -> None:
+        if profile not in FILE_FILTER_PROFILES:
+            return
+        if profile == self.settings["file_filter_profile"]:
+            return
+        audio_manager.play_sfx("select")
+        self.settings.set(file_filter_profile=profile)
+        self._refresh_status_strip()
+        self._trigger_scan(force=False, announce=True)
+
+    def _show_scale_menu(self) -> None:
+        menu = QMenu(self)
+        cur = int(round(self.ui_scale * 100))
+        for sc in UI_SCALE_PRESETS:
+            act = menu.addAction(f"{sc}%")
+            act.setCheckable(True)
+            act.setChecked(sc == cur)
+            act.triggered.connect(lambda _=False, val=sc: self._apply_ui_scale(val, persist=True))
+        pos = self.btn_scale_menu.mapToGlobal(self.btn_scale_menu.rect().topLeft())
+        menu.exec(pos)
+
+    def _show_item_more_menu(self, anchor: QWidget) -> None:
+        if not self._current_item:
+            return
+        item = self._current_item
+        menu = QMenu(self)
+        menu.addAction(
+            "Lepas Pin dari Dokumen Penting" if item.get("pinned") else "Pin ke Dokumen Penting",
+            self._toggle_current_pin,
+        )
+
+        st_menu = menu.addMenu("Status Belajar")
+        cur_st = item.get("study_status") or "unread"
+        for st_key, st_lbl in (
+            ("unread", "Belum Dibaca"),
+            ("reading", "Sedang Dibaca"),
+            ("mastered", "Sudah Paham (Mastered)"),
+        ):
+            a = st_menu.addAction(st_lbl)
+            a.setCheckable(True)
+            a.setChecked(cur_st == st_key)
+            a.triggered.connect(lambda _=False, s=st_key: self._set_study_status(s))
+
+        menu.addAction("Buka Lokasi di Windows Explorer", self._reveal_selected_explorer)
+        menu.addSeparator()
+        menu.addAction("AI Ringkas Dokumen -> .md", lambda: self._distill_current("summary"))
+        menu.addAction("AI Buat Latihan Soal (Quiz)", lambda: self._distill_current("quiz"))
+        menu.addAction("Kirim Tugas Belajar ke Morgana...", lambda: self._open_morgana_dialog(item))
+        menu.addSeparator()
+        menu.addAction("Ubah Nama File...", lambda: self._rename_file(item))
+        menu.addAction("Hapus File...", lambda: self._delete_file(item))
+        pos = anchor.mapToGlobal(anchor.rect().bottomLeft())
+        menu.exec(pos)
+
+    def _set_margin_drawer_expanded(self, expanded: bool) -> None:
+        self._margin_expanded = bool(expanded)
+        self.insp_margin_note.setVisible(self._margin_expanded)
+        has_note = bool(self.insp_margin_note.toPlainText().strip())
+        if self._margin_expanded:
+            self.btn_margin_toggle.setText("▾ Catatan Saya (tersimpan otomatis && bisa dicari)")
+        elif has_note:
+            preview_line = self.insp_margin_note.toPlainText().strip().splitlines()[0][:52]
+            self.btn_margin_toggle.setText(f"▸ Catatan Saya: {preview_line.replace('&', '&&')}")
+        else:
+            self.btn_margin_toggle.setText("▸ Catatan Saya (klik untuk tambah catatan dokumen ini)")
+
+    def _toggle_margin_drawer(self) -> None:
+        audio_manager.play_sfx("select")
+        self._set_margin_drawer_expanded(not self._margin_expanded)
+        if self._margin_expanded:
+            self.insp_margin_note.setFocus()
 
     # ------------------------------------------------------------------
     # Vault Selection, Scanning & Smart Drag-Drop
     # ------------------------------------------------------------------
     def _choose_vault_folder(self) -> None:
         start_dir = self.settings["vault_path"] or str(Path.home())
-        folder = QFileDialog.getExistingDirectory(self, "Choose Local Vault Folder (e.g. D:\\Kuliah)", start_dir)
+        folder = QFileDialog.getExistingDirectory(self, "Pilih Folder Kuliah (mis. D:\\Kuliah)", start_dir)
         if not folder:
             return
         self.mount_vault(Path(folder))
@@ -1121,6 +1082,7 @@ class VelvetMainWindow(QMainWindow):
             self.db.clear_files()
         self.settings.record_recent_vault(str(target))
         self._current_item = None
+        self._showing_home = True
         self._nav_history.clear()
         self._clear_filters()
         self._restart_bridge()
@@ -1137,14 +1099,18 @@ class VelvetMainWindow(QMainWindow):
         self._scan_busy = True
         self._announce_scan = announce
         self.btn_scan.setEnabled(False)
-        self.lbl_stats.setText("Indexing vault files...")
+        self.lbl_stats.setText("Memindai dokumen kuliah...")
         patterns = list(self.settings["ignore_patterns"])
+        profile = str(self.settings["file_filter_profile"])
+        inbox_folder = str(self.settings["notes_inbox_folder"] or "Velvet Notes")
 
         def _job() -> None:
             rep = scan_vault(
                 Path(vault),
                 self.db,
                 patterns,
+                file_filter_profile=profile,
+                notes_inbox_folder=inbox_folder,
                 force_reindex=force,
                 progress_cb=lambda n, rp: self._signals.scan_progress.emit(n, rp),
             )
@@ -1153,22 +1119,28 @@ class VelvetMainWindow(QMainWindow):
         threading.Thread(target=_job, daemon=True, name="velvet-scan").start()
 
     def _on_scan_progress(self, count: int, rel_path: str) -> None:
-        self.lbl_stats.setText(f"Indexing ({count})... {rel_path}")
+        self.lbl_stats.setText(f"Memindai ({count})... {rel_path}")
 
     def _on_scan_done(self, rep: ScanReport) -> None:
         self._scan_busy = False
         self.btn_scan.setEnabled(True)
+        self._last_skipped_code = int(rep.skipped_code_or_filtered)
         self._refresh_all_views()
         if self._pending_open_rel:
             target = self._pending_open_rel
             self._pending_open_rel = ""
             self.open_vault_item(target)
         if rep.error:
-            self.lbl_stats.setText(f"Index error: {rep.error}")
+            self.lbl_stats.setText(f"Gagal scan: {rep.error}")
             self.notify(f"Scan error: {rep.error}", tone="err")
         elif getattr(self, "_announce_scan", False):
+            skip_msg = (
+                f" · {rep.skipped_code_or_filtered} file coding diabaikan"
+                if rep.skipped_code_or_filtered
+                else ""
+            )
             self.notify(
-                f"Vault synced: {rep.total_seen} files ({rep.indexed} updated, {rep.skipped_ignored} ignored)",
+                f"Scan selesai: {rep.total_seen} dokumen kuliah{skip_msg}",
                 tone="velvet",
             )
             self.header.pulse_shimmer()
@@ -1217,8 +1189,8 @@ class VelvetMainWindow(QMainWindow):
 
         if imported:
             dest_preview = ", ".join(routed_targets[:2]) + ("..." if len(routed_targets) > 2 else "")
-            verb = "Auto-routed" if auto_route else "Imported"
-            self.notify(f"{verb} {imported} file(s) -> {dest_preview}", tone="ok")
+            verb = "Diarahkan otomatis" if auto_route else "Diimpor"
+            self.notify(f"{verb}: {imported} dokumen -> {dest_preview}", tone="ok")
             self.celebrate(self.file_list, tone="velvet")
             self._trigger_scan(force=False)
 
@@ -1228,20 +1200,21 @@ class VelvetMainWindow(QMainWindow):
             self._import_files_with_routing(local_files)
 
     # ------------------------------------------------------------------
-    # Refreshing Sidebar, KPI Strip, Smart Explorer List & Status Strip
+    # Refreshing Sidebar, Clean Explorer List, Guided Hub & Status Strip
     # ------------------------------------------------------------------
     def _refresh_all_views(self) -> None:
         vault = self.settings["vault_path"]
         if vault and Path(vault).is_dir():
             vp = Path(vault)
-            short_lbl = f"VAULT // {vp.name.upper()}" if vp.name else vault
+            short_lbl = f"FOLDER // {vp.name.upper()}" if vp.name else vault
             self.lbl_vault_sub.setText(short_lbl)
             self.lbl_vault_sub.setToolTip(vault)
             if self._current_item is None and self.detail_stack.currentIndex() == 0:
+                self._showing_home = True
                 self.detail_stack.setCurrentIndex(3)
         else:
-            self.lbl_vault_sub.setText("SECOND BRAIN // P3R")
-            self.lbl_vault_sub.setToolTip("No local vault mounted — click Folder")
+            self.lbl_vault_sub.setText("ORGANIZER KULIAH")
+            self.lbl_vault_sub.setToolTip("Belum ada folder kuliah — klik ikon Folder")
             self.detail_stack.setCurrentIndex(0)
 
         self._refresh_sidebar()
@@ -1253,11 +1226,15 @@ class VelvetMainWindow(QMainWindow):
         vault = self.settings["vault_path"]
         if not vault or not Path(vault).is_dir():
             return
+        prof = str(self.settings["file_filter_profile"])
         self.command_hub.refresh(
             stats=self.db.stats_summary(),
-            essentials=self.db.get_quick_essentials(limit=6),
-            recent=self.db.get_recently_opened(limit=5),
+            essentials=self.db.get_quick_essentials(limit=5),
+            recent=self.db.get_recently_opened(limit=4),
             readiness=self.db.get_course_readiness(),
+            vault_name=Path(vault).name or vault,
+            filter_label=FILE_FILTER_SHORT_LABELS.get(prof, "Dokumen Kuliah"),
+            skipped_code_count=self._last_skipped_code,
         )
 
     def _show_command_hub(self) -> None:
@@ -1271,15 +1248,16 @@ class VelvetMainWindow(QMainWindow):
             self._wide_mode = False
             self.detail_panel.setVisible(True)
             self.btn_wide.set_active(False)
+        self._showing_home = True
         self._refresh_command_hub()
         self.detail_stack.setCurrentIndex(3)
-        self.btn_hub.set_active(True, active_variant="gold")
+        self._refresh_sidebar()
 
     def _jump_to_course(self, semester: str, course: str) -> None:
         self._push_nav_history()
+        self._showing_home = False
         self._active_view = "all"
         self._active_folder = ""
-        self._active_category = ""
         self._active_semester = semester
         self._active_course = course
         self._refresh_sidebar()
@@ -1288,55 +1266,33 @@ class VelvetMainWindow(QMainWindow):
     def _refresh_sidebar(self) -> None:
         stats = self.db.stats_summary()
         counts = {
+            "home": None,
             "all": stats["total_files"],
             "loose": stats["loose"],
-            "admin": stats["admin_docs"],
-            "pinned": stats["pinned"],
-            "recent": None,
+            "important": stats["important"],
         }
+        no_subfilter = not self._active_folder and not self._active_semester and not self._active_course
         for key, btn in self._nav_buttons.items():
             btn.set_count(counts.get(key))
-            is_act = (
-                self._active_view == key
-                and not self._active_folder
-                and not self._active_semester
-                and not self._active_course
-                and not self._active_category
-            )
+            if key == "home":
+                is_act = self._showing_home and no_subfilter and self._active_view == "all"
+            else:
+                is_act = (not self._showing_home) and self._active_view == key and no_subfilter
             btn.set_active(is_act)
 
-        # Update sleek single-row KPI stat strip
-        self.kpi_files.set_value(str(stats["total_files"]), f"{stats['notes']} notes · {stats['pdfs']} PDFs")
-        self.kpi_files.set_active(
-            self._active_view == "all"
-            and not self._active_folder
-            and not self._active_semester
-            and not self._active_course
-            and not self._active_category
-            and not self._active_kind
-        )
-        self.kpi_loose.set_value(str(stats["loose"]), "Loose / messy files")
-        self.kpi_loose.set_active(self._active_view == "loose" or self._active_kind == "loose")
-        self.kpi_admin.set_value(str(stats["admin_docs"]), "KRS / KTP / CV / Docs")
-        self.kpi_admin.set_active(self._active_view == "admin")
-        drive_sub = (
-            "Auto-Sync ON"
-            if (self.settings["drive_sync_enabled"] and self.settings["drive_folder_id"])
-            else ("Folder bound" if self.settings["drive_folder_id"] else "Not connected")
-        )
-        self.kpi_synced.set_value(str(stats["synced"]), drive_sub)
-
-        # Highlight Auto-Sort button when messy files exist
+        # Highlight Rapikan button when loose documents exist
         if stats["loose"] > 0:
-            self.btn_autosort.setText(f"Sort ({stats['loose']})")
+            self.btn_autosort.setText(f"Rapikan ({stats['loose']})")
+            self.btn_autosort.set_variant("gold")
             self.btn_autosort.setToolTip(
-                f"{stats['loose']} loose/messy file(s) detected — preview & Auto-Sort with 1-click Undo (Ctrl+Shift+S)"
+                f"{stats['loose']} dokumen lepas terdeteksi — preview & rapikan otomatis dengan Undo (Ctrl+Shift+S)"
             )
         else:
-            self.btn_autosort.setText("Auto-Sort")
-            self.btn_autosort.setToolTip("Smart Auto-Sort organizer with preview & 1-click Undo (Ctrl+Shift+S)")
+            self.btn_autosort.setText("Rapikan")
+            self.btn_autosort.set_variant("soft")
+            self.btn_autosort.setToolTip("Semua dokumen rapi! Klik untuk cek opsi Auto-Sort (Ctrl+Shift+S)")
 
-        # Update contextual Messy-Files Tidy Banner
+        # Contextual 1-line Tidy Banner
         vault_path_str = self.settings["vault_path"]
         vault_ready = bool(vault_path_str and Path(vault_path_str).is_dir())
         undo_cnt, _undo_ts = auto_organizer.undo_stack_info(
@@ -1345,7 +1301,7 @@ class VelvetMainWindow(QMainWindow):
         )
         if vault_ready and stats["loose"] > 0:
             self.lbl_tidy_msg.setText(
-                f"{stats['loose']} loose file{'s' if stats['loose'] != 1 else ''} — organize in 1 click!"
+                f"{stats['loose']} dokumen lepas — rapikan otomatis?"
             )
             self.btn_tidy_go.setVisible(True)
             self.btn_tidy_undo.setVisible(undo_cnt > 0)
@@ -1353,7 +1309,7 @@ class VelvetMainWindow(QMainWindow):
             self.tidy_banner.setVisible(True)
         elif vault_ready and undo_cnt > 0:
             self.lbl_tidy_msg.setText(
-                f"Vault tidy! Last sort moved {undo_cnt} file(s) — Undo anytime."
+                f"Rapi! {undo_cnt} dokumen dipindah — bisa Undo."
             )
             self.btn_tidy_go.setVisible(False)
             self.btn_tidy_undo.setVisible(True)
@@ -1362,18 +1318,13 @@ class VelvetMainWindow(QMainWindow):
         else:
             self.tidy_banner.setVisible(False)
 
-        # Sync PARA & Type Filter Chips active states
-        for p_name, pb in self._para_buttons.items():
-            pb.setProperty("active", "true" if self._active_para == p_name else "false")
-            pb.style().unpolish(pb)
-            pb.style().polish(pb)
-
+        # Sync 4 Document Filter Chips
         for k_key, kb in self._kind_buttons.items():
             kb.setProperty("active", "true" if self._active_kind == k_key else "false")
             kb.style().unpolish(kb)
             kb.style().polish(kb)
 
-        # Tab 1: Academic Semesters & Courses
+        # Tab 1: Mata Kuliah (Semester -> Course, cleanly excluding messy dump folders like `malas mode`!)
         self.academic_tree.clear()
         for sem in self.db.get_academic_tree():
             roman = to_roman(sem["semester_num"])
@@ -1387,11 +1338,16 @@ class VelvetMainWindow(QMainWindow):
             self.academic_tree.addTopLevelItem(sem_item)
             sem_item.setExpanded(True)
 
-        # Tab 2: Disk Folders Tree
+        # Tab 2: Disk Folders Tree (skips internal OpenGL/Python code subtrees in doc modes!)
         self.folder_tree.clear()
         vault = self.settings["vault_path"]
+        skip_code = self.settings["file_filter_profile"] != "all_files"
         if vault and Path(vault).is_dir():
-            folders = list_vault_folders(Path(vault), self.settings["ignore_patterns"])
+            folders = list_vault_folders(
+                Path(vault),
+                self.settings["ignore_patterns"],
+                skip_code_subtrees=skip_code,
+            )
             nodes: dict[str, QTreeWidgetItem] = {}
             for rel_f in folders:
                 parts = rel_f.split("/")
@@ -1407,31 +1363,20 @@ class VelvetMainWindow(QMainWindow):
                         self.folder_tree.addTopLevelItem(node)
                 nodes[rel_f] = node
 
-        # Tab 3: Auto-Classified Smart Categories
-        self.category_list.clear()
-        for cat, cnt in self.db.get_smart_categories():
-            marker = "▸ " if cat == self._active_category else ""
-            li = QListWidgetItem(f"{marker}{cat}  ({cnt})")
-            li.setData(Qt.ItemDataRole.UserRole, cat)
-            self.category_list.addItem(li)
-
-        # Tab 4: Tags
-        self.tags_list.clear()
-        for tag, cnt in self.db.get_all_tags():
-            marker = "▸ " if tag == self._active_tag else ""
-            li = QListWidgetItem(f"{marker}#{tag}  ({cnt})")
-            li.setData(Qt.ItemDataRole.UserRole, tag)
-            self.tags_list.addItem(li)
-
     def _direct_subfolders_merged(self, parent_folder: str) -> list[tuple[str, str, int]]:
-        """Merge indexed subfolder counts with any empty subfolders on disk."""
+        """Merge indexed subfolder counts with clean disk subfolders."""
         by_rel: dict[str, tuple[str, int]] = {
             rel: (name, cnt) for rel, name, cnt in self.db.get_direct_subfolders(parent_folder)
         }
         vault = self.settings["vault_path"]
+        skip_code = self.settings["file_filter_profile"] != "all_files"
         if vault and Path(vault).is_dir():
             prefix = parent_folder.strip("/")
-            for rel_f in list_vault_folders(Path(vault), self.settings["ignore_patterns"]):
+            for rel_f in list_vault_folders(
+                Path(vault),
+                self.settings["ignore_patterns"],
+                skip_code_subtrees=skip_code,
+            ):
                 if prefix:
                     if not rel_f.startswith(prefix + "/"):
                         continue
@@ -1450,131 +1395,71 @@ class VelvetMainWindow(QMainWindow):
             key=lambda x: x[1].lower(),
         )
 
-    def _group_items_for_display(self, items: list[dict], group_by: str) -> list[tuple[str, list[dict], bool]]:
-        """Organize flat query results into clean scannable P3R sections."""
+    def _group_items_for_display(self, items: list[dict]) -> list[tuple[str, list[dict], bool]]:
+        """Organize documents into clean, automatic scannable sections."""
         if not items:
             return []
-        if group_by == "smart":
-            if self._active_view == "loose" or self._active_kind == "loose":
-                buckets: dict[str, list[dict]] = {}
-                for it in items:
-                    cat = it.get("smart_category") or "Other Files"
-                    buckets.setdefault(cat, []).append(it)
-                ordered = sorted(buckets.items(), key=lambda kv: (-len(kv[1]), kv[0]))
-                return [(f"Loose · {cat}", lst, True) for cat, lst in ordered]
-
-            pinned_list: list[dict] = []
-            loose_list: list[dict] = []
-            by_cat: dict[str, list[dict]] = {}
+        if self._active_view == "loose":
+            buckets: dict[str, list[dict]] = {}
             for it in items:
-                if it.get("pinned") and self._active_view != "pinned":
-                    pinned_list.append(it)
-                elif it.get("is_messy") and self._active_view == "all" and not self._active_category:
-                    loose_list.append(it)
-                else:
-                    cat = it.get("smart_category") or "Archives & Other"
-                    by_cat.setdefault(cat, []).append(it)
+                cat = it.get("smart_category") or "Dokumen Lainnya"
+                buckets.setdefault(cat, []).append(it)
+            ordered = sorted(buckets.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+            return [(f"Perlu Dirapikan · {cat}", lst, True) for cat, lst in ordered]
 
+        if self._active_view == "important":
+            pinned_list = [it for it in items if it.get("pinned")]
+            admin_list = [it for it in items if not it.get("pinned")]
             out: list[tuple[str, list[dict], bool]] = []
             if pinned_list:
-                out.append(("★ Pinned Favorites", pinned_list, False))
-            if loose_list:
-                out.append(("Needs Sorting · Loose Files", loose_list, True))
-            cat_order = (
-                "Admin & Essentials",
-                "Academic & Courses",
-                "Notes & Study",
-                "Slides & PDFs",
-                "Spreadsheets & Docs",
-                "Code & Projects",
-                "Media & Assets",
-                "Archives & Other",
-            )
-            seen: set[str] = set()
-            for cname in cat_order:
-                if cname in by_cat:
-                    out.append((cname, by_cat[cname], False))
-                    seen.add(cname)
-            for cname, lst in sorted(by_cat.items()):
-                if cname not in seen:
-                    out.append((cname, lst, False))
+                out.append(("★ Dipin", pinned_list, False))
+            if admin_list:
+                out.append(("Administrasi & Penting (KTP / CV / KRS / Jadwal)", admin_list, False))
             return out
 
-        if group_by == "course":
-            buckets: dict[str, list[dict]] = {}
-            warn_keys: set[str] = set()
-            for it in items:
-                if it.get("course"):
-                    key = f"{it['semester']} · {it['course']}" if it.get("semester") else it["course"]
-                elif it.get("semester"):
-                    key = f"{it['semester']} · General / Loose"
-                    if it.get("is_messy"):
-                        warn_keys.add(key)
-                elif it.get("is_admin"):
-                    key = "Admin & Essentials"
-                else:
-                    key = "Unassigned / Loose Files"
-                    warn_keys.add(key)
-                buckets.setdefault(key, []).append(it)
-            return [
-                (k, buckets[k], k in warn_keys)
-                for k in sorted(buckets.keys(), key=lambda s: (1 if s in warn_keys else 0, s.lower()))
-            ]
+        pinned_list: list[dict] = []
+        loose_list: list[dict] = []
+        by_cat: dict[str, list[dict]] = {}
+        for it in items:
+            if it.get("pinned"):
+                pinned_list.append(it)
+            elif it.get("is_messy") and self._active_view == "all" and not self._active_course:
+                loose_list.append(it)
+            else:
+                cat = it.get("smart_category") or "Dokumen Lainnya"
+                by_cat.setdefault(cat, []).append(it)
 
-        if group_by == "folder":
-            buckets = {}
-            warn_keys = set()
-            for it in items:
-                key = it.get("folder_rel") or "(Vault Root)"
-                buckets.setdefault(key, []).append(it)
-                if it.get("is_messy"):
-                    warn_keys.add(key)
-            return [(k, buckets[k], k in warn_keys) for k in sorted(buckets.keys(), key=str.lower)]
-
-        if group_by == "type":
-            kind_labels = {
-                "pdf": "PDF Documents",
-                "note": "Markdown Notes",
-                "office": "Office Docs & Slides",
-                "code": "Code & Scripts",
-                "image": "Images & Media",
-                "file": "Other Files",
-            }
-            buckets = {}
-            for it in items:
-                lbl = kind_labels.get(it.get("doc_kind") or "file", "Other Files")
-                buckets.setdefault(lbl, []).append(it)
-            return [(k, buckets[k], False) for k in sorted(buckets.keys())]
-
-        return [("", items, False)]
+        out = []
+        if pinned_list:
+            out.append(("★ Dipin", pinned_list, False))
+        if loose_list:
+            out.append(("Perlu Dirapikan · Dokumen Lepas", loose_list, True))
+        cat_order = (
+            "Admin & Essentials",
+            "Academic & Courses",
+            "Slides & PDFs",
+            "Spreadsheets & Docs",
+            "Notes & Study",
+            "Media & Assets",
+            "Code & Projects",
+            "Archives & Other",
+        )
+        seen: set[str] = set()
+        for cname in cat_order:
+            if cname in by_cat:
+                out.append((cname, by_cat[cname], False))
+                seen.add(cname)
+        for cname, lst in sorted(by_cat.items()):
+            if cname not in seen:
+                out.append((cname, lst, False))
+        return out
 
     def _refresh_file_list(self) -> None:
         query = self.omnibox.text().strip()
-        group_by = str(self.cmb_group.currentData() or "smart")
         sort_by = str(self.cmb_sort.currentData() or "newest")
 
-        # Determine if we should show direct clickable subfolder tiles like a modern explorer
-        pure_folder_browse = (
-            bool(self._active_folder)
-            and not query
-            and not self._active_kind
-            and not self._active_category
-            and not self._active_tag
-            and not self._active_para
-        )
-        root_folder_browse = (
-            group_by == "folder"
-            and not self._active_folder
-            and self._active_view == "all"
-            and not query
-            and not self._active_semester
-            and not self._active_course
-            and not self._active_category
-            and not self._active_tag
-            and not self._active_para
-            and not self._active_kind
-        )
-        show_subfolders = pure_folder_browse or root_folder_browse
+        # Show clickable subfolder tiles when browsing inside a specific disk folder
+        show_subfolders = bool(self._active_folder) and not query and not self._active_kind
 
         items = self.db.query_files(
             search=query,
@@ -1583,40 +1468,34 @@ class VelvetMainWindow(QMainWindow):
             folder_exact=show_subfolders,
             semester=self._active_semester,
             course=self._active_course,
-            para=self._active_para,
-            tag=self._active_tag,
             doc_kind=self._active_kind,
-            smart_category=self._active_category,
             sort_by=sort_by,
             limit=500,
         )
 
         # Update interactive Breadcrumb bar
         vault = self.settings["vault_path"]
-        root_lbl = Path(vault).name.upper() if (vault and Path(vault).name) else "VAULT"
+        root_lbl = Path(vault).name.upper() if (vault and Path(vault).name) else "KULIAH"
         view_names = {
-            "loose": "Needs Sorting",
-            "admin": "Admin & Essentials",
-            "pinned": "Pinned Favorites",
-            "recent": "Recently Modified",
+            "loose": "Perlu Dirapikan",
+            "important": "Dokumen Penting",
+        }
+        kind_names = {
+            "pdf": "PDF",
+            "office": "Word & PPT",
+            "image": "Gambar",
         }
         ctx_parts: list[str] = []
         if query:
-            ctx_parts.append(f"SEARCH: {query}")
+            ctx_parts.append(f"CARI: {query}")
         elif self._active_course:
             ctx_parts.append(f"{self._active_semester} · {self._active_course}")
         elif self._active_semester:
             ctx_parts.append(self._active_semester)
-        elif self._active_category:
-            ctx_parts.append(self._active_category)
         elif self._active_view in view_names:
             ctx_parts.append(view_names[self._active_view])
-        if self._active_para:
-            ctx_parts.append(f"PARA: {self._active_para}")
-        if self._active_tag:
-            ctx_parts.append(f"#{self._active_tag}")
         if self._active_kind:
-            ctx_parts.append(self._active_kind.upper())
+            ctx_parts.append(kind_names.get(self._active_kind, self._active_kind.upper()))
 
         self.breadcrumb.set_path(
             self._active_folder,
@@ -1630,9 +1509,9 @@ class VelvetMainWindow(QMainWindow):
 
         subfolders = self._direct_subfolders_merged(self._active_folder) if show_subfolders else []
         if subfolders:
-            self.lbl_list_count.setText(f"{len(subfolders)} dir · {len(items)} file{'s' if len(items) != 1 else ''}")
+            self.lbl_list_count.setText(f"{len(subfolders)} folder · {len(items)} dok")
         else:
-            self.lbl_list_count.setText(f"{len(items)} item{'s' if len(items) != 1 else ''}")
+            self.lbl_list_count.setText(f"{len(items)} dok")
 
         cur_rel = self._current_item["rel_path"] if self._current_item else ""
         self.file_list.blockSignals(True)
@@ -1661,7 +1540,7 @@ class VelvetMainWindow(QMainWindow):
                 select_row = self.file_list.count() - 1
 
         if subfolders:
-            _add_group_row("Folders", len(subfolders), warn=False)
+            _add_group_row("Folder", len(subfolders), warn=False)
             for child_rel, child_name, cnt in subfolders:
                 fi = QListWidgetItem(child_name)
                 fi.setData(ROLE_ROW_KIND, "folder")
@@ -1669,14 +1548,14 @@ class VelvetMainWindow(QMainWindow):
                 fi.setData(ROLE_ITEM_DICT, {"name": child_name, "rel_folder": child_rel, "count": cnt})
                 self.file_list.addItem(fi)
 
-        use_flat = bool(query) or group_by == "none" or (show_subfolders and len(items) <= 4)
+        use_flat = bool(query) or bool(self._active_course) or (show_subfolders and len(items) <= 6)
         if use_flat:
             if subfolders and items:
-                _add_group_row("Files in This Folder", len(items), warn=any(i.get("is_messy") for i in items))
+                _add_group_row("Dokumen di Folder Ini", len(items), warn=any(i.get("is_messy") for i in items))
             for it in items:
                 _add_file_row(it)
         else:
-            groups = self._group_items_for_display(items, group_by)
+            groups = self._group_items_for_display(items)
             for g_title, g_items, g_warn in groups:
                 if g_title:
                     _add_group_row(g_title, len(g_items), warn=g_warn)
@@ -1695,16 +1574,25 @@ class VelvetMainWindow(QMainWindow):
         if new_state:
             audio_manager.play_sfx("select")
         self._refresh_status_strip()
-        self.notify("P3R Sound Effects ON" if new_state else "P3R Sound Effects MUTED", tone="velvet", ms=1400)
+        self.notify("Efek suara P3R AKTIF" if new_state else "Efek suara P3R NONAKTIF", tone="velvet", ms=1400)
 
     def _refresh_status_strip(self) -> None:
         stats = self.db.stats_summary()
         vault_hint = f"  ·  {self.settings['vault_path']}" if self.settings["vault_path"] else ""
-        loose_hint = f"  ·  {stats['loose']} loose" if stats["loose"] else ""
-        self.lbl_stats.setText(
-            f"{stats['total_files']} files  ·  {stats['courses']} courses{loose_hint}  ·  "
-            f"{stats['synced']} Drive synced{vault_hint}"
-        )
+        if self._last_skipped_code > 0:
+            self.lbl_stats.setText(
+                f"{stats['total_files']} dokumen  ·  {self._last_skipped_code} file coding diabaikan{vault_hint}"
+            )
+        else:
+            self.lbl_stats.setText(
+                f"{stats['total_files']} dokumen  ·  {stats['courses']} matkul{vault_hint}"
+            )
+
+        prof = str(self.settings["file_filter_profile"])
+        self.btn_filter_mode.setText(f"Mode: {FILE_FILTER_SHORT_LABELS.get(prof, 'Dokumen Kuliah')} ▾")
+        self.btn_filter_mode.setProperty("active", "true" if prof != "all_files" else "false")
+        self.btn_filter_mode.style().unpolish(self.btn_filter_mode)
+        self.btn_filter_mode.style().polish(self.btn_filter_mode)
 
         sfx_on = bool(self.settings["sound_enabled"])
         self.btn_status_sfx.setText(f"SFX: {self.settings['sfx_volume']}%" if sfx_on else "SFX: MUTE")
@@ -1712,42 +1600,33 @@ class VelvetMainWindow(QMainWindow):
         self.btn_status_sfx.style().unpolish(self.btn_status_sfx)
         self.btn_status_sfx.style().polish(self.btn_status_sfx)
 
+        # Keep header Drive & Morgana buttons visually informative via variant + tooltip
         email = self.settings["drive_account_email"]
         fid = self.settings["drive_folder_id"]
         auto_on = bool(self.settings["drive_sync_enabled"])
         if email and fid:
-            mode_txt = "Auto ON" if auto_on else "Ready"
             folder_tail = self.settings["drive_folder_name"].split("/")[-1].strip()
-            self.btn_status_drive.setText(f"Drive: {mode_txt} ({folder_tail})")
-            self.btn_status_drive.setProperty("active", "true" if auto_on else "false")
             self.btn_drive.set_variant("mint" if auto_on else "soft")
+            self.btn_drive.setToolTip(
+                f"Google Drive: {'Auto-Sync AKTIF' if auto_on else 'Siap'} ({folder_tail} · {email})"
+            )
         elif email:
-            self.btn_status_drive.setText("Drive: Pick Folder")
-            self.btn_status_drive.setProperty("active", "false")
             self.btn_drive.set_variant("gold")
+            self.btn_drive.setToolTip(f"Google Drive: {email} — klik untuk pilih folder target")
         else:
-            self.btn_status_drive.setText("Drive: Not Connected")
-            self.btn_status_drive.setProperty("active", "false")
             self.btn_drive.set_variant("soft")
-        self.btn_status_drive.style().unpolish(self.btn_status_drive)
-        self.btn_status_drive.style().polish(self.btn_status_drive)
+            self.btn_drive.setToolTip("Google Drive Auto-Sync (belum terhubung)")
 
         m_ok = morgana_bridge.is_valid_morgana_dir(self.settings["morgana_data_dir"])
         b_on = bool(self.bridge_server and self.bridge_server.running)
         if m_ok and b_on:
-            self.btn_status_morgana.setText(f"Morgana: Linked · API :{self.bridge_server.port}")
-            self.btn_status_morgana.setProperty("active", "true")
+            self.btn_morgana.setToolTip(f"Morgana Companion Terhubung · API :{self.bridge_server.port}")
         elif m_ok:
-            self.btn_status_morgana.setText("Morgana: Linked")
-            self.btn_status_morgana.setProperty("active", "true")
+            self.btn_morgana.setToolTip("Morgana Companion Terhubung")
         elif b_on:
-            self.btn_status_morgana.setText(f"Morgana API :{self.bridge_server.port}")
-            self.btn_status_morgana.setProperty("active", "false")
+            self.btn_morgana.setToolTip(f"Morgana API aktif di port {self.bridge_server.port} — klik untuk tautkan folder")
         else:
-            self.btn_status_morgana.setText("Morgana: Unlinked")
-            self.btn_status_morgana.setProperty("active", "false")
-        self.btn_status_morgana.style().unpolish(self.btn_status_morgana)
-        self.btn_status_morgana.style().polish(self.btn_status_morgana)
+            self.btn_morgana.setToolTip("Hubungkan dengan Morgana Companion")
 
     # ------------------------------------------------------------------
     # Sidebar, Breadcrumb, Filter & Explorer Controls
@@ -1755,13 +1634,11 @@ class VelvetMainWindow(QMainWindow):
     def _snapshot_nav_state(self) -> dict:
         return {
             "view": self._active_view,
+            "home": self._showing_home,
             "folder": self._active_folder,
             "semester": self._active_semester,
             "course": self._active_course,
-            "para": self._active_para,
-            "tag": self._active_tag,
             "kind": self._active_kind,
-            "category": self._active_category,
         }
 
     def _push_nav_history(self) -> None:
@@ -1776,13 +1653,11 @@ class VelvetMainWindow(QMainWindow):
             return
         prev = self._nav_history.pop()
         self._active_view = prev["view"]
+        self._showing_home = bool(prev.get("home", False))
         self._active_folder = prev["folder"]
         self._active_semester = prev["semester"]
         self._active_course = prev["course"]
-        self._active_para = prev["para"]
-        self._active_tag = prev["tag"]
         self._active_kind = prev["kind"]
-        self._active_category = prev["category"]
         self._refresh_sidebar()
         self._refresh_file_list()
 
@@ -1794,13 +1669,13 @@ class VelvetMainWindow(QMainWindow):
 
     def _navigate_to_folder(self, rel_folder: str) -> None:
         clean = (rel_folder or "").strip("/")
-        if clean == self._active_folder and self._active_view == "all" and not self._active_semester and not self._active_course and not self._active_category:
+        if clean == self._active_folder and self._active_view == "all" and not self._active_semester and not self._active_course:
             return
         self._push_nav_history()
+        self._showing_home = False
         self._active_view = "all"
         self._active_semester = ""
         self._active_course = ""
-        self._active_category = ""
         self._active_folder = clean
         self._refresh_sidebar()
         self._refresh_file_list()
@@ -1821,23 +1696,17 @@ class VelvetMainWindow(QMainWindow):
 
     def _select_view(self, view: str) -> None:
         self._push_nav_history()
+        self._showing_home = False
         self._active_view = view
         self._active_folder = ""
         self._active_semester = ""
         self._active_course = ""
-        self._active_category = ""
         self._refresh_sidebar()
         self._refresh_file_list()
 
     def _select_kind_filter(self, kind: str) -> None:
         audio_manager.play_sfx("select")
         self._active_kind = "" if (kind and self._active_kind == kind) else kind
-        self._refresh_sidebar()
-        self._refresh_file_list()
-
-    def _toggle_para_filter(self, para: str) -> None:
-        audio_manager.play_sfx("select")
-        self._active_para = "" if self._active_para == para else para
         self._refresh_sidebar()
         self._refresh_file_list()
 
@@ -1848,9 +1717,9 @@ class VelvetMainWindow(QMainWindow):
         audio_manager.play_sfx("select")
         self._push_nav_history()
         kind, sem, course = data
+        self._showing_home = False
         self._active_view = "all"
         self._active_folder = ""
-        self._active_category = ""
         self._active_semester = sem
         self._active_course = course if kind == "course" else ""
         self._refresh_sidebar()
@@ -1863,71 +1732,26 @@ class VelvetMainWindow(QMainWindow):
         audio_manager.play_sfx("select")
         self._navigate_to_folder(str(rel_f))
 
-    def _on_category_clicked(self, item: QListWidgetItem) -> None:
-        cat = item.data(Qt.ItemDataRole.UserRole)
-        if not cat:
-            return
-        audio_manager.play_sfx("select")
-        self._push_nav_history()
-        self._active_view = "all"
-        self._active_folder = ""
-        self._active_semester = ""
-        self._active_course = ""
-        self._active_category = "" if self._active_category == cat else str(cat)
-        self._refresh_sidebar()
-        self._refresh_file_list()
-
-    def _on_tag_clicked(self, item: QListWidgetItem) -> None:
-        tag = item.data(Qt.ItemDataRole.UserRole)
-        if not tag:
-            return
-        audio_manager.play_sfx("select")
-        self._active_tag = "" if self._active_tag == tag else str(tag)
-        self._refresh_sidebar()
-        self._refresh_file_list()
-
-    def _on_group_changed(self) -> None:
-        val = str(self.cmb_group.currentData() or "smart")
-        self.settings.set(explorer_group_by=val)
-        self._refresh_file_list()
-
     def _on_sort_changed(self) -> None:
         val = str(self.cmb_sort.currentData() or "newest")
         self.settings.set(explorer_sort_by=val)
         self._refresh_file_list()
-
-    def _sync_density_label(self) -> None:
-        is_compact = self.settings["explorer_view_mode"] == "compact"
-        self.btn_density.setText("Compact" if is_compact else "Cards")
-        self.btn_density.set_active(not is_compact, active_variant="gold")
-
-    def _toggle_density(self) -> None:
-        cur = self.settings["explorer_view_mode"]
-        nxt = "cards" if cur == "compact" else "compact"
-        self.settings.set(explorer_view_mode=nxt)
-        self._card_delegate.set_compact(nxt == "compact")
-        self._sync_density_label()
-        self.file_list.doItemsLayout()
-        self.file_list.viewport().update()
 
     def _toggle_wide_explorer(self) -> None:
         self._wide_mode = not self._wide_mode
         self.detail_panel.setVisible(not self._wide_mode)
         self.btn_wide.set_active(self._wide_mode, active_variant="gold")
         if self._wide_mode:
-            self.notify("Wide Explorer ON — full width file browsing", tone="velvet", ms=1500)
+            self.notify("Mode Daftar Lebar AKTIF", tone="velvet", ms=1400)
         else:
-            self.splitter.setSizes([250, 480, 570])
+            self.splitter.setSizes([236, 444, 620])
 
     def _clear_filters(self) -> None:
         self._active_view = "all"
         self._active_folder = ""
         self._active_semester = ""
         self._active_course = ""
-        self._active_para = ""
-        self._active_tag = ""
         self._active_kind = ""
-        self._active_category = ""
         self.omnibox.clear()
         self._refresh_sidebar()
         self._refresh_file_list()
@@ -1947,7 +1771,7 @@ class VelvetMainWindow(QMainWindow):
     def _on_selection_changed(self) -> None:
         paths = self._selected_file_paths()
         if len(paths) >= 2:
-            self.lbl_bulk_cnt.setText(f"{len(paths)} files selected")
+            self.lbl_bulk_cnt.setText(f"{len(paths)} dokumen dipilih")
             self.bulk_bar.setVisible(True)
         else:
             self.bulk_bar.setVisible(False)
@@ -1985,9 +1809,9 @@ class VelvetMainWindow(QMainWindow):
         if not item:
             return
         self._current_item = item
+        self._showing_home = False
         self.db.touch_opened(rel_path)
         self.settings.set(save=False, last_selected_rel_path=rel_path)
-        self.btn_hub.set_active(False)
 
         # Keep center file_list highlight synced with currently opened item
         cur = self.file_list.currentItem()
@@ -2015,19 +1839,31 @@ class VelvetMainWindow(QMainWindow):
         else:
             self._load_inspector(item, abs_path)
             self.detail_stack.setCurrentIndex(2)
+        self._refresh_sidebar()
 
-    @staticmethod
-    def _sync_study_button(btn: VelvetFluidButton, status: str) -> None:
-        st = status if status in STUDY_STATUSES else "unread"
+    def _sync_inspector_badge(self, item: dict) -> None:
+        st = (item.get("study_status") or "unread").lower()
+        sync_st = (item.get("sync_status") or "unsynced").upper()
         if st == "mastered":
-            btn.setText("Mastered")
-            btn.set_active(True, active_variant="mint")
+            self.insp_status_badge.setText("PAHAM")
+            self.insp_status_badge.setObjectName("badgeMint")
+            self.insp_status_badge.setVisible(True)
         elif st == "reading":
-            btn.setText("Reading")
-            btn.set_active(True, active_variant="gold")
+            self.insp_status_badge.setText("DIBACA")
+            self.insp_status_badge.setObjectName("badgeGold")
+            self.insp_status_badge.setVisible(True)
+        elif item.get("pinned"):
+            self.insp_status_badge.setText("★ PIN")
+            self.insp_status_badge.setObjectName("badgeGold")
+            self.insp_status_badge.setVisible(True)
+        elif sync_st == "SYNCED":
+            self.insp_status_badge.setText("SYNCED")
+            self.insp_status_badge.setObjectName("badgeMint")
+            self.insp_status_badge.setVisible(True)
         else:
-            btn.setText("Unread")
-            btn.set_active(False)
+            self.insp_status_badge.setVisible(False)
+        self.insp_status_badge.style().unpolish(self.insp_status_badge)
+        self.insp_status_badge.style().polish(self.insp_status_badge)
 
     def _populate_related_chips(self, container_widget: QWidget, lay: QHBoxLayout, rel_path: str) -> None:
         while lay.count():
@@ -2048,7 +1884,7 @@ class VelvetMainWindow(QMainWindow):
             b = QPushButton(f"↗ {lbl.replace('&', '&&')}")
             b.setObjectName("pillBtn")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setToolTip(f"Open related file: {rit['rel_path']}")
+            b.setToolTip(f"Buka dokumen terkait: {rit['rel_path']}")
             b.clicked.connect(
                 lambda _=False, target=rit["rel_path"]: (audio_manager.play_sfx("select"), self.open_vault_item(target, reveal_panel=True))
             )
@@ -2063,24 +1899,17 @@ class VelvetMainWindow(QMainWindow):
         badge_txt = (
             f"{item['semester']} · {item['course']}"
             if item["course"]
-            else (item["folder_rel"] or "Vault Root")
+            else (item["folder_rel"] or "Folder Utama")
         )
         self.note_course_badge.setText(badge_txt)
-        self.btn_note_pin.setText("Pinned" if item["pinned"] else "Pin")
-        self.btn_note_pin.set_active(bool(item["pinned"]), active_variant="gold")
-        self._sync_study_button(self.btn_note_study, item.get("study_status", "unread"))
-
-        para_idx = PARA_BUCKETS.index(item["para_bucket"]) if item["para_bucket"] in PARA_BUCKETS else 0
-        self.cmb_note_para.setCurrentIndex(para_idx)
-        self.edit_note_tags.setText(", ".join(item["tags"]))
 
         try:
             text = abs_path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
-            text = f"(Error reading file: {exc})"
+            text = f"(Gagal membaca file: {exc})"
         self.note_editor.setPlainText(text)
         self._render_note_preview()
-        self.note_save_lbl.setText(f"Saved · {len(text.split())} words")
+        self.note_save_lbl.setText(f"Tersimpan · {len(text.split())} kata")
         self._populate_related_chips(self.note_related_bar, self._note_rel_lay, item["rel_path"])
         self._loading_editor = False
 
@@ -2089,7 +1918,7 @@ class VelvetMainWindow(QMainWindow):
             return
         self._note_dirty = True
         words = len(self.note_editor.toPlainText().split())
-        self.note_save_lbl.setText(f"Editing... · {words} words")
+        self.note_save_lbl.setText(f"Menyimpan... · {words} kata")
         self._render_note_preview()
         self._autosave_timer.start()
 
@@ -2136,19 +1965,15 @@ class VelvetMainWindow(QMainWindow):
                 is_messy=bool(self._current_item.get("is_messy", False)),
             )
             self._note_dirty = False
-            self.note_save_lbl.setText(f"Saved · {len(text.split())} words")
+            self.note_save_lbl.setText(f"Tersimpan · {len(text.split())} kata")
         except OSError as exc:
-            self.note_save_lbl.setText(f"Save error: {exc}")
+            self.note_save_lbl.setText(f"Gagal simpan: {exc}")
 
     def _load_inspector(self, item: dict, abs_path: Path | None) -> None:
         self._loading_editor = True
         self._margin_dirty = False
         self.insp_title.setText(item["name"])
-        sync_st = (item["sync_status"] or "unsynced").upper()
-        self.insp_sync_badge.setText(sync_st)
-        self.insp_sync_badge.setObjectName("badgeMint" if sync_st == "SYNCED" else "badgeCobalt")
-        self.insp_sync_badge.style().unpolish(self.insp_sync_badge)
-        self.insp_sync_badge.style().polish(self.insp_sync_badge)
+        self._sync_inspector_badge(item)
 
         meta_parts = [item["rel_path"], _fmt_size(item["size"]), _fmt_mtime(item["mtime"])]
         if item["semester"]:
@@ -2156,18 +1981,10 @@ class VelvetMainWindow(QMainWindow):
         if item["course"]:
             meta_parts.append(item["course"])
         if item["is_admin"]:
-            meta_parts.append("Admin / Essential")
+            meta_parts.append("Dokumen Penting")
         self.insp_path_lbl.setText("  ·  ".join(p for p in meta_parts if p))
 
-        self.btn_insp_pin.setText("Pinned" if item["pinned"] else "Pin")
-        self.btn_insp_pin.set_active(bool(item["pinned"]), active_variant="gold")
-        self._sync_study_button(self.btn_insp_study, item.get("study_status", "unread"))
-
-        para_idx = PARA_BUCKETS.index(item["para_bucket"]) if item["para_bucket"] in PARA_BUCKETS else 0
-        self.cmb_insp_para.setCurrentIndex(para_idx)
-        self.edit_insp_tags.setText(", ".join(item["tags"]))
-
-        # Choose the right high-impact interactive previewer!
+        # Choose the right interactive previewer!
         if item["ext"] == ".pdf":
             self.preview_stack.setCurrentIndex(0)
             self.pdf_preview.load_pdf(
@@ -2185,21 +2002,23 @@ class VelvetMainWindow(QMainWindow):
             self.preview_stack.setCurrentIndex(2)
             sections: list[str] = []
             if item.get("summary"):
-                sections.append(f"## Velvet AI Summary\n\n{item['summary']}\n\n---")
+                sections.append(f"## Ringkasan AI\n\n{item['summary']}\n\n---")
             extracted = (item.get("extracted_text") or "").strip()
             if extracted:
-                sections.append(f"## Indexed Content Preview\n\n{extracted[:12000]}")
+                sections.append(f"## Isi Dokumen Terindeks\n\n{extracted[:12000]}")
             elif item["size"] == 0:
-                sections.append("*This file is 0 bytes (empty file).*")
+                sections.append("*File ini berukuran 0 byte (kosong).*")
             else:
-                sections.append("*No searchable text extracted from this binary/media file. Click **Open** to launch in Windows.*")
+                sections.append("*Tidak ada teks yang diekstrak dari file ini. Klik **Buka** untuk membukanya di Windows.*")
             doc = QTextDocument()
             doc.setMarkdown("\n\n".join(sections))
             self.insp_text.setHtml(markdown_preview_html(doc.toHtml(), self.ui_scale))
 
-        # Populate per-file Margin Study Notes & Auto-Discovered Related Files
-        self.insp_margin_note.setPlainText(item.get("custom_note") or "")
-        self.lbl_margin_state.setText("Saved" if item.get("custom_note") else "Empty")
+        # Collapsible Margin Study Notes: auto-open ONLY if this document already has a saved note!
+        note_txt = (item.get("custom_note") or "").strip()
+        self.insp_margin_note.setPlainText(note_txt)
+        self.lbl_margin_state.setText("Tersimpan" if note_txt else "")
+        self._set_margin_drawer_expanded(bool(note_txt))
         self._populate_related_chips(self.insp_related_row, self._insp_rel_lay, item["rel_path"])
         self._loading_editor = False
 
@@ -2214,7 +2033,7 @@ class VelvetMainWindow(QMainWindow):
         if self._loading_editor or not self._current_item:
             return
         self._margin_dirty = True
-        self.lbl_margin_state.setText("Saving...")
+        self.lbl_margin_state.setText("Menyimpan...")
         self._margin_timer.start()
 
     def _save_margin_note(self) -> None:
@@ -2225,30 +2044,35 @@ class VelvetMainWindow(QMainWindow):
         self.db.set_overlay(rel, custom_note=txt)
         self._current_item["custom_note"] = txt
         self._margin_dirty = False
-        self.lbl_margin_state.setText("Saved & indexed" if txt else "Cleared")
+        self.lbl_margin_state.setText("Tersimpan" if txt else "")
         self._refresh_file_list()
+
+    def _set_study_status(self, new_status: str) -> None:
+        if not self._current_item or new_status not in STUDY_STATUSES:
+            return
+        rel = self._current_item["rel_path"]
+        self.db.set_overlay(rel, study_status=new_status)
+        self._current_item["study_status"] = new_status
+        self._sync_inspector_badge(self._current_item)
+        self._refresh_sidebar()
+        self._refresh_file_list()
+        self._refresh_command_hub()
+        labels = {"unread": "Belum Dibaca", "reading": "Sedang Dibaca", "mastered": "Sudah Paham"}
+        if new_status == "mastered":
+            audio_manager.play_sfx("pin")
+            anchor = self.btn_note_more if self.detail_stack.currentIndex() == 1 else self.btn_insp_more
+            self.celebrate(anchor, tone="velvet")
+            self.notify(f"'{self._current_item['name']}' ditandai SUDAH PAHAM!", tone="ok", quiet=True)
+        else:
+            self.notify(f"Status belajar -> {labels.get(new_status, new_status)}", tone="velvet", ms=1400)
 
     def _cycle_study_status(self) -> None:
         if not self._current_item:
             return
-        rel = self._current_item["rel_path"]
         cur = self._current_item.get("study_status") or "unread"
         idx = STUDY_STATUSES.index(cur) if cur in STUDY_STATUSES else 0
         nxt = STUDY_STATUSES[(idx + 1) % len(STUDY_STATUSES)]
-        self.db.set_overlay(rel, study_status=nxt)
-        self._current_item["study_status"] = nxt
-        self._sync_study_button(self.btn_note_study, nxt)
-        self._sync_study_button(self.btn_insp_study, nxt)
-        self._refresh_sidebar()
-        self._refresh_file_list()
-        self._refresh_command_hub()
-        if nxt == "mastered":
-            audio_manager.play_sfx("pin")
-            anchor = self.btn_note_study if self.detail_stack.currentIndex() == 1 else self.btn_insp_study
-            self.celebrate(anchor, tone="velvet")
-            self.notify(f"Marked '{self._current_item['name']}' as MASTERED!", tone="ok", quiet=True)
-        else:
-            self.notify(f"Study status -> {nxt.upper()}", tone="velvet", ms=1400)
+        self._set_study_status(nxt)
 
     def _copy_file_clipboard(self, explicit_rel: str = "") -> None:
         rel = explicit_rel or (self._current_item["rel_path"] if self._current_item else "")
@@ -2258,9 +2082,9 @@ class VelvetMainWindow(QMainWindow):
         abs_p = resolve_safe_vault_path(Path(vault), rel)
         if abs_p and copy_file_to_clipboard(abs_p):
             audio_manager.play_sfx("sync_done")
-            self.notify(f"Copied '{abs_p.name}' — press Ctrl+V in WhatsApp, Chrome, or Explorer!", tone="ok", quiet=True)
+            self.notify(f"'{abs_p.name}' disalin — tekan Ctrl+V di WhatsApp, Chrome, atau Explorer!", tone="ok", quiet=True)
         else:
-            self.notify("Could not copy file to clipboard.", tone="err")
+            self.notify("Gagal menyalin file ke clipboard.", tone="err")
 
     def _toggle_current_pin(self) -> None:
         if not self._current_item:
@@ -2269,46 +2093,19 @@ class VelvetMainWindow(QMainWindow):
         new_pin = not bool(self._current_item["pinned"])
         self.db.set_overlay(rel, pinned=new_pin)
         self._current_item = self.db.get_file(rel)
+        if self._current_item:
+            self._sync_inspector_badge(self._current_item)
         self._refresh_sidebar()
         self._refresh_file_list()
         self._refresh_command_hub()
-        if self._current_item:
-            self.btn_note_pin.setText("Pinned" if new_pin else "Pin")
-            self.btn_note_pin.set_active(new_pin, active_variant="gold")
-            self.btn_insp_pin.setText("Pinned" if new_pin else "Pin")
-            self.btn_insp_pin.set_active(new_pin, active_variant="gold")
-        if new_pin:
+        if new_pin and self._current_item:
             audio_manager.play_sfx("pin")
-            anchor = self.btn_note_pin if self.detail_stack.currentIndex() == 1 else self.btn_insp_pin
+            anchor = self.btn_note_more if self.detail_stack.currentIndex() == 1 else self.btn_insp_more
             self.celebrate(anchor, tone="velvet")
-            self.notify(f"Pinned '{self._current_item['name']}'", tone="gold", quiet=True)
+            self.notify(f"'{self._current_item['name']}' ditambahkan ke Dokumen Penting", tone="gold", quiet=True)
         else:
             audio_manager.play_sfx("cancel")
-            self.notify("Removed from Pinned Favorites", tone="velvet", ms=1700, quiet=True)
-
-    def _on_note_meta_changed(self) -> None:
-        if self._loading_editor or not self._current_item:
-            return
-        para = PARA_BUCKETS[self.cmb_note_para.currentIndex()]
-        self.db.set_overlay(
-            self._current_item["rel_path"],
-            para_bucket=para,
-            tags=self.edit_note_tags.text(),
-        )
-        self._refresh_sidebar()
-        self._refresh_file_list()
-
-    def _on_insp_meta_changed(self) -> None:
-        if self._loading_editor or not self._current_item:
-            return
-        para = PARA_BUCKETS[self.cmb_insp_para.currentIndex()]
-        self.db.set_overlay(
-            self._current_item["rel_path"],
-            para_bucket=para,
-            tags=self.edit_insp_tags.text(),
-        )
-        self._refresh_sidebar()
-        self._refresh_file_list()
+            self.notify("Pin dilepas", tone="velvet", ms=1500, quiet=True)
 
     # ------------------------------------------------------------------
     # Power Tools (Spotlight Quick Jump, Duplicate Cleaner, Cheat-Sheet) & Auto-Sort
@@ -2347,8 +2144,8 @@ class VelvetMainWindow(QMainWindow):
 
         def _on_done(rel: str) -> None:
             self._pending_open_rel = rel
-            self.celebrate(self.btn_hub, tone="velvet")
-            self.notify("Exam Cheat-Sheet compiled!", tone="ok", quiet=True)
+            self.celebrate(self.btn_tools, tone="velvet")
+            self.notify("Rangkuman Ujian (Cheat-Sheet) berhasil dibuat!", tone="ok", quiet=True)
             self._trigger_scan(force=False, announce=False)
 
         dlg.cheatsheet_created.connect(_on_done)
@@ -2386,10 +2183,11 @@ class VelvetMainWindow(QMainWindow):
             cur_abs = resolve_safe_vault_path(Path(vault), self._current_item["rel_path"])
             if not cur_abs or not cur_abs.is_file():
                 self._current_item = None
+                self._showing_home = True
                 self.detail_stack.setCurrentIndex(3)
         self.celebrate(self.btn_autosort, tone="velvet")
         self.header.pulse_shimmer()
-        self.notify(rep.message or f"Organized {rep.moved} file(s) cleanly!", tone="ok", quiet=True)
+        self.notify(rep.message or f"Berhasil merapikan {rep.moved} dokumen!", tone="ok", quiet=True)
         self._trigger_scan(force=False, announce=False)
 
     def _undo_last_sort_quick(self) -> None:
@@ -2404,7 +2202,7 @@ class VelvetMainWindow(QMainWindow):
             audio_manager.play_sfx("sync_done")
             self._on_sort_applied(rep)
         else:
-            self.notify(rep.message or "No Auto-Sort batch to undo.", tone="warn")
+            self.notify(rep.message or "Tidak ada riwayat Rapikan untuk di-Undo.", tone="warn")
 
     def _auto_sort_selected(self) -> None:
         paths = self._selected_file_paths()
@@ -2450,38 +2248,41 @@ class VelvetMainWindow(QMainWindow):
             audio_manager.play_sfx("sync_done")
             self._on_sort_applied(rep)
         else:
-            self.notify(rep.message or "No files were moved.", tone="warn")
+            self.notify(rep.message or "Tidak ada file yang dipindahkan.", tone="warn")
 
-    def _target_folder_for_creation(self) -> str:
+    def _target_folder_for_creation(self, *, for_note: bool = False) -> str:
+        inbox = self.settings["notes_inbox_folder"] or "Velvet Notes"
+        if for_note and self.settings["file_filter_profile"] != "all_files":
+            return inbox
         if self._active_folder:
             return self._active_folder
         if self._active_semester and self._active_course:
             vault = self.settings["vault_path"]
             if vault:
-                for f in list_vault_folders(Path(vault), self.settings["ignore_patterns"]):
+                for f in list_vault_folders(Path(vault), self.settings["ignore_patterns"], skip_code_subtrees=True):
                     if f.lower().endswith(f"/{self._active_course.lower()}"):
                         return f
-        return self.settings["notes_inbox_folder"] or "Velvet Notes"
+        return inbox
 
     def _create_note_prompt(self) -> None:
         vault = self.settings["vault_path"]
         if not vault or not Path(vault).is_dir():
             self._choose_vault_folder()
             return
-        target_dir = self._target_folder_for_creation()
+        target_dir = self._target_folder_for_creation(for_note=True)
         title, ok = QInputDialog.getText(
-            self, "New Markdown Note", f"Note title (saved in '{target_dir}'):"
+            self, "Buat Catatan Baru", f"Judul catatan (disimpan di '{target_dir}'):"
         )
         if not ok or not title.strip():
             return
         created, err = create_markdown_note(Path(vault), target_dir, title.strip())
         if err or created is None:
-            self.notify(err or "Error creating note.", tone="err")
+            self.notify(err or "Gagal membuat catatan.", tone="err")
             return
         rel = created.relative_to(Path(vault).resolve()).as_posix()
         self._pending_open_rel = rel
-        self.notify(f"Created '{created.name}'", tone="ok")
-        self.celebrate(self.btn_new_note, tone="velvet")
+        self.notify(f"Catatan '{created.name}' dibuat", tone="ok")
+        self.celebrate(self.btn_tools, tone="velvet")
         self._trigger_scan(force=False)
 
     def _create_subfolder_prompt(self) -> None:
@@ -2490,8 +2291,8 @@ class VelvetMainWindow(QMainWindow):
             return
         parent_rel = self._active_folder
         name, ok = QInputDialog.getText(
-            self, "Create Folder",
-            f"New subfolder name inside '{parent_rel or '(Vault Root)'}':",
+            self, "Buat Folder Baru",
+            f"Nama subfolder di dalam '{parent_rel or '(Folder Utama)'}':",
         )
         if not ok or not name.strip():
             return
@@ -2504,16 +2305,16 @@ class VelvetMainWindow(QMainWindow):
             dest.mkdir(parents=True, exist_ok=True)
             self._refresh_sidebar()
             self._refresh_file_list()
-            self.notify(f"Created folder '{clean}'", tone="velvet")
+            self.notify(f"Folder '{clean}' dibuat", tone="velvet")
         except OSError as exc:
-            self.notify(f"Create folder failed: {exc}", tone="err")
+            self.notify(f"Gagal membuat folder: {exc}", tone="err")
 
     def _import_files_prompt(self) -> None:
         vault = self.settings["vault_path"]
         if not vault or not Path(vault).is_dir():
             self._choose_vault_folder()
             return
-        files, _ = QFileDialog.getOpenFileNames(self, "Import Files into Vault")
+        files, _ = QFileDialog.getOpenFileNames(self, "Import Dokumen ke Folder Kuliah")
         if not files:
             return
         self._import_files_with_routing([Path(f) for f in files])
@@ -2548,10 +2349,10 @@ class VelvetMainWindow(QMainWindow):
             if not rel_f or not self.settings["vault_path"]:
                 return
             menu = QMenu(self)
-            menu.addAction("Open Folder", lambda: self._navigate_to_folder(rel_f))
-            menu.addAction("Auto-Sort This Folder...", lambda: self._open_auto_sort_dialog(scope_folder=rel_f))
+            menu.addAction("Buka Folder", lambda: self._navigate_to_folder(rel_f))
+            menu.addAction("Rapikan Folder Ini...", lambda: self._open_auto_sort_dialog(scope_folder=rel_f))
             menu.addAction(
-                "Show Folder in Explorer",
+                "Buka di Windows Explorer",
                 lambda: app_paths.reveal_in_explorer(Path(self.settings["vault_path"]) / rel_f),
             )
             menu.exec(self.file_list.mapToGlobal(pos))
@@ -2568,25 +2369,25 @@ class VelvetMainWindow(QMainWindow):
 
         menu = QMenu(self)
         if multi:
-            menu.addAction(f"Auto-Sort {len(selected_paths)} Selected Files...", lambda: self._open_auto_sort_dialog(only_rel_paths=selected_paths))
-            menu.addAction(f"Move {len(selected_paths)} Selected Files...", lambda: self._move_selected_files(selected_paths))
+            menu.addAction(f"Rapikan {len(selected_paths)} Dokumen Terpilih...", lambda: self._open_auto_sort_dialog(only_rel_paths=selected_paths))
+            menu.addAction(f"Pindahkan {len(selected_paths)} Dokumen Terpilih...", lambda: self._move_selected_files(selected_paths))
             menu.addSeparator()
         else:
-            menu.addAction("Copy File (Ctrl+V Ready)", lambda: self._copy_file_clipboard(rel))
-            menu.addAction("Open in Default Windows App", self._open_selected_external)
-            menu.addAction("Show in Windows Explorer", self._reveal_selected_explorer)
+            menu.addAction("Copy File (Siap Ctrl+V)", lambda: self._copy_file_clipboard(rel))
+            menu.addAction("Buka di Aplikasi Windows", self._open_selected_external)
+            menu.addAction("Buka Lokasi di Windows Explorer", self._reveal_selected_explorer)
             menu.addSeparator()
-            menu.addAction(f"Cycle Study Status ({(item.get('study_status') or 'unread').title()})", self._cycle_study_status)
-            menu.addAction("Unpin Favorite" if item["pinned"] else "Pin Favorite", self._toggle_current_pin)
+            menu.addAction(f"Ganti Status Belajar ({(item.get('study_status') or 'unread').title()})", self._cycle_study_status)
+            menu.addAction("Lepas Pin" if item["pinned"] else "Pin ke Dokumen Penting", self._toggle_current_pin)
             menu.addSeparator()
-            menu.addAction("Auto-Sort This File...", lambda: self._open_auto_sort_dialog(only_rel_paths=[rel]))
-            menu.addAction("Move to Folder...", lambda: self._move_selected_files([rel]))
+            menu.addAction("Rapikan Dokumen Ini...", lambda: self._open_auto_sort_dialog(only_rel_paths=[rel]))
+            menu.addAction("Pindah ke Folder...", lambda: self._move_selected_files([rel]))
             menu.addSeparator()
-            menu.addAction("AI Summarize -> .md", lambda: self._distill_current("summary"))
-            menu.addAction("Send Study Task to Morgana...", lambda: self._open_morgana_dialog(item))
+            menu.addAction("AI Ringkas -> .md", lambda: self._distill_current("summary"))
+            menu.addAction("Kirim Tugas Belajar ke Morgana...", lambda: self._open_morgana_dialog(item))
             menu.addSeparator()
-            menu.addAction("Rename File...", lambda: self._rename_file(item))
-            menu.addAction("Delete File...", lambda: self._delete_file(item))
+            menu.addAction("Ubah Nama File...", lambda: self._rename_file(item))
+            menu.addAction("Hapus File...", lambda: self._delete_file(item))
         menu.exec(self.file_list.mapToGlobal(pos))
 
     def _folder_context_menu(self, pos) -> None:
@@ -2595,11 +2396,10 @@ class VelvetMainWindow(QMainWindow):
             return
         rel_f = str(node.data(0, Qt.ItemDataRole.UserRole) or "")
         menu = QMenu(self)
-        menu.addAction("Auto-Sort This Folder...", lambda: self._open_auto_sort_dialog(scope_folder=rel_f))
+        menu.addAction("Rapikan Folder Ini...", lambda: self._open_auto_sort_dialog(scope_folder=rel_f))
         menu.addSeparator()
-        menu.addAction("New Note in This Folder...", lambda: (setattr(self, "_active_folder", rel_f), self._create_note_prompt()))
-        menu.addAction("New Subfolder...", lambda: (setattr(self, "_active_folder", rel_f), self._create_subfolder_prompt()))
-        menu.addAction("Show Folder in Explorer", lambda: app_paths.reveal_in_explorer(Path(self.settings["vault_path"]) / rel_f))
+        menu.addAction("Buat Subfolder Baru...", lambda: (setattr(self, "_active_folder", rel_f), self._create_subfolder_prompt()))
+        menu.addAction("Buka di Windows Explorer", lambda: app_paths.reveal_in_explorer(Path(self.settings["vault_path"]) / rel_f))
         menu.exec(self.folder_tree.mapToGlobal(pos))
 
     def _rename_file(self, item: dict) -> None:
@@ -2607,12 +2407,12 @@ class VelvetMainWindow(QMainWindow):
         old_abs = resolve_safe_vault_path(vault, item["rel_path"])
         if not old_abs or not old_abs.is_file():
             return
-        new_name, ok = QInputDialog.getText(self, "Rename File", "New filename:", text=old_abs.name)
+        new_name, ok = QInputDialog.getText(self, "Ubah Nama File", "Nama file baru:", text=old_abs.name)
         if not ok or not new_name.strip() or new_name.strip() == old_abs.name:
             return
         new_abs = old_abs.with_name(safe_filename(Path(new_name).stem) + (Path(new_name).suffix or old_abs.suffix))
         if new_abs.exists():
-            self.notify("A file with that name already exists.", tone="warn")
+            self.notify("File dengan nama itu sudah ada.", tone="warn")
             return
         self.pdf_preview.clear()
         try:
@@ -2620,10 +2420,10 @@ class VelvetMainWindow(QMainWindow):
             new_rel = new_abs.relative_to(vault.resolve()).as_posix()
             self.db.rename_rel_path(item["rel_path"], new_rel)
             self._pending_open_rel = new_rel
-            self.notify(f"Renamed to '{new_abs.name}'", tone="ok")
+            self.notify(f"Nama diubah menjadi '{new_abs.name}'", tone="ok")
             self._trigger_scan(force=False)
         except OSError as exc:
-            self.notify(f"Rename failed: {exc}", tone="err")
+            self.notify(f"Gagal mengubah nama: {exc}", tone="err")
 
     def _delete_file(self, item: dict) -> None:
         vault = Path(self.settings["vault_path"])
@@ -2631,8 +2431,8 @@ class VelvetMainWindow(QMainWindow):
         if not abs_p or not abs_p.is_file():
             return
         ans = QMessageBox.question(
-            self, "Delete File",
-            f"Permanently delete '{item['name']}' from your local folder?\n({abs_p})",
+            self, "Hapus File",
+            f"Hapus permanen '{item['name']}' dari folder lokalmu?\n({abs_p})",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans != QMessageBox.StandardButton.Yes:
@@ -2641,11 +2441,12 @@ class VelvetMainWindow(QMainWindow):
         try:
             abs_p.unlink()
             self._current_item = None
+            self._showing_home = True
             self.detail_stack.setCurrentIndex(3)
-            self.notify(f"Deleted '{item['name']}'", tone="warn")
+            self.notify(f"Menghapus '{item['name']}'", tone="warn")
             self._trigger_scan(force=False)
         except OSError as exc:
-            self.notify(f"Delete failed: {exc}", tone="err")
+            self.notify(f"Gagal menghapus: {exc}", tone="err")
 
     # ------------------------------------------------------------------
     # AI Distill / Summarize / Study Quiz
@@ -2661,7 +2462,7 @@ class VelvetMainWindow(QMainWindow):
             endpoint=str(self.settings["ai_endpoint"]),
         )
         if not cfg.is_ready():
-            self.notify("Enable AI Compendium & add Gemini key in Settings first.", tone="warn")
+            self.notify("Aktifkan AI Compendium & masukkan API key di Pengaturan dulu.", tone="warn")
             return
         rel = self._current_item["rel_path"]
         name = self._current_item["name"]
@@ -2669,10 +2470,10 @@ class VelvetMainWindow(QMainWindow):
         if self.detail_stack.currentIndex() == 1:
             text = self.note_editor.toPlainText()
         if not text.strip():
-            self.notify("No extractable text in this file.", tone="warn")
+            self.notify("Tidak ada teks yang bisa diekstrak dari dokumen ini.", tone="warn")
             return
-        self.lbl_stats.setText(f"Velvet Compendium generating {mode} for {name}...")
-        self.notify(f"Distilling '{name}' with Velvet AI...", tone="velvet")
+        self.lbl_stats.setText(f"AI sedang membuat {mode} untuk {name}...")
+        self.notify(f"Memproses '{name}' dengan Velvet AI...", tone="velvet")
 
         def _job() -> None:
             res = ai_service.distill_document(name, text, cfg, mode=mode)
@@ -2683,12 +2484,15 @@ class VelvetMainWindow(QMainWindow):
     def _on_ai_distill_done(self, rel: str, mode: str, res: ai_service.AIResponse, name: str) -> None:
         self._refresh_status_strip()
         if not res.ok:
-            self.notify(f"AI Distill failed: {res.error}", tone="err")
+            self.notify(f"AI gagal: {res.error}", tone="err")
             return
         if mode == "summary":
             self.db.save_summary(rel, res.text)
             vault = self.settings["vault_path"]
-            folder = rel.rsplit("/", 1)[0] if "/" in rel else ""
+            if self.settings["file_filter_profile"] != "all_files":
+                folder = self.settings["notes_inbox_folder"] or "Velvet Notes"
+            else:
+                folder = rel.rsplit("/", 1)[0] if "/" in rel else ""
             stem = Path(name).stem
             if vault and Path(vault).is_dir():
                 created, _ = create_markdown_note(
@@ -2712,15 +2516,15 @@ class VelvetMainWindow(QMainWindow):
                 self.open_vault_item(rel)
             audio_manager.play_sfx("sync_done")
             self.celebrate(tone="velvet")
-            self.notify(f"AI Summary saved for '{name}' (+Knowledge)!", tone="gold", quiet=True)
+            self.notify(f"Ringkasan AI tersimpan untuk '{name}' (+Knowledge)!", tone="gold", quiet=True)
         else:
-            dlg = VelvetFluidDialog(f"STUDY QUIZ — {name[:26]}", QSize(620, 500), self.ui_scale, self, accent_badge="QUIZ")
+            dlg = VelvetFluidDialog(f"LATIHAN SOAL — {name[:26]}", QSize(620, 500), self.ui_scale, self, accent_badge="QUIZ")
             tb = QTextBrowser()
             doc = QTextDocument()
             doc.setMarkdown(res.text)
             tb.setHtml(markdown_preview_html(doc.toHtml(), self.ui_scale))
             dlg.body.addWidget(tb, 1)
-            btn = VelvetFluidButton("Close", variant="gold", scale=self.ui_scale)
+            btn = VelvetFluidButton("Tutup", variant="gold", scale=self.ui_scale)
             btn.clicked.connect(dlg.accept)
             dlg.body.addWidget(btn)
             dlg.exec()
@@ -2730,13 +2534,13 @@ class VelvetMainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _open_quick_capture(self) -> None:
         dlg = QuickCaptureDialog(
-            self.settings, self.db, self._target_folder_for_creation(), self.ui_scale, self
+            self.settings, self.db, self._target_folder_for_creation(for_note=True), self.ui_scale, self
         )
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.created_rel_path:
             self._pending_open_rel = dlg.created_rel_path
             audio_manager.play_sfx("sync_done")
-            self.celebrate(self.btn_capture, tone="velvet")
-            self.notify("Captured to Velvet Storage!", tone="ok", quiet=True)
+            self.celebrate(self.btn_tools, tone="velvet")
+            self.notify("Catatan tersimpan di Velvet Storage!", tone="ok", quiet=True)
             self._trigger_scan(force=False)
 
     def _open_ask_vault(self) -> None:
@@ -2755,7 +2559,6 @@ class VelvetMainWindow(QMainWindow):
     def _on_manual_drive_done(self, res) -> None:
         if res and res.ok:
             self.celebrate(self.btn_drive, tone="velvet")
-            self.kpi_synced.pulse()
         self._trigger_scan(force=False)
 
     def _open_morgana_dialog(self, prefill_item: dict | None = None) -> None:
@@ -2770,15 +2573,22 @@ class VelvetMainWindow(QMainWindow):
 
     def _open_settings(self) -> None:
         prev_vault = self.settings["vault_path"]
+        prev_profile = self.settings["file_filter_profile"]
+        prev_ignore = list(self.settings["ignore_patterns"])
         dlg = SettingsDialog(self.settings, self.ui_scale, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._apply_ui_scale(int(self.settings["ui_scale"]), persist=False)
             self._configure_timers()
             if self.settings["vault_path"] != prev_vault:
                 self.db.clear_files()
-                self._trigger_scan(force=False)
+                self._trigger_scan(force=False, announce=True)
+            elif (
+                self.settings["file_filter_profile"] != prev_profile
+                or list(self.settings["ignore_patterns"]) != prev_ignore
+            ):
+                self._trigger_scan(force=False, announce=True)
             self._refresh_all_views()
-            self.notify("Settings saved.", tone="ok")
+            self.notify("Pengaturan tersimpan.", tone="ok")
 
     def _configure_timers(self) -> None:
         idx_ms = max(15, int(self.settings["auto_index_interval_sec"])) * 1000
@@ -2803,7 +2613,7 @@ class VelvetMainWindow(QMainWindow):
         if not vault or not Path(vault).is_dir() or not fid or not token_path.is_file():
             return
         self._drive_busy = True
-        self.btn_status_drive.setText("Drive: Syncing...")
+        self.btn_drive.setToolTip("Google Drive: sedang menyinkronkan...")
 
         def _job() -> None:
             try:
@@ -2833,7 +2643,7 @@ class VelvetMainWindow(QMainWindow):
         self._refresh_status_strip()
         if res and (res.downloaded or res.uploaded or res.updated_remote):
             audio_manager.play_sfx("sync_done")
-            self.kpi_synced.pulse()
+            self.celebrate(self.btn_drive, tone="velvet")
             self._trigger_scan(force=False)
 
     def _restart_bridge(self) -> None:

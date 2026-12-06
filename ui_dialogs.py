@@ -49,7 +49,13 @@ import morgana_bridge
 import vault_tools
 from indexer import create_markdown_note, list_vault_folders, resolve_safe_vault_path
 from preview_widgets import copy_file_to_clipboard
-from settings_store import GEMINI_MODELS, SettingsStore, UI_SCALE_PRESETS
+from settings_store import (
+    FILE_FILTER_LABELS,
+    FILE_FILTER_PROFILES,
+    GEMINI_MODELS,
+    SettingsStore,
+    UI_SCALE_PRESETS,
+)
 from theme import sp
 from vault_db import VaultDB
 from velvet_widgets import (
@@ -1292,7 +1298,16 @@ class SettingsDialog(VelvetFluidDialog):
         self.edit_inbox = QLineEdit(self.settings["notes_inbox_folder"])
         gf.addRow("Quick Notes Folder:", self.edit_inbox)
 
+        self.cmb_filter_profile = VelvetComboBox()
+        for prof in FILE_FILTER_PROFILES:
+            self.cmb_filter_profile.addItem(FILE_FILTER_LABELS.get(prof, prof), prof)
+        f_idx = self.cmb_filter_profile.findData(self.settings["file_filter_profile"])
+        if f_idx >= 0:
+            self.cmb_filter_profile.setCurrentIndex(f_idx)
+        gf.addRow("Mode Filter File:", self.cmb_filter_profile)
+
         self.edit_ignore = QLineEdit(", ".join(self.settings["ignore_patterns"]))
+        self.edit_ignore.setCursorPosition(0)
         gf.addRow("Ignore Patterns:", self.edit_ignore)
 
         self.spin_scan = VelvetSpinBox()
@@ -1434,6 +1449,7 @@ class SettingsDialog(VelvetFluidDialog):
         snd_vol = int(self.spin_sfx_vol.value())
         self.settings.set(
             notes_inbox_folder=self.edit_inbox.text().strip() or "Velvet Notes",
+            file_filter_profile=str(self.cmb_filter_profile.currentData() or "academic_docs"),
             ignore_patterns=patterns,
             auto_index_interval_sec=int(self.spin_scan.value()),
             ui_scale=int(self.cmb_scale.currentData() or 100),
@@ -1982,7 +1998,12 @@ class DuplicateFinderDialog(VelvetFluidDialog):
         self.dup_list.clear()
         self._groups = []
         if vault and Path(vault).is_dir():
-            self._groups = vault_tools.find_duplicate_files(Path(vault), self.settings["ignore_patterns"])
+            self._groups = vault_tools.find_duplicate_files(
+                Path(vault),
+                self.settings["ignore_patterns"],
+                file_filter_profile=self.settings["file_filter_profile"],
+                notes_inbox_folder=self.settings["notes_inbox_folder"],
+            )
 
         total_wasted = sum(g.wasted_bytes for g in self._groups)
         total_dups = sum(len(g.redundant_rels) for g in self._groups)
@@ -2144,6 +2165,9 @@ class CheatSheetDialog(VelvetFluidDialog):
         if not vault or not Path(vault).is_dir() or not data:
             return
         kind, a, b = data
+        dest = ""
+        if self.settings["file_filter_profile"] != "all_files":
+            dest = self.settings["notes_inbox_folder"] or "Velvet Notes"
         created, included, err = vault_tools.compile_study_cheatsheet(
             Path(vault),
             self.db,
@@ -2151,6 +2175,7 @@ class CheatSheetDialog(VelvetFluidDialog):
             semester=a if kind == "course" else "",
             course=b if kind == "course" else "",
             tag=a if kind == "tag" else "",
+            dest_folder=dest,
         )
         if err or created is None:
             self.notify(err or "Failed to compile cheat-sheet.", tone="err")

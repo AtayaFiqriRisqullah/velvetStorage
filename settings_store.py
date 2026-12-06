@@ -30,11 +30,43 @@ DEFAULT_IGNORE_PATTERNS: list[str] = [
     ".velvet",
     "desktop.ini",
     "Thumbs.db",
+    # Computer Science build / environment / IDE artifacts
+    "venv",
+    ".venv",
+    "build",
+    "cmake-build-*",
+    "bin",
+    "obj",
+    "Debug",
+    "Release",
+    "x64",
+    ".vs",
+    ".idea",
+    "target",
+    "dist",
+    "third_party",
+    "external",
+    "*.obj",
+    "*.o",
+    "*.pdb",
+    "*.pyc",
+    "*.class",
 ]
 
 UI_SCALE_PRESETS: tuple[int, ...] = (85, 100, 115, 130)
 SYNC_MODES: tuple[str, ...] = ("two_way", "upload_only")
 AI_PROVIDERS: tuple[str, ...] = ("gemini", "openai")
+FILE_FILTER_PROFILES: tuple[str, ...] = ("academic_docs", "strict_docs", "all_files")
+FILE_FILTER_LABELS: dict[str, str] = {
+    "academic_docs": "Dokumen Kuliah (PDF, Word, PPT, Excel & Gambar)",
+    "strict_docs": "PDF, Word & PPT Saja",
+    "all_files": "Semua File (Termasuk Coding & .md)",
+}
+FILE_FILTER_SHORT_LABELS: dict[str, str] = {
+    "academic_docs": "Dokumen Kuliah",
+    "strict_docs": "PDF, Word & PPT",
+    "all_files": "Semua File",
+}
 EXPLORER_VIEW_MODES: tuple[str, ...] = ("compact", "cards")
 EXPLORER_GROUP_MODES: tuple[str, ...] = ("smart", "course", "folder", "type", "none")
 EXPLORER_SORT_MODES: tuple[str, ...] = ("newest", "name_asc", "name_desc", "type", "size_desc", "oldest")
@@ -50,6 +82,7 @@ SETTINGS_DEFAULTS: dict = {
     "vault_path": "",                        # Local root folder (e.g. D:\Kuliah)
     "recent_vaults": [],                     # Up to 6 recent vault folder paths
     "notes_inbox_folder": "Velvet Notes",    # Relative folder inside vault for quick notes
+    "file_filter_profile": "academic_docs",  # "academic_docs" | "strict_docs" | "all_files"
     "ignore_patterns": list(DEFAULT_IGNORE_PATTERNS),
     "max_sync_file_mb": 100,                 # Skip syncing binaries larger than N MB
     "auto_index_interval_sec": 60,           # Background incremental scan interval
@@ -208,6 +241,9 @@ class SettingsStore:
                     self.data[key] = value.strip().lower()
             elif key == "ai_provider":
                 if isinstance(value, str) and value.strip().lower() in AI_PROVIDERS:
+                    self.data[key] = value.strip().lower()
+            elif key == "file_filter_profile":
+                if isinstance(value, str) and value.strip().lower() in FILE_FILTER_PROFILES:
                     self.data[key] = value.strip().lower()
             elif key == "explorer_view_mode":
                 if isinstance(value, str) and value.strip().lower() in EXPLORER_VIEW_MODES:

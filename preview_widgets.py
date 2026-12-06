@@ -624,18 +624,17 @@ class VelvetImagePreviewWidget(QWidget):
 
 
 # ===========================================================================
-# 3. Velvet Command Hub (Why Velvet Storage > Windows File Explorer!)
+# 3. Guided Home Hub ("Mulai Dari Sini" — Clear, Calm First-Run Experience)
 # ===========================================================================
 class VelvetCommandHubWidget(QWidget):
-    """Actionable Second Brain Home Dashboard: Quick Essentials + Copy File, Continue Studying & Course Readiness."""
+    """Calm 3-step guided home hub answering 'what do I do here?' immediately for CS students."""
 
     open_file_requested = pyqtSignal(str)
     copy_file_requested = pyqtSignal(str)
     open_course_requested = pyqtSignal(str, str)  # (semester, course)
     quick_jump_requested = pyqtSignal()
     auto_sort_requested = pyqtSignal()
-    duplicates_requested = pyqtSignal()
-    cheatsheet_requested = pyqtSignal()
+    choose_vault_requested = pyqtSignal()
 
     def __init__(self, ui_scale: float = 1.0, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -643,7 +642,14 @@ class VelvetCommandHubWidget(QWidget):
         self._static_btns: list[VelvetFluidButton] = []
         self._build_ui()
 
-    def _fbtn(self, text: str, variant: str = "soft", icon: str = "", display: bool = False, px: int = 11) -> VelvetFluidButton:
+    def _fbtn(
+        self,
+        text: str,
+        variant: str = "soft",
+        icon: str = "",
+        display: bool = False,
+        px: int = 11,
+    ) -> VelvetFluidButton:
         b = VelvetFluidButton(text, variant=variant, icon=icon, display=display, px=px, scale=self.ui_scale)
         self._static_btns.append(b)
         return b
@@ -653,39 +659,19 @@ class VelvetCommandHubWidget(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(8)
 
-        # Header banner inside right pane
-        hdr_row = QHBoxLayout()
+        # Clean Calm Header
         title_col = QVBoxLayout()
-        title_col.setSpacing(1)
-        self.lbl_title = QLabel("VELVET COMMAND HUB")
+        title_col.setSpacing(2)
+        self.lbl_title = QLabel("MULAI DARI SINI")
         self.lbl_title.setObjectName("heading")
-        self.lbl_sub = QLabel("Faster than Windows Explorer: instant PDF/Image preview, 1-click Copy File & Study Progress.")
+        self.lbl_sub = QLabel("Fokus pada PDF, Word, PPT, dan gambar kuliah — file coding diabaikan otomatis.")
         self.lbl_sub.setObjectName("muted")
         self.lbl_sub.setWordWrap(True)
         title_col.addWidget(self.lbl_title)
         title_col.addWidget(self.lbl_sub)
-        hdr_row.addLayout(title_col, 1)
-        outer.addLayout(hdr_row)
+        outer.addLayout(title_col)
 
-        # Power Tools Strip (4 killer tools File Explorer doesn't have!)
-        tools_row = QHBoxLayout()
-        tools_row.setSpacing(6)
-        self.btn_jump = self._fbtn("Quick Jump (Ctrl+P)", variant="primary", icon="jump", display=True, px=11)
-        self.btn_jump.clicked.connect(self.quick_jump_requested.emit)
-        self.btn_sort = self._fbtn("Auto-Sort", variant="gold", icon="sort", display=True, px=11)
-        self.btn_sort.clicked.connect(self.auto_sort_requested.emit)
-        self.btn_dups = self._fbtn("Duplicates", variant="soft", icon="duplicates", px=11)
-        self.btn_dups.setToolTip("Scan vault for exact duplicate files wasting disk space")
-        self.btn_dups.clicked.connect(self.duplicates_requested.emit)
-        self.btn_cheat = self._fbtn("Cheat-Sheet", variant="soft", icon="cheatsheet", px=11)
-        self.btn_cheat.setToolTip("Compile all course notes & PDF margin notes into 1 study sheet")
-        self.btn_cheat.clicked.connect(self.cheatsheet_requested.emit)
-        for b in (self.btn_jump, self.btn_sort, self.btn_dups, self.btn_cheat):
-            tools_row.addWidget(b)
-        tools_row.addStretch(1)
-        outer.addLayout(tools_row)
-
-        # Scrollable Dashboard Sections
+        # Scrollable Guided Sections
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.viewport().setObjectName("scrollViewport")
@@ -695,13 +681,67 @@ class VelvetCommandHubWidget(QWidget):
         self._body_lay.setContentsMargins(0, 2, 4, 8)
         self._body_lay.setSpacing(10)
 
-        # Section 1: Quick Essentials Dock (KTP, CV, KRS, Pinned -> 1-click Preview OR Copy File!)
+        # Card 1: 3-Step Visual Action Guide
+        self.sec_guide = QFrame()
+        self.sec_guide.setObjectName("velvetGoldCard")
+        gl = QVBoxLayout(self.sec_guide)
+        gl.setContentsMargins(14, 12, 14, 12)
+        gl.setSpacing(10)
+
+        gh = QLabel("PANDUAN CEPAT  //  3 LANGKAH MUDAH")
+        gh.setObjectName("sectionLabel")
+        gl.addWidget(gh)
+
+        # Step 1: Folder Kuliah & Smart Filter
+        s1 = QHBoxLayout()
+        s1.setSpacing(8)
+        self.lbl_step1 = QLabel("1. Folder Kuliah terhubung.")
+        self.lbl_step1.setWordWrap(True)
+        self.btn_step1 = self._fbtn("Ganti Folder", variant="soft", icon="folder", px=10)
+        self.btn_step1.clicked.connect(self.choose_vault_requested.emit)
+        s1.addWidget(self.lbl_step1, 1)
+        s1.addWidget(self.btn_step1)
+        gl.addLayout(s1)
+
+        gl.addWidget(VelvetDivider())
+
+        # Step 2: Rapikan Dokumen Lepas
+        s2 = QHBoxLayout()
+        s2.setSpacing(8)
+        self.lbl_step2 = QLabel("2. Rapikan dokumen yang masih berantakan.")
+        self.lbl_step2.setWordWrap(True)
+        self.btn_step2 = self._fbtn("Rapikan", variant="primary", icon="sort", display=True, px=11)
+        self.btn_step2.clicked.connect(self.auto_sort_requested.emit)
+        s2.addWidget(self.lbl_step2, 1)
+        s2.addWidget(self.btn_step2)
+        gl.addLayout(s2)
+
+        gl.addWidget(VelvetDivider())
+
+        # Step 3: Preview PDF/Gambar & Copy File
+        s3 = QHBoxLayout()
+        s3.setSpacing(8)
+        self.lbl_step3 = QLabel(
+            "3. Klik PDF atau gambar di daftar tengah untuk langsung membaca di sini, "
+            "atau klik Copy File lalu Ctrl+V di WhatsApp / Chrome."
+        )
+        self.lbl_step3.setWordWrap(True)
+        self.lbl_step3.setObjectName("muted")
+        self.btn_step3 = self._fbtn("Cari Cepat (Ctrl+P)", variant="soft", icon="jump", px=10)
+        self.btn_step3.clicked.connect(self.quick_jump_requested.emit)
+        s3.addWidget(self.lbl_step3, 1)
+        s3.addWidget(self.btn_step3)
+        gl.addLayout(s3)
+
+        self._body_lay.addWidget(self.sec_guide)
+
+        # Card 2: Dokumen Penting (KTP, CV, KRS, Jadwal, Pinned) — hidden if empty
         self.sec_ess = QFrame()
-        self.sec_ess.setObjectName("velvetGoldCard")
+        self.sec_ess.setObjectName("velvetCard")
         el = QVBoxLayout(self.sec_ess)
-        el.setContentsMargins(12, 10, 12, 10)
+        el.setContentsMargins(14, 10, 14, 10)
         el.setSpacing(6)
-        eh = QLabel("QUICK ESSENTIALS DOCK  //  1-CLICK PREVIEW OR COPY FILE (CTRL+V READY)")
+        eh = QLabel("DOKUMEN PENTING  //  1-KLIK PREVIEW ATAU COPY FILE")
         eh.setObjectName("sectionLabel")
         el.addWidget(eh)
         self._ess_list_lay = QVBoxLayout()
@@ -709,13 +749,13 @@ class VelvetCommandHubWidget(QWidget):
         el.addLayout(self._ess_list_lay)
         self._body_lay.addWidget(self.sec_ess)
 
-        # Section 2: Continue Studying (Recent opened files with remembered PDF page!)
+        # Card 3: Lanjutkan Membaca (hidden if no recent opens — zero first-run clutter!)
         self.sec_recent = QFrame()
         self.sec_recent.setObjectName("velvetCard")
         rl = QVBoxLayout(self.sec_recent)
-        rl.setContentsMargins(12, 10, 12, 10)
+        rl.setContentsMargins(14, 10, 14, 10)
         rl.setSpacing(6)
-        rh = QLabel("CONTINUE STUDYING  //  RESUME EXACT FILE & PDF PAGE")
+        rh = QLabel("LANJUTKAN MEMBACA  //  INGAT HALAMAN PDF TERAKHIR")
         rh.setObjectName("sectionLabel")
         rl.addWidget(rh)
         self._recent_list_lay = QVBoxLayout()
@@ -723,13 +763,13 @@ class VelvetCommandHubWidget(QWidget):
         rl.addLayout(self._recent_list_lay)
         self._body_lay.addWidget(self.sec_recent)
 
-        # Section 3: Course Readiness Tracker (Study Progress Bars!)
+        # Card 4: Progress Belajar Matkul (hidden until student marks any file Reading/Mastered!)
         self.sec_courses = QFrame()
         self.sec_courses.setObjectName("velvetCard")
         cl = QVBoxLayout(self.sec_courses)
-        cl.setContentsMargins(12, 10, 12, 10)
+        cl.setContentsMargins(14, 10, 14, 10)
         cl.setSpacing(6)
-        ch = QLabel("COURSE STUDY READINESS  //  TRACK MASTERED MATERIALS PER MATKUL")
+        ch = QLabel("PROGRESS BELAJAR MATKUL")
         ch.setObjectName("sectionLabel")
         cl.addWidget(ch)
         self._courses_list_lay = QVBoxLayout()
@@ -763,25 +803,53 @@ class VelvetCommandHubWidget(QWidget):
         essentials: list[dict],
         recent: list[dict],
         readiness: list[dict],
+        vault_name: str = "KULIAH",
+        filter_label: str = "Dokumen Kuliah",
+        skipped_code_count: int = 0,
     ) -> None:
         loose = int(stats.get("loose", 0))
-        mastered = int(stats.get("mastered", 0))
         total = int(stats.get("total_files", 0))
-        self.lbl_sub.setText(
-            f"{total} indexed files  ·  {mastered} mastered  ·  {loose} loose  —  "
-            "Click any PDF/Image for instant visual preview, or Copy File to paste directly into WhatsApp/Chrome."
-        )
-        self.btn_sort.setText(f"Auto-Sort ({loose})" if loose else "Auto-Sort")
+        courses = int(stats.get("courses", 0))
 
-        # 1. Essentials Dock
+        if skipped_code_count > 0:
+            self.lbl_sub.setText(
+                f"{total} dokumen kuliah siap dicari  ·  {courses} matkul terdeteksi  ·  "
+                f"{skipped_code_count} file coding & .md diabaikan otomatis"
+            )
+        else:
+            self.lbl_sub.setText(
+                f"{total} dokumen kuliah siap dicari  ·  {courses} matkul terdeteksi  ·  Mode: {filter_label}"
+            )
+
+        # Step 1
+        code_note = (
+            f" ({skipped_code_count} file coding/OpenGL/Python/.md diabaikan)"
+            if skipped_code_count > 0
+            else ""
+        )
+        self.lbl_step1.setText(
+            f"1. Folder '{vault_name}' terhubung  ·  Filter: {filter_label}{code_note}"
+        )
+
+        # Step 2
+        if loose > 0:
+            self.lbl_step2.setText(
+                f"2. Ada {loose} dokumen lepas di luar folder matkul/admin — rapikan otomatis dengan 1 klik (bisa Undo)."
+            )
+            self.btn_step2.setText(f"Rapikan ({loose})")
+            self.btn_step2.set_variant("primary")
+        else:
+            self.lbl_step2.setText("2. Semua dokumen kuliah sudah tersusun rapi di foldernya!")
+            self.btn_step2.setText("Cek Rapikan")
+            self.btn_step2.set_variant("soft")
+
+        # Card 2: Dokumen Penting (KTP, CV, KRS, Jadwal, Pinned)
         self._clear_layout(self._ess_list_lay)
         if not essentials:
-            empty = QLabel("Pin your favorite notes or mount a folder with KRS/KTP/CV to unlock 1-click Quick Access here.")
-            empty.setObjectName("muted")
-            empty.setWordWrap(True)
-            self._ess_list_lay.addWidget(empty)
+            self.sec_ess.setVisible(False)
         else:
-            for it in essentials[:6]:
+            self.sec_ess.setVisible(True)
+            for it in essentials[:5]:
                 row = QWidget()
                 rl = QHBoxLayout(row)
                 rl.setContentsMargins(0, 0, 0, 0)
@@ -797,26 +865,24 @@ class VelvetCommandHubWidget(QWidget):
                     lambda _=False, rp=it["rel_path"]: (audio_manager.play_sfx("select"), self.open_file_requested.emit(rp))
                 )
                 b_copy = VelvetFluidButton("Copy File", variant="soft", icon="copy", px=10, scale=self.ui_scale, sfx="none")
-                b_copy.setToolTip("Copy actual file to clipboard (Ctrl+V in WhatsApp, Chrome, Explorer)")
+                b_copy.setToolTip("Salin file ke clipboard (Ctrl+V di WhatsApp, Chrome, Explorer)")
                 b_copy.clicked.connect(lambda _=False, rp=it["rel_path"]: self.copy_file_requested.emit(rp))
                 rl.addWidget(b_open, 1)
                 rl.addWidget(b_copy)
                 self._ess_list_lay.addWidget(row)
 
-        # 2. Continue Studying
+        # Card 3: Lanjutkan Membaca (only shown when user has opened files!)
         self._clear_layout(self._recent_list_lay)
         if not recent:
-            empty = QLabel("Open any PDF, slide, image, or note — Velvet Storage remembers your exact PDF page & study status here.")
-            empty.setObjectName("muted")
-            empty.setWordWrap(True)
-            self._recent_list_lay.addWidget(empty)
+            self.sec_recent.setVisible(False)
         else:
-            for it in recent[:5]:
+            self.sec_recent.setVisible(True)
+            for it in recent[:4]:
                 row = QWidget()
                 rl = QHBoxLayout(row)
                 rl.setContentsMargins(0, 0, 0, 0)
                 rl.setSpacing(6)
-                page_hint = f" · Page {it['last_page'] + 1}" if (it["ext"] == ".pdf" and it.get("last_page", 0) > 0) else ""
+                page_hint = f" · Hal. {it['last_page'] + 1}" if (it["ext"] == ".pdf" and it.get("last_page", 0) > 0) else ""
                 st = (it.get("study_status") or "unread").upper()
                 safe_name = it["name"].replace("&", "&&")
                 b_res = QPushButton(f"{safe_name}{page_hint}")
@@ -826,26 +892,27 @@ class VelvetCommandHubWidget(QWidget):
                 b_res.clicked.connect(
                     lambda _=False, rp=it["rel_path"]: (audio_manager.play_sfx("select"), self.open_file_requested.emit(rp))
                 )
-                lbl_st = QLabel(st)
-                lbl_st.setObjectName("badgeMint" if st == "MASTERED" else ("badgeGold" if st == "READING" else "badgeCobalt"))
                 rl.addWidget(b_res, 1)
-                rl.addWidget(lbl_st)
+                if st != "UNREAD":
+                    lbl_st = QLabel("PAHAM" if st == "MASTERED" else "DIBACA")
+                    lbl_st.setObjectName("badgeMint" if st == "MASTERED" else "badgeGold")
+                    rl.addWidget(lbl_st)
                 self._recent_list_lay.addWidget(row)
 
-        # 3. Course Readiness
+        # Card 4: Progress Belajar Matkul (only shown once student has started tracking any file!)
         self._clear_layout(self._courses_list_lay)
-        if not readiness:
-            empty = QLabel("No courses detected yet. Mark files as 'Reading' or 'Mastered' to track exam readiness per course.")
-            empty.setObjectName("muted")
-            empty.setWordWrap(True)
-            self._courses_list_lay.addWidget(empty)
+        active_courses = [cr for cr in readiness if cr.get("mastered", 0) > 0 or cr.get("reading", 0) > 0]
+        if not active_courses:
+            self.sec_courses.setVisible(False)
         else:
-            for cr in readiness[:8]:
+            self.sec_courses.setVisible(True)
+            for cr in active_courses[:6]:
                 row = QWidget()
                 rl = QHBoxLayout(row)
                 rl.setContentsMargins(0, 0, 0, 0)
                 rl.setSpacing(8)
-                b_course = QPushButton(f"{cr['semester']} · {cr['course']}")
+                safe_course = f"{cr['semester']} · {cr['course']}".replace("&", "&&")
+                b_course = QPushButton(safe_course)
                 b_course.setObjectName("pillBtn")
                 b_course.setCursor(Qt.CursorShape.PointingHandCursor)
                 b_course.setFixedWidth(sp(175, self.ui_scale, 130))
@@ -858,7 +925,7 @@ class VelvetCommandHubWidget(QWidget):
                 bar = QProgressBar()
                 bar.setRange(0, 100)
                 bar.setValue(cr["percent"])
-                bar.setFormat(f"{cr['mastered']}/{cr['total']} mastered ({cr['percent']}%)")
+                bar.setFormat(f"{cr['mastered']}/{cr['total']} paham ({cr['percent']}%)")
                 rl.addWidget(b_course)
                 rl.addWidget(bar, 1)
                 self._courses_list_lay.addWidget(row)

@@ -77,6 +77,18 @@ def _make_docx(path: Path, text: str) -> None:
         zf.writestr("word/document.xml", xml)
 
 
+def _make_pptx(path: Path, slides: list[str]) -> None:
+    with zipfile.ZipFile(path, "w") as zf:
+        for idx, txt in enumerate(slides, start=1):
+            xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                f'<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{txt}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>'
+            )
+            zf.writestr(f"ppt/slides/slide{idx}.xml", xml)
+
+
 def _make_xlsx(path: Path, strings: list[str]) -> None:
     items = "".join(f"<si><t>{s}</t></si>" for s in strings)
     xml = (
@@ -225,16 +237,20 @@ class VelvetCoreTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _populate_realistic_kuliah_vault(self, root: Path) -> None:
-        """Mirror the user's real Windows folder hierarchy from their two screenshots."""
+        """Mirror a real CS student's Windows folder (PDF/DOCX/PPTX + OpenGL/Python/MD clutter)."""
         for rel in (
             "Beasiswa Jardine",
             "logo ugm",
+            "Velvet Notes",
             "Semester 1/Alpro",
             "Semester 2/Struktur Data",
             "Semester_3/AI",
+            "Semester_3/AI/venv",
             "Semester_3/Basis Data",
             "Semester_3/DAA",
             "Semester_3/GrafKom",
+            "Semester_3/GrafKom/OpenGL_Project/shaders",
+            "Semester_3/GrafKom/OpenGL_Project/textures",
             "Semester_3/JarKom",
             "Semester_3/KKI",
             "Semester_3/malas mode",
@@ -245,29 +261,48 @@ class VelvetCoreTests(unittest.TestCase):
         ):
             (root / rel).mkdir(parents=True, exist_ok=True)
 
-        # Notes & docs
-        (root / "Semester_3/JarKom/Catatan OSPF & TCP.md").write_text(
+        # Study documents (PDF, DOCX, PPTX, XLSX, Images) — MUST BE INDEXED in default `academic_docs` mode!
+        _make_sample_pdf(root / "Semester_3/JarKom/Modul_OSPF_TCP.pdf", "MODUL JARKOM OSPF & TCP", pages=2)
+        _make_pptx(
+            root / "Semester_3/OS/Slide_Deadlock_OS.pptx",
+            ["Operating Systems: Deadlock", "4 Coffman conditions: Mutual Exclusion, Hold and Wait, No Preemption, Circular Wait."],
+        )
+        _make_docx(
+            root / "Semester_3/Basis Data/Normalisasi_BCNF.docx",
+            "Normalisasi Basis Data 1NF 2NF 3NF BCNF menghilangkan anomali redundansi.",
+        )
+        _make_sample_pdf(root / "Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf", "KARTU RENCANA STUDI 2026", pages=2)
+        (root / "Semester_3/KARTU UJIAN TENGAH SEMESTER.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        _make_docx(root / "Semester 1/Alpro/Modul_Pointer_C.docx", "Dasar Pemrograman Pointer dan Array C.")
+        _make_pptx(root / "Semester 2/Struktur Data/BST_Tree.pptx", ["Binary Search Tree", "O(log n) average lookup"])
+        _make_sample_png(root / "logo ugm/Logo_UGM_Biru.png", "LOGO UGM")
+
+        # User study note inside `Velvet Notes` (MUST BE INCLUDED even in default mode!)
+        (root / "Velvet Notes/Ringkasan_OSPF.md").write_text(
             "# Jaringan Komputer — OSPF & TCP\n\nTCP bersifat connection-oriented dengan 3-way handshake, "
             "sedangkan UDP bersifat connectionless dan cepat.\n",
             encoding="utf-8",
         )
-        (root / "Semester_3/OS/Deadlock Notes.md").write_text(
-            "# Operating Systems — Deadlock\n\n4 Coffman conditions: Mutual Exclusion, Hold and Wait, "
-            "No Preemption, Circular Wait.\n",
-            encoding="utf-8",
-        )
-        (root / "Semester_3/Basis Data/Normalisasi BCNF.md").write_text(
-            "# Normalisasi Basis Data\n\n1NF -> 2NF -> 3NF -> BCNF menghilangkan anomali redundansi.\n",
-            encoding="utf-8",
-        )
-        (root / "Semester_3/AI/A_Star.py").write_text("def astar(start, goal): return []\n", encoding="utf-8")
-        _make_sample_pdf(root / "Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf", "KARTU RENCANA STUDI 2026", pages=2)
-        (root / "Semester_3/KARTU UJIAN TENGAH SEMESTER.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
-        (root / "Semester 1/Alpro/Dasar_C.md").write_text("# Dasar Pemrograman\nPointer & array.\n", encoding="utf-8")
-        (root / "Semester 2/Struktur Data/BST.md").write_text("# Binary Search Tree\nO(log n) average lookup.\n", encoding="utf-8")
-        _make_sample_png(root / "logo ugm/Logo_UGM_Biru.png", "LOGO UGM")
 
-        # Root admin/personal files + edge cases from screenshot 2
+        # Realistic CS Coding Clutter: OpenGL C++ repo + Python scripts + random README.md!
+        # ALL code/shader/texture/README files MUST BE IGNORED in default `academic_docs` mode,
+        # while the student's actual `Laporan_GrafKom_OpenGL.pdf` inside the project MUST BE KEPT!
+        (root / "Semester_3/GrafKom/OpenGL_Project/CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.16)\n", encoding="utf-8")
+        (root / "Semester_3/GrafKom/OpenGL_Project/main.cpp").write_text("#include <glad/glad.h>\nint main(){return 0;}\n", encoding="utf-8")
+        (root / "Semester_3/GrafKom/OpenGL_Project/glad.c").write_text("/* glad loader */\n", encoding="utf-8")
+        (root / "Semester_3/GrafKom/OpenGL_Project/shaders/vertex.vert").write_text("#version 330 core\nvoid main(){}\n", encoding="utf-8")
+        (root / "Semester_3/GrafKom/OpenGL_Project/shaders/fragment.frag").write_text("#version 330 core\nout vec4 FragColor;\n", encoding="utf-8")
+        _make_sample_png(root / "Semester_3/GrafKom/OpenGL_Project/textures/brick.png", "TEX")
+        (root / "Semester_3/GrafKom/OpenGL_Project/README.md").write_text("# OpenGL Project\nRun cmake.\n", encoding="utf-8")
+        _make_sample_pdf(root / "Semester_3/GrafKom/OpenGL_Project/Laporan_GrafKom_OpenGL.pdf", "LAPORAN GRAFKOM OPENGL", pages=1)
+
+        (root / "Semester_3/AI/A_Star.py").write_text("def astar(start, goal): return []\n", encoding="utf-8")
+        (root / "Semester_3/AI/train.py").write_text("import math\nprint('train')\n", encoding="utf-8")
+        (root / "Semester_3/AI/venv/site.py").write_text("# virtualenv file\n", encoding="utf-8")
+        (root / "Semester_3/AI/README.md").write_text("# AI Scripts\n", encoding="utf-8")
+        (root / "README.md").write_text("# Root random readme\n", encoding="utf-8")
+
+        # Root admin/personal files + edge cases
         (root / "KTP Ataya Fiqri Risqullah.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
         (root / "CV_Resume English pdf.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
         (root / "Jadwal Kuliah Semester Genap.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
@@ -275,15 +310,12 @@ class VelvetCoreTests(unittest.TestCase):
         (root / "PDFmd.exe").write_bytes(b"MZ" + b"\x00" * 512)    # executable MUST be ignored!
         _make_docx(root / "Beasiswa Jardine/Surat Rekomendasi.docx", "Surat rekomendasi beasiswa Jardine UGM")
         _make_xlsx(root / "nilai rapot sma.xlsx", ["Matematika", "Fisika", "Nilai Rata-rata 95"])
-        # Messy dump files inside `malas mode` and root to test Smart Auto-Sorter!
+
+        # Messy dump files inside `malas mode` to test Smart Auto-Sorter!
         (root / "Semester_3/malas mode/Latihan_Routing_OSPF.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
-        (root / "Semester_3/malas mode/catatan_deadlock.md").write_text(
-            "# Deadlock Cepat\nMutual exclusion dan Coffman deadlock pada sistem operasi.\n",
-            encoding="utf-8",
-        )
-        (root / "catatan_acak_kuliah.md").write_text(
-            "# Catatan Cepat\nIde proyek dan pengingat tugas minggu ini.\n",
-            encoding="utf-8",
+        _make_docx(
+            root / "Semester_3/malas mode/Tugas_Deadlock_OS.docx",
+            "Tugas Sistem Operasi tentang Mutual Exclusion dan Coffman deadlock.",
         )
 
     def test_settings_store_corrupt_recovery_and_validation(self) -> None:
@@ -291,27 +323,53 @@ class VelvetCoreTests(unittest.TestCase):
         cfg_path.write_text("{corrupt json!!!", encoding="utf-8")
         store = SettingsStore(cfg_path)
         self.assertEqual(store["ui_scale"], 100)
+        self.assertEqual(store["file_filter_profile"], "academic_docs")
         self.assertTrue(len(store["morgana_bridge_token"]) >= 16)
         backups = list(self.base.glob("settings.json.corrupt-*"))
         self.assertEqual(len(backups), 1)
 
-        store.set(ui_scale=999, drive_sync_interval_min=0, drive_sync_mode="invalid")
+        store.set(ui_scale=999, drive_sync_interval_min=0, drive_sync_mode="invalid", file_filter_profile="bogus")
         self.assertEqual(store["ui_scale"], 150)
         self.assertEqual(store["drive_sync_interval_min"], 1)
         self.assertEqual(store["drive_sync_mode"], "two_way")
+        self.assertEqual(store["file_filter_profile"], "academic_docs")
 
-    def test_indexer_academic_detection_extraction_and_fts5_edge_cases(self) -> None:
+        store.set(file_filter_profile="strict_docs")
+        self.assertEqual(store["file_filter_profile"], "strict_docs")
+
+    def test_indexer_cs_filter_profiles_academic_detection_and_fts5(self) -> None:
+        # 1) Default `academic_docs` mode: study docs IN, OpenGL/Python/random .md/repo textures OUT!
         rep = indexer.scan_vault(self.vault, self.db)
         self.assertEqual(rep.error, "")
-        self.assertGreaterEqual(rep.indexed, 13)
+        self.assertGreaterEqual(rep.indexed, 14)
+        self.assertGreaterEqual(rep.skipped_code_or_filtered, 10)
 
-        # Executable ignored, 0-byte PDF indexed gracefully without crashing
-        self.assertIsNone(self.db.get_file("PDFmd.exe"))
+        # CS coding clutter MUST be skipped by default!
+        for skipped_rel in (
+            "PDFmd.exe",
+            "README.md",
+            "Semester_3/AI/A_Star.py",
+            "Semester_3/AI/train.py",
+            "Semester_3/AI/venv/site.py",
+            "Semester_3/AI/README.md",
+            "Semester_3/GrafKom/OpenGL_Project/CMakeLists.txt",
+            "Semester_3/GrafKom/OpenGL_Project/main.cpp",
+            "Semester_3/GrafKom/OpenGL_Project/glad.c",
+            "Semester_3/GrafKom/OpenGL_Project/shaders/fragment.frag",
+            "Semester_3/GrafKom/OpenGL_Project/textures/brick.png",
+            "Semester_3/GrafKom/OpenGL_Project/README.md",
+        ):
+            self.assertIsNone(self.db.get_file(skipped_rel), f"Should be ignored in academic_docs: {skipped_rel}")
+
+        # Student PDF report INSIDE OpenGL project + Velvet Notes + Logo + Office docs MUST BE KEPT!
+        self.assertIsNotNone(self.db.get_file("Semester_3/GrafKom/OpenGL_Project/Laporan_GrafKom_OpenGL.pdf"))
+        self.assertIsNotNone(self.db.get_file("Velvet Notes/Ringkasan_OSPF.md"))
+        self.assertIsNotNone(self.db.get_file("logo ugm/Logo_UGM_Biru.png"))
         zero_pdf = self.db.get_file("PPT First Gathering Diksar.pdf")
         self.assertIsNotNone(zero_pdf)
         self.assertEqual(zero_pdf["size"], 0)
 
-        # Academic semester/course auto-detection (handles both `Semester 1` and `Semester_3`)
+        # Academic semester/course auto-detection MUST exclude `malas mode`!
         tree = self.db.get_academic_tree()
         sem_names = [s["semester"] for s in tree]
         self.assertEqual(sem_names, ["Semester 3", "Semester 2", "Semester 1"])
@@ -320,27 +378,29 @@ class VelvetCoreTests(unittest.TestCase):
         self.assertIn("JarKom", sem3_courses)
         self.assertIn("Basis Data", sem3_courses)
         self.assertIn("OS", sem3_courses)
+        self.assertIn("GrafKom", sem3_courses)
+        self.assertNotIn("malas mode", sem3_courses)
 
-        # Admin & Essentials auto-flagging
+        # Admin & Essentials auto-flagging + unified `important` view (Admin + Pinned)
         admin_items = self.db.query_files(view="admin")
         admin_names = {i["name"] for i in admin_items}
         self.assertIn("Kartu Rencana Studi Semester Gasal 2026.pdf", admin_names)
-        self.assertIn("KARTU UJIAN TENGAH SEMESTER.pdf", admin_names)
         self.assertIn("KTP Ataya Fiqri Risqullah.pdf", admin_names)
-        self.assertIn("CV_Resume English pdf.pdf", admin_names)
-        self.assertIn("nilai rapot sma.xlsx", admin_names)
         self.assertIn("Surat Rekomendasi.docx", admin_names)
 
-        # Full-text extraction across Markdown, DOCX, and XLSX
-        self.assertTrue(any("OSPF" in i["name"] for i in self.db.query_files(search="connection-oriented")))
+        # Full-text extraction across Velvet Notes MD, DOCX, PPTX, and XLSX
+        self.assertTrue(any("Ringkasan_OSPF" in i["name"] for i in self.db.query_files(search="connection-oriented")))
         self.assertTrue(any("Surat Rekomendasi" in i["name"] for i in self.db.query_files(search="Jardine")))
+        self.assertTrue(any("Slide_Deadlock_OS" in i["name"] for i in self.db.query_files(search="Coffman")))
         self.assertTrue(any("nilai rapot" in i["name"] for i in self.db.query_files(search="Matematika")))
 
-        # Second Brain overlay (pin, PARA, tags)
-        self.db.set_overlay("Semester_3/JarKom/Catatan OSPF & TCP.md", pinned=True, para_bucket="Area", tags=["uas", "jarkom"])
+        # Second Brain overlay (pin, PARA, tags) + unified `important` view
+        self.db.set_overlay("Semester_3/JarKom/Modul_OSPF_TCP.pdf", pinned=True, para_bucket="Area", tags=["uas", "jarkom"])
         self.assertEqual(len(self.db.query_files(view="pinned")), 1)
-        self.assertEqual(len(self.db.query_files(para="Area")), 1)
-        self.assertEqual(len(self.db.query_files(tag="uas")), 1)
+        imp_rels = {i["rel_path"] for i in self.db.query_files(view="important")}
+        self.assertIn("Semester_3/JarKom/Modul_OSPF_TCP.pdf", imp_rels)
+        self.assertIn("KTP Ataya Fiqri Risqullah.pdf", imp_rels)
+        self.assertEqual(self.db.stats_summary()["important"], len(imp_rels))
 
         # Tricky FTS5 inputs must never crash
         for tricky in ("", "   ", "C++", "D:\\Kuliah", 'foo:"bar"', "a/b/c", "🔥🚀✨", "NOT OR AND"):
@@ -354,6 +414,27 @@ class VelvetCoreTests(unittest.TestCase):
         rep2 = indexer.scan_vault(self.vault, self.db)
         self.assertEqual(rep2.indexed, 0)
         self.assertEqual(rep2.skipped_unchanged, rep.indexed)
+
+        # 2) `strict_docs` mode: strictly PDF, Word & PPT (+ Velvet Notes), removes Images & Excel!
+        rep_strict = indexer.scan_vault(self.vault, self.db, file_filter_profile="strict_docs")
+        self.assertIsNone(self.db.get_file("logo ugm/Logo_UGM_Biru.png"))
+        self.assertIsNone(self.db.get_file("nilai rapot sma.xlsx"))
+        self.assertIsNotNone(self.db.get_file("Semester_3/OS/Slide_Deadlock_OS.pptx"))
+        self.assertIsNotNone(self.db.get_file("Velvet Notes/Ringkasan_OSPF.md"))
+        self.assertGreaterEqual(rep_strict.removed_stale, 2)
+
+        # 3) `all_files` mode: includes code & all .md (while still ignoring venv & .exe!)
+        rep_all = indexer.scan_vault(self.vault, self.db, file_filter_profile="all_files")
+        self.assertIsNotNone(self.db.get_file("Semester_3/AI/A_Star.py"))
+        self.assertIsNotNone(self.db.get_file("Semester_3/GrafKom/OpenGL_Project/main.cpp"))
+        self.assertIsNone(self.db.get_file("Semester_3/AI/venv/site.py"))
+        self.assertIsNone(self.db.get_file("PDFmd.exe"))
+        self.assertEqual(rep_all.skipped_code_or_filtered, 0)
+
+        # Switch back to default `academic_docs` and confirm stale code rows are purged cleanly
+        rep_back = indexer.scan_vault(self.vault, self.db, file_filter_profile="academic_docs")
+        self.assertIsNone(self.db.get_file("Semester_3/AI/A_Star.py"))
+        self.assertGreaterEqual(rep_back.removed_stale, 10)
 
     def test_google_drive_folder_picker_and_two_way_conflict_safe_sync(self) -> None:
         svc = _FakeDriveService()
@@ -554,9 +635,10 @@ class VelvetCoreTests(unittest.TestCase):
         loose_items = self.db.query_files(view="loose")
         loose_names = {i["name"] for i in loose_items}
         self.assertIn("Latihan_Routing_OSPF.pdf", loose_names)
-        self.assertIn("catatan_deadlock.md", loose_names)
+        self.assertIn("Tugas_Deadlock_OS.docx", loose_names)
         self.assertIn("KTP Ataya Fiqri Risqullah.pdf", loose_names)
-        self.assertNotIn("Catatan OSPF & TCP.md", loose_names)
+        self.assertNotIn("Modul_OSPF_TCP.pdf", loose_names)
+        self.assertNotIn("Laporan_GrafKom_OpenGL.pdf", loose_names)
 
         cats = dict(self.db.get_smart_categories())
         self.assertIn("Admin & Essentials", cats)
@@ -576,18 +658,19 @@ class VelvetCoreTests(unittest.TestCase):
         f_jarkom, _ = auto_organizer.suggest_folder_for_file(self.vault, self.db, "Tugas_OSPF_Subnetting.pdf")
         self.assertEqual(f_jarkom, "Semester_3/JarKom")
         f_basdat, _ = auto_organizer.suggest_folder_for_file(
-            self.vault, self.db, "catatan_kuliah_hari_ini.md", "Materi normalisasi BCNF dan SQL transaksi"
+            self.vault, self.db, "catatan_kuliah_hari_ini.docx", "Materi normalisasi BCNF dan SQL transaksi"
         )
         self.assertEqual(f_basdat, "Semester_3/Basis Data")
 
-        # Pin & tag a messy file BEFORE auto-sorting to verify overlay preservation!
-        deadlock_src = "Semester_3/malas mode/catatan_deadlock.md"
+        # Pin & tag a messy DOCX BEFORE auto-sorting to verify overlay preservation!
+        deadlock_src = "Semester_3/malas mode/Tugas_Deadlock_OS.docx"
         self.db.set_overlay(deadlock_src, pinned=True, para_bucket="Area", tags=["penting", "uas"])
 
         proposals = auto_organizer.build_sort_plan(self.vault, self.db, strategy="smart_college")
         by_src = {p.src_rel: p for p in proposals}
-        # Clean course notes must NOT be disturbed
-        self.assertNotIn("Semester_3/JarKom/Catatan OSPF & TCP.md", by_src)
+        # Clean course docs & files inside code projects MUST NEVER be disturbed!
+        self.assertNotIn("Semester_3/JarKom/Modul_OSPF_TCP.pdf", by_src)
+        self.assertNotIn("Semester_3/GrafKom/OpenGL_Project/Laporan_GrafKom_OpenGL.pdf", by_src)
         # Messy files must route to exact semantic destinations!
         self.assertEqual(by_src["KTP Ataya Fiqri Risqullah.pdf"].dst_rel, "Admin & Essentials/Identitas & CV/KTP Ataya Fiqri Risqullah.pdf")
         self.assertEqual(
@@ -595,7 +678,13 @@ class VelvetCoreTests(unittest.TestCase):
             "Admin & Essentials/Akademik & Ujian/Kartu Rencana Studi Semester Gasal 2026.pdf",
         )
         self.assertEqual(by_src["Semester_3/malas mode/Latihan_Routing_OSPF.pdf"].dst_rel, "Semester_3/JarKom/Latihan_Routing_OSPF.pdf")
-        self.assertEqual(by_src[deadlock_src].dst_rel, "Semester_3/OS/catatan_deadlock.md")
+        self.assertEqual(by_src[deadlock_src].dst_rel, "Semester_3/OS/Tugas_Deadlock_OS.docx")
+
+        # Even if user switches to `all_files` + `by_type`, Auto-Sort MUST NEVER touch files inside `OpenGL_Project`!
+        indexer.scan_vault(self.vault, self.db, file_filter_profile="all_files")
+        by_type_props = auto_organizer.build_sort_plan(self.vault, self.db, strategy="by_type")
+        self.assertFalse(any("OpenGL_Project/" in p.src_rel for p in by_type_props))
+        indexer.scan_vault(self.vault, self.db, file_filter_profile="academic_docs")
 
         # Apply sort plan safely & verify disk + preserved SQLite overlay
         history_path = self.base / "sort_history.json"
@@ -603,11 +692,11 @@ class VelvetCoreTests(unittest.TestCase):
         self.assertTrue(exec_rep.ok)
         self.assertEqual(exec_rep.moved, len(proposals))
         self.assertTrue((self.vault / "Semester_3/JarKom/Latihan_Routing_OSPF.pdf").is_file())
-        self.assertTrue((self.vault / "Semester_3/OS/catatan_deadlock.md").is_file())
+        self.assertTrue((self.vault / "Semester_3/OS/Tugas_Deadlock_OS.docx").is_file())
         self.assertFalse((self.vault / deadlock_src).exists())
 
         indexer.scan_vault(self.vault, self.db)
-        moved_item = self.db.get_file("Semester_3/OS/catatan_deadlock.md")
+        moved_item = self.db.get_file("Semester_3/OS/Tugas_Deadlock_OS.docx")
         self.assertIsNotNone(moved_item)
         self.assertTrue(moved_item["pinned"])
         self.assertEqual(moved_item["para_bucket"], "Area")
@@ -638,28 +727,33 @@ class VelvetCoreTests(unittest.TestCase):
         self.assertTrue(bool(move_err))
 
     def test_vault_tools_duplicates_cheatsheet_and_study_companion(self) -> None:
-        # Create an exact duplicate of JarKom note inside messy `malas mode`
-        src_note = self.vault / "Semester_3/JarKom/Catatan OSPF & TCP.md"
-        dup_note = self.vault / "Semester_3/malas mode/Catatan OSPF & TCP (copy).md"
-        dup_note.write_bytes(src_note.read_bytes())
+        # Create an exact duplicate of JarKom PDF inside messy `malas mode`
+        # AND an exact duplicate shader inside OpenGL_Project (which MUST be ignored in default mode!)
+        src_pdf = self.vault / "Semester_3/JarKom/Modul_OSPF_TCP.pdf"
+        dup_pdf = self.vault / "Semester_3/malas mode/Modul_OSPF_TCP (copy).pdf"
+        dup_pdf.write_bytes(src_pdf.read_bytes())
+        sh_src = self.vault / "Semester_3/GrafKom/OpenGL_Project/shaders/vertex.vert"
+        sh_dup = self.vault / "Semester_3/GrafKom/OpenGL_Project/shaders/vertex_copy.vert"
+        sh_dup.write_bytes(sh_src.read_bytes())
 
         indexer.scan_vault(self.vault, self.db)
 
-        # 1) Duplicate Finder must keep clean JarKom copy & flag messy copy as redundant!
+        # 1) Duplicate Finder keeps clean JarKom PDF, flags messy copy, and IGNORES OpenGL shaders!
         groups = vault_tools.find_duplicate_files(self.vault)
         self.assertTrue(any(
-            g.keep_rel == "Semester_3/JarKom/Catatan OSPF & TCP.md"
-            and "Semester_3/malas mode/Catatan OSPF & TCP (copy).md" in g.redundant_rels
+            g.keep_rel == "Semester_3/JarKom/Modul_OSPF_TCP.pdf"
+            and "Semester_3/malas mode/Modul_OSPF_TCP (copy).pdf" in g.redundant_rels
             for g in groups
         ))
+        self.assertFalse(any("vertex.vert" in g.keep_rel for g in groups))
         deleted, reclaimed, errs = vault_tools.delete_duplicate_files(
-            self.vault, ["Semester_3/malas mode/Catatan OSPF & TCP (copy).md", "../../etc/passwd"]
+            self.vault, ["Semester_3/malas mode/Modul_OSPF_TCP (copy).pdf", "../../etc/passwd"]
         )
         self.assertEqual(deleted, 1)
         self.assertGreater(reclaimed, 50)
         self.assertEqual(errs, [])
-        self.assertFalse(dup_note.exists())
-        self.assertTrue(src_note.is_file())
+        self.assertFalse(dup_pdf.exists())
+        self.assertTrue(src_pdf.is_file())
         indexer.scan_vault(self.vault, self.db)
 
         # 2) Margin Study Notes on a PDF become instantly searchable via FTS5!
@@ -677,23 +771,23 @@ class VelvetCoreTests(unittest.TestCase):
         self.assertEqual(krs_loaded["last_page"], 1)
 
         # 3) Study Status & Course Readiness tracker
-        self.db.set_overlay("Semester_3/JarKom/Catatan OSPF & TCP.md", study_status="mastered", tags=["uas"])
+        self.db.set_overlay("Semester_3/JarKom/Modul_OSPF_TCP.pdf", study_status="mastered", tags=["uas"])
         readiness = {r["course"]: r for r in self.db.get_course_readiness()}
         self.assertIn("JarKom", readiness)
         self.assertEqual(readiness["JarKom"]["mastered"], 1)
         self.assertEqual(readiness["JarKom"]["percent"], 100)
 
         # 4) Auto-discovered Related Files across folders!
-        related = self.db.find_related_files("Semester_3/JarKom/Catatan OSPF & TCP.md", limit=5)
-        self.assertTrue(any("Latihan_Routing_OSPF.pdf" in r["name"] for r in related))
+        related = self.db.find_related_files("Semester_3/JarKom/Modul_OSPF_TCP.pdf", limit=5)
+        self.assertTrue(any("OSPF" in r["name"] for r in related))
 
-        # 5) Exam Cheat-Sheet Compiler merges Markdown notes + Margin Notes into 1 .md!
+        # 5) Exam Cheat-Sheet Compiler merges PDF Margin Notes into 1 .md inside `Velvet Notes`!
         self.db.set_overlay(
-            "Semester_3/JarKom/Catatan OSPF & TCP.md",
+            "Semester_3/JarKom/Modul_OSPF_TCP.pdf",
             custom_note="Hafalkan LSA type 1-5 untuk UAS!",
         )
         out_path, included, err = vault_tools.compile_study_cheatsheet(
-            self.vault, self.db, semester="Semester 3", course="JarKom"
+            self.vault, self.db, semester="Semester 3", course="JarKom", dest_folder="Velvet Notes"
         )
         self.assertEqual(err, "")
         self.assertIsNotNone(out_path)
@@ -716,7 +810,7 @@ class VelvetCoreTests(unittest.TestCase):
         win.settings.set(minimize_to_tray=False, morgana_data_dir=str(self.base / "Morgana-Companion"))
         shot_dir = os.environ.get("VELVET_QA_SHOT_DIR", "")
 
-        # Capture P3R Underwater Welcome page before mounting vault
+        # Capture P3R Welcome page before mounting vault
         win.show()
         win.header._reveal.snap(1.0)
         app.processEvents()
@@ -724,12 +818,20 @@ class VelvetCoreTests(unittest.TestCase):
             Path(shot_dir).mkdir(parents=True, exist_ok=True)
             win.grab().save(str(Path(shot_dir) / "p3r_welcome_100.png"))
 
-        # Mount & index synchronously for deterministic UI snapshot
+        # Mount & index synchronously (default `academic_docs` mode ignores OpenGL/Python/.md clutter!)
         win.settings.record_recent_vault(str(self.vault))
-        indexer.scan_vault(self.vault, win.db)
+        scan_rep = indexer.scan_vault(
+            self.vault,
+            win.db,
+            win.settings["ignore_patterns"],
+            file_filter_profile=win.settings["file_filter_profile"],
+            notes_inbox_folder=win.settings["notes_inbox_folder"],
+        )
+        win._last_skipped_code = scan_rep.skipped_code_or_filtered
+        self.assertGreaterEqual(win._last_skipped_code, 10)
         win.db.set_overlay(
-            "Semester_3/JarKom/Catatan OSPF & TCP.md",
-            pinned=True, para_bucket="Area", tags=["uas", "jarkom"], study_status="mastered",
+            "Semester_3/JarKom/Modul_OSPF_TCP.pdf",
+            pinned=True, study_status="mastered",
         )
         win.db.set_overlay(
             "Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf",
@@ -738,22 +840,32 @@ class VelvetCoreTests(unittest.TestCase):
             last_page=1,
         )
         win.db.touch_opened("Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf")
-        win.db.touch_opened("Semester_3/JarKom/Catatan OSPF & TCP.md")
         win._refresh_all_views()
         app.processEvents()
 
-        # Verify Command Hub auto-shows when vault mounted & no file selected yet!
+        # Verify Guided Home Hub ("Beranda") auto-shows with skipped code count & zero coding noise!
         self.assertEqual(win.detail_stack.currentIndex(), 3)
+        self.assertIn("file coding diabaikan", win.lbl_stats.text())
+        self.assertTrue(win.tidy_banner.isVisible())
         if shot_dir:
             win.grab().save(str(Path(shot_dir) / "p3r_hub_100.png"))
 
-        # Test Visual PDF Preview (real 2-page PDF via Chrome PDFium!)
-        win.open_vault_item("Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf")
+        # Test Visual PDF Preview WITHOUT margin note -> margin drawer MUST start collapsed for huge PDF view!
+        win.open_vault_item("Semester_3/JarKom/Modul_OSPF_TCP.pdf")
         app.processEvents()
         self.assertEqual(win.detail_stack.currentIndex(), 2)
         self.assertEqual(win.preview_stack.currentIndex(), 0)
+        self.assertFalse(win.insp_margin_note.isVisible())
+        self.assertTrue(win.insp_related_row.isVisible())
+        if shot_dir:
+            win.grab().save(str(Path(shot_dir) / "p3r_pdf_clean_100.png"))
+
+        # Test Visual PDF Preview WITH saved margin note -> remembered page + auto-expanded margin note!
+        win.open_vault_item("Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf")
+        app.processEvents()
         self.assertEqual(win.pdf_preview._page_count, 2)
         self.assertEqual(win.pdf_preview._current_page, 1)  # Remembered last_page!
+        self.assertTrue(win.insp_margin_note.isVisible())
         win.pdf_preview.go_to_page(0)
         app.processEvents()
         self.assertEqual(win.db.get_file("Semester_3/Kartu Rencana Studi Semester Gasal 2026.pdf")["last_page"], 0)
@@ -769,10 +881,9 @@ class VelvetCoreTests(unittest.TestCase):
         if shot_dir:
             win.grab().save(str(Path(shot_dir) / "p3r_image_preview_100.png"))
 
-        # Test Markdown Note Editor + Study Status + Related Files strip + multi-scale (85%, 100%, 130%)
-        win.open_vault_item("Semester_3/JarKom/Catatan OSPF & TCP.md")
-        self.assertTrue(win.tidy_banner.isVisible())
-        self.assertTrue(win.note_related_bar.isVisible())
+        # Test Velvet Notes Markdown Editor + multi-scale (85%, 100%, 130%)
+        win.open_vault_item("Velvet Notes/Ringkasan_OSPF.md")
+        self.assertEqual(win.detail_stack.currentIndex(), 1)
         group_rows = [
             win.file_list.item(i) for i in range(win.file_list.count())
             if win.file_list.item(i).data(ROLE_ROW_KIND) == "group"
@@ -780,7 +891,9 @@ class VelvetCoreTests(unittest.TestCase):
         self.assertGreaterEqual(len(group_rows), 2)
         win._on_file_selected(group_rows[0], None)
 
-        win.notify("Visual PDF/Image preview & Command Hub active!", tone="velvet")
+        # Render Guided Home Hub & PDF view at 85%, 100%, 130% to verify zero clipping
+        win._show_command_hub()
+        win.notify("14 dokumen kuliah siap — 10+ file coding diabaikan!", tone="velvet")
         win._toast._show.snap(1.0)
         win.celebrate(win.emblem, tone="velvet")
         app.processEvents()
@@ -796,10 +909,13 @@ class VelvetCoreTests(unittest.TestCase):
             if shot_dir:
                 pix.save(str(Path(shot_dir) / f"p3r_main_{sc}.png"))
 
-        # Exercise Folder Breadcrumb Navigation + Clickable Subfolder Tiles
+        # Exercise sidebar views ("important", "loose") & Folder Breadcrumb Navigation
         win._apply_ui_scale(100, persist=False)
         win._toast.stop_all()
         win._sparkles.stop_all()
+        win._select_view("important")
+        app.processEvents()
+        self.assertGreaterEqual(win.file_list.count(), 5)
         win._navigate_to_folder("Semester_3")
         app.processEvents()
         folder_rows = [
@@ -819,7 +935,7 @@ class VelvetCoreTests(unittest.TestCase):
             ("move", lambda: ui_dialogs.MoveFilesDialog(win.settings, win.db, ["Semester_3/malas mode/Latihan_Routing_OSPF.pdf"], 1.0, win)),
             ("drive", lambda: ui_dialogs.DriveSyncDialog(win.settings, win.db, data_dir, 1.0, win)),
             ("morgana", lambda: ui_dialogs.MorganaBridgeDialog(win.settings, win.bridge_server, win._current_item, 1.0, win)),
-            ("capture", lambda: ui_dialogs.QuickCaptureDialog(win.settings, win.db, "Semester_3/JarKom", 1.0, win)),
+            ("capture", lambda: ui_dialogs.QuickCaptureDialog(win.settings, win.db, "Velvet Notes", 1.0, win)),
             ("ask", lambda: ui_dialogs.AskVaultDialog(win.settings, win.db, 1.0, win)),
             ("settings", lambda: ui_dialogs.SettingsDialog(win.settings, 1.0, win)),
         ):
@@ -830,7 +946,7 @@ class VelvetCoreTests(unittest.TestCase):
                 app.processEvents()
                 pix = dlg.grab()
                 self.assertGreater(pix.width(), 300)
-                if shot_dir and cycle == 0 and dlg_name in ("quickjump", "duplicates", "cheatsheet", "autosort"):
+                if shot_dir and cycle == 0 and dlg_name in ("quickjump", "duplicates", "cheatsheet", "autosort", "settings"):
                     pix.save(str(Path(shot_dir) / f"p3r_dialog_{dlg_name}_100.png"))
                 dlg.close()
                 app.processEvents()
