@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,6 +7,27 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
     id("com.google.devtools.ksp")
 }
+
+val localKeystoreProps = Properties().apply {
+    val propFile = rootProject.file("keystore.properties")
+    if (propFile.isFile) {
+        propFile.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(envKey: String, propKey: String): String {
+    return System.getenv(envKey)?.takeIf { it.isNotBlank() }
+        ?: localKeystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
+        ?: ""
+}
+
+val releaseStorePath = signingProp("VELVET_KEYSTORE_PATH", "storeFile")
+val releaseStoreFile = releaseStorePath.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
+val hasPersistentReleaseKeystore = releaseStoreFile != null &&
+    releaseStoreFile.isFile &&
+    signingProp("VELVET_KEYSTORE_PASSWORD", "storePassword").isNotBlank() &&
+    signingProp("VELVET_KEY_ALIAS", "keyAlias").isNotBlank() &&
+    signingProp("VELVET_KEY_PASSWORD", "keyPassword").isNotBlank()
 
 android {
     namespace = "com.velvetstorage.notes"
@@ -14,8 +37,8 @@ android {
         applicationId = "com.velvetstorage.notes"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.1.2"
+        versionCode = (System.getenv("VELVET_VERSION_CODE")?.toIntOrNull() ?: 4)
+        versionName = (System.getenv("VELVET_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.2.0")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -23,9 +46,25 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasPersistentReleaseKeystore) {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = signingProp("VELVET_KEYSTORE_PASSWORD", "storePassword")
+                keyAlias = signingProp("VELVET_KEY_ALIAS", "keyAlias")
+                keyPassword = signingProp("VELVET_KEY_PASSWORD", "keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = if (hasPersistentReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

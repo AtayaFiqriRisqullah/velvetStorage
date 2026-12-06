@@ -41,6 +41,31 @@ data class RemoteDriveFile(
     val parentId: String = "",
 )
 
+data class DriveBrowserItem(
+    val id: String,
+    val name: String,
+    val relPath: String,
+    val mimeType: String,
+    val isFolder: Boolean,
+    val sizeBytes: Long = 0L,
+    val modifiedTime: String = "",
+    val md5Checksum: String = "",
+) {
+    val isPdf: Boolean
+        get() = !isFolder && (name.lowercase().endsWith(".pdf") || mimeType == "application/pdf")
+
+    val isExportableGoogleDoc: Boolean
+        get() = !isFolder && mimeType in EXPORTABLE_GOOGLE_MIMES
+
+    companion object {
+        val EXPORTABLE_GOOGLE_MIMES = setOf(
+            "application/vnd.google-apps.document",
+            "application/vnd.google-apps.presentation",
+            "application/vnd.google-apps.spreadsheet",
+        )
+    }
+}
+
 class DriveApiException(
     val httpCode: Int,
     override val message: String,
@@ -49,6 +74,11 @@ class DriveApiException(
 interface DriveClient {
     suspend fun getAccountInfo(): DriveAccountInfo
     suspend fun listFolders(parentId: String = "root"): List<DriveFolderItem>
+    suspend fun listFolderContents(
+        folderId: String,
+        currentRelPrefix: String = "",
+        includeHiddenVelvet: Boolean = false,
+    ): List<DriveBrowserItem>
     suspend fun createFolder(name: String, parentId: String = "root"): DriveFolderItem
     suspend fun listTree(rootFolderId: String): List<RemoteDriveFile>
     suspend fun findOrCreateSubpath(rootFolderId: String, relDir: String): String
@@ -66,6 +96,7 @@ interface DriveClient {
     ): RemoteDriveFile
 
     suspend fun downloadFile(fileId: String, destFile: File): Boolean
+    suspend fun exportFileAsPdf(fileId: String, destFile: File): Boolean = false
 }
 
 @Serializable
@@ -299,6 +330,62 @@ class DriveRestClient(
             sizeBytes = dto.size.toLongOrNull() ?: file.length(),
             parentId = dto.parents.firstOrNull().orEmpty(),
         )
+    }
+
+    override suspend fun listFolderContents(
+        folderId: String,
+        currentRelPrefix: String,
+        includeHiddenVelvet: Boolean,
+    ): List<DriveBrowserItem> {
+        val children = listChildrenOfFolder(folderId.ifBlank { "root" })
+        val cleanPrefix = AcademicFolderHelper.normalizeRelPath(currentRelPrefix)
+        val items = children.mapNotNull { dto ->
+            val isHiddenDot = dto.name.startsWith(".")
+            if (isHiddenDot && !includeHiddenVelvet) return@mapNotNull null
+            val rel = if (cleanPrefix.isEmpty()) dto.name else "$cleanPrefix/${dto.name}"
+            val isFolder = dto.mimeType == DRIVE_FOLDER_MIME
+            DriveBrowserItem(
+                id = dto.id,
+                name = dto.name,
+                relPath = rel,
+                mimeType = dto.mimeType,
+                isFolder = isFolder,
+                sizeBytes = dto.size.toLongOrNull() ?: 0L,
+                modifiedTime = dto.modifiedTime,
+                md5Checksum = dto.md5Checksum,
+            )
+        }
+        return items.sortedWith(
+            compareByDescending<DriveBrowserItem> { it.isFolder }
+                .thenBy { it.name.lowercase() }
+        )
+    }
+
+    override suspend fun exportFileAsPdf(fileId: String, destFile: File): Boolean {
+        val token = accessTokenProvider()
+        val req = Request.Builder()
+            .url("$API_BASE/files/$fileId/export?mimeType=${urlEncode("application/pdf")}")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+
+        destFile.parentFile?.mkdirs()
+        val tmp = File(destFile.parentFile, "${destFile.name}.dl")
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw DriveApiException(resp.code, "Export PDF failed (${resp.code}): ${resp.message}")
+            }
+            val body = resp.body ?: return false
+            tmp.outputStream().buffered().use { out ->
+                body.byteStream().copyTo(out)
+            }
+        }
+        if (destFile.exists()) destFile.delete()
+        if (!tmp.renameTo(destFile)) {
+            tmp.copyTo(destFile, overwrite = true)
+            tmp.delete()
+        }
+        return true
     }
 
     override suspend fun downloadFile(fileId: String, destFile: File): Boolean {

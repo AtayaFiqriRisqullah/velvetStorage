@@ -35,12 +35,26 @@ jobs:
       - name: Run JVM unit tests
         run: ./gradlew testDebugUnitTest
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug
+      - name: Build APK (persistent signing if secret configured)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          VELVET_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          VELVET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          VELVET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > velvet-release.jks
+            export VELVET_KEYSTORE_PATH="velvet-release.jks"
+            ./gradlew assembleRelease
+            echo "APK_PATH=android/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+          else
+            ./gradlew assembleDebug
+            echo "APK_PATH=android/app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_ENV"
+          fi
 
-      - name: Upload Velvet Notes Debug APK
+      - name: Upload Velvet Notes APK
         uses: actions/upload-artifact@v4
         with:
-          name: VelvetNotes-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: VelvetNotes-android-apk
+          path: ${{ env.APK_PATH }}
           if-no-files-found: error

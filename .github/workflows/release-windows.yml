@@ -74,10 +74,25 @@ jobs:
           java-version: "17"
           cache: "gradle"
 
-      - name: Build & test Android APK
+      - name: Build & test Android APK (persistent signing if secret configured)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          VELVET_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          VELVET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          VELVET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
-          ./gradlew testDebugUnitTest assembleDebug
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Decoding persistent Android signing keystore..."
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > velvet-release.jks
+            export VELVET_KEYSTORE_PATH="velvet-release.jks"
+            ./gradlew testDebugUnitTest assembleRelease
+            echo "BUILT_APK=app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 secret not set yet — building debug APK (add secrets for in-place updates across releases)."
+            ./gradlew testDebugUnitTest assembleDebug
+            echo "BUILT_APK=app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_ENV"
+          fi
 
       - name: Upload Android APK to Release
         env:
@@ -88,9 +103,10 @@ jobs:
             TAG="${{ inputs.tag }}"
           fi
           APK_OUT="../VelvetNotes-${TAG}-android.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "$APK_OUT"
+          cp "$BUILT_APK" "$APK_OUT"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "Velvet Storage $TAG" --generate-notes
           fi
           gh release upload "$TAG" "$APK_OUT" --clobber
+          rm -f velvet-release.jks
 

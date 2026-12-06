@@ -346,6 +346,90 @@ class NoteRepository(
         return vaultPaths.pdfOriginalFile(sha256).takeIf { it.isFile }
     }
 
+    /**
+     * Opens an existing local copy or downloads a PDF (or exports a Google Doc/Slide as PDF)
+     * directly from the Google Drive tab so the user can annotate it immediately!
+     */
+    suspend fun openOrDownloadDrivePdf(
+        driveClient: com.velvetstorage.notes.data.drive.DriveClient,
+        item: com.velvetstorage.notes.data.drive.DriveBrowserItem,
+    ): NoteEntity? = withContext(Dispatchers.IO) {
+        val rawRel = AcademicFolderHelper.normalizeRelPath(item.relPath)
+        val targetRel = if (rawRel.lowercase().endsWith(".pdf")) rawRel else "$rawRel.pdf"
+
+        val existing = noteDao.getByLinkedPdfRelPath(targetRel)
+        val destPdf = vaultPaths.pdfFileForRelPath(targetRel)
+        if (existing != null && destPdf.isFile && destPdf.length() > 0L) {
+            return@withContext existing
+        }
+
+        val ok = if (item.isExportableGoogleDoc) {
+            driveClient.exportFileAsPdf(item.id, destPdf)
+        } else {
+            driveClient.downloadFile(item.id, destPdf)
+        }
+        if (!ok || !destPdf.isFile || destPdf.length() == 0L) {
+            destPdf.delete()
+            return@withContext null
+        }
+
+        // If this PDF was created by Velvet Notes on another device and already has a noteId in Room, open it
+        val embeddedId = com.velvetstorage.notes.data.serializer.PdfMetadataHelper.extractVelvetNoteId(destPdf)
+        if (!embeddedId.isNullOrBlank()) {
+            noteDao.getById(embeddedId)?.let { return@withContext it }
+        }
+
+        val sha = VNoteCodec.sha256Hex(destPdf)
+        val backupOrig = vaultPaths.pdfOriginalFile(sha)
+        if (!backupOrig.isFile) {
+            backupOrig.parentFile?.mkdirs()
+            destPdf.copyTo(backupOrig, overwrite = true)
+        }
+
+        val pagesCount = PdfEngine.inspectPdfPages(backupOrig).size.coerceAtLeast(1)
+        val meta = AcademicFolderHelper.detectAcademicMetadata(targetRel)
+        val now = System.currentTimeMillis()
+        val entity = NoteEntity(
+            noteId = existing?.noteId ?: UUID.randomUUID().toString(),
+            title = AcademicFolderHelper.titleFromPdfPath(targetRel),
+            linkedPdfRelPath = targetRel,
+            semesterLabel = meta.semesterLabel,
+            semesterNum = meta.semesterNum,
+            courseName = meta.courseName,
+            isAdmin = meta.isAdmin,
+            mode = PageMode.PDF_ANNOTATION.name,
+            isLecturePdf = true,
+            hasAnnotations = existing?.hasAnnotations ?: false,
+            templateStyle = PaperTemplate.BLANK.name,
+            paperColor = PaperColor.WHITE.name,
+            pageCount = pagesCount,
+            pdfOriginalSha256 = sha,
+            drivePdfFileId = if (item.isExportableGoogleDoc) "" else item.id,
+            lastSyncedPdfMd5 = item.md5Checksum.ifBlank { VNoteCodec.md5Hex(destPdf) },
+            isDirty = item.isExportableGoogleDoc,
+            syncStatus = if (item.isExportableGoogleDoc) SyncStatus.PENDING else SyncStatus.SYNCED,
+            createdAtMs = existing?.createdAtMs ?: now,
+            updatedAtMs = now,
+        )
+        noteDao.upsert(entity)
+        entity
+    }
+
+    /**
+     * Downloads any non-PDF Drive file (Word, PPT, Excel, Image, etc.) into `cache/share/`
+     * so Android's installed viewer apps can open it via FileProvider.
+     */
+    suspend fun downloadDriveFileToCache(
+        driveClient: com.velvetstorage.notes.data.drive.DriveClient,
+        item: com.velvetstorage.notes.data.drive.DriveBrowserItem,
+    ): File? = withContext(Dispatchers.IO) {
+        val shareDir = File(context.cacheDir, "share").apply { mkdirs() }
+        val safeName = AcademicFolderHelper.sanitizeFilename(item.name)
+        val dest = File(shareDir, safeName)
+        val ok = driveClient.downloadFile(item.id, dest)
+        if (ok && dest.isFile && dest.length() > 0L) dest else null
+    }
+
     private suspend fun persistDocumentLocally(
         doc: NoteDocument,
         isLecturePdf: Boolean,

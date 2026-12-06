@@ -136,5 +136,20 @@ cd android
 2. Open **Velvet Notes → Pengaturan → `1. Pilih credentials.json`**.
 3. Tap **`2. Login via Browser`** (uses RFC 8252 PKCE Loopback in Chrome, auto-returns to Velvet Notes, and silently refreshes tokens in WorkManager).
 4. Tap **`3. Pilih Folder Drive`** and choose the same college folder synced with Windows!
+5. Open the **`Google Drive`** tab in the left sidebar to browse subfolders live, create new folders, or tap any PDF / Google Doc / Slide to download & annotate directly.
+
+### Persistent APK Signing (Update APK Tanpa Uninstall)
+To let every future GitHub Release APK update in-place without uninstalling (preserving local notes & Google Drive login), generate a permanent `.jks` keystore once and add 4 GitHub Repository Secrets (**Settings → Secrets and variables → Actions**):
+```bash
+keytool -genkeypair -v -keystore velvet-release.jks -alias velvet \
+  -keyalg RSA -keysize 2048 -validity 10000
+# Encode to single-line base64 (Linux/macOS: base64 -w 0 velvet-release.jks; Windows PowerShell: [Convert]::ToBase64String([IO.File]::ReadAllBytes("velvet-release.jks")))
+```
+Add these 4 repository secrets on GitHub:
+- `ANDROID_KEYSTORE_BASE64`: single-line base64 of `velvet-release.jks`
+- `ANDROID_KEYSTORE_PASSWORD`: keystore password
+- `ANDROID_KEY_ALIAS`: `velvet`
+- `ANDROID_KEY_PASSWORD`: key password
+
 
 

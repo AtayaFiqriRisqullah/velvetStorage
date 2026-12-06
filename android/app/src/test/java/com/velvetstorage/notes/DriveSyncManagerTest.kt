@@ -103,6 +103,12 @@ private class FakeDriveClient : DriveClient {
 
     override suspend fun listFolders(parentId: String): List<DriveFolderItem> = emptyList()
 
+    override suspend fun listFolderContents(
+        folderId: String,
+        currentRelPrefix: String,
+        includeHiddenVelvet: Boolean,
+    ): List<com.velvetstorage.notes.data.drive.DriveBrowserItem> = emptyList()
+
     override suspend fun createFolder(name: String, parentId: String): DriveFolderItem {
         val parent = folderIdToPath[parentId].orEmpty()
         val rel = if (parent.isEmpty()) name else "$parent/$name"

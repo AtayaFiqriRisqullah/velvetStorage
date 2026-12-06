@@ -57,6 +57,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
@@ -178,11 +179,16 @@ fun HomeScreen(
         }
     }
 
-    val activeFolderSuggestion = remember(state.destination, state.existingFolders) {
+    val activeFolderSuggestion = remember(state.destination, state.existingFolders, state.driveBrowser.currentRelPath) {
         when (val d = state.destination) {
             is NavDestination.Course -> {
                 val semSlug = d.semesterLabel.replace(' ', '_')
                 if (semSlug.isBlank()) d.courseName else "$semSlug/${d.courseName}"
+            }
+            NavDestination.GoogleDrive -> {
+                state.driveBrowser.currentRelPath.ifBlank {
+                    state.existingFolders.firstOrNull() ?: "Velvet Notes"
+                }
             }
             else -> state.existingFolders.firstOrNull() ?: "Velvet Notes"
         }
@@ -266,11 +272,57 @@ fun HomeScreen(
 
                     SectionHeaderStrip(
                         destination = state.destination,
-                        totalShown = state.visibleNotes.size,
+                        totalShown = if (state.destination == NavDestination.GoogleDrive) {
+                            state.driveBrowser.items.size
+                        } else {
+                            state.visibleNotes.size
+                        },
                         driveFolderName = state.settings.driveFolderName,
                     )
 
-                    if (state.visibleNotes.isEmpty()) {
+                    if (state.destination == NavDestination.GoogleDrive) {
+                        GoogleDriveBrowserTab(
+                            isSignedIn = state.settings.isSignedIn,
+                            driveFolderName = state.settings.driveFolderName,
+                            searchQuery = state.searchQuery,
+                            browserState = state.driveBrowser,
+                            localPdfRelPaths = state.localPdfRelPaths,
+                            onConnectDrive = onOpenSettings,
+                            onNavigateUp = viewModel::navigateDriveUp,
+                            onNavigateBreadcrumb = viewModel::navigateDriveBreadcrumb,
+                            onRefresh = viewModel::refreshDriveFolder,
+                            onToggleHiddenVelvet = viewModel::toggleShowHiddenVelvet,
+                            onCreateSubfolder = viewModel::createDriveSubfolder,
+                            onOpenSubfolder = viewModel::openDriveSubfolder,
+                            onOpenPdfOrDoc = { item ->
+                                viewModel.openDrivePdfInAnnotator(item) { noteId ->
+                                    onOpenNote(noteId)
+                                }
+                            },
+                            onOpenOtherFile = { item ->
+                                viewModel.downloadDriveNonPdfForExternalOpen(item) { file, mime ->
+                                    runCatching {
+                                        val uri = FileProvider.getUriForFile(
+                                            context,
+                                            "${context.packageName}.fileprovider",
+                                            file,
+                                        )
+                                        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                            setDataAndType(uri, mime)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(
+                                            Intent.createChooser(viewIntent, "Buka ${item.name}")
+                                        )
+                                    }.onFailure {
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("Tidak ada aplikasi untuk membuka ${item.name}.")
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    } else if (state.visibleNotes.isEmpty()) {
                         EmptyNotesState(
                             hasSearchQuery = state.searchQuery.isNotBlank(),
                             isDriveConfigured = state.settings.isDriveConfigured,
@@ -550,6 +602,13 @@ private fun CourseNavigationSidebar(
                     selected = state.destination == NavDestination.LecturePdfs,
                     onClick = { onSelect(NavDestination.LecturePdfs) },
                 )
+                SidebarNavItem(
+                    label = "Google Drive",
+                    icon = Icons.Default.CloudQueue,
+                    count = null,
+                    selected = state.destination == NavDestination.GoogleDrive,
+                    onClick = { onSelect(NavDestination.GoogleDrive) },
+                )
             }
 
             item {
@@ -823,6 +882,7 @@ private fun SectionHeaderStrip(
         NavDestination.Home -> "Beranda Catatan"
         NavDestination.AllNotes -> "Semua Catatan & PDF"
         NavDestination.LecturePdfs -> "PDF Materi Dosen"
+        NavDestination.GoogleDrive -> "Folder Google Drive"
         is NavDestination.Course -> buildString {
             if (destination.semesterLabel.isNotBlank()) append("${destination.semesterLabel} • ")
             append(destination.courseName)
