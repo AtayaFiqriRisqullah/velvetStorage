@@ -377,6 +377,122 @@ def download_drive_file_by_id(service, file_id: str, dest_path: Path, export_mim
 # ---------------------------------------------------------------------------
 # Incremental Sync Engine (MD5-verified, conflict-safe, injectable service)
 # ---------------------------------------------------------------------------
+ROOT_FILES_TOKEN = "__ROOT__"
+
+
+def is_rel_path_in_selected_folders(
+    rel_path: str,
+    selected_folders: list[str] | tuple[str, ...] | set[str] | None,
+    *,
+    include_velvet_meta: bool = True,
+) -> bool:
+    """Return True if `rel_path` falls inside the user's selected backup folders.
+
+    - Empty or None `selected_folders` means "backup all folders" (returns True).
+    - `.velvet/` editable note metadata is preserved when `include_velvet_meta=True`.
+    - Root-level loose files (no `/`) match `ROOT_FILES_TOKEN` (`"__ROOT__"`).
+    """
+    if not selected_folders:
+        return True
+    rel = (rel_path or "").replace("\\", "/").strip("/")
+    if not rel:
+        return False
+    if include_velvet_meta and (rel == ".velvet" or rel.startswith(".velvet/")):
+        return True
+
+    norm_folders = [
+        str(f).replace("\\", "/").strip("/")
+        for f in selected_folders
+        if str(f or "").strip()
+    ]
+    if not norm_folders:
+        return True
+
+    if "/" not in rel:
+        return ROOT_FILES_TOKEN in norm_folders
+
+    rel_low = rel.lower()
+    for folder in norm_folders:
+        if folder == ROOT_FILES_TOKEN:
+            continue
+        f_low = folder.lower()
+        if rel_low == f_low or rel_low.startswith(f_low + "/"):
+            return True
+    return False
+
+
+def list_local_backup_folders(
+    vault_root: Path,
+    ignore_patterns: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Scan local vault folders (depth 1 & 2) with file counts & sizes for selective backup UI."""
+    root = Path(vault_root)
+    if not root.is_dir():
+        return []
+    raw_patterns = ignore_patterns if ignore_patterns is not None else DEFAULT_IGNORE_PATTERNS
+    patterns = list(raw_patterns)
+    if ".velvet" not in patterns:
+        patterns.append(".velvet")
+
+    stats: dict[str, dict[str, int]] = {}
+    root_files_count = 0
+    root_files_bytes = 0
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = Path(dirpath).relative_to(root)
+        rel_dir_posix = "" if str(rel_dir) == "." else rel_dir.as_posix()
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if not is_ignored_path(f"{rel_dir_posix}/{d}" if rel_dir_posix else d, patterns)
+        ]
+        if rel_dir_posix:
+            parts = rel_dir_posix.split("/")
+            if len(parts) <= 2:
+                stats.setdefault(rel_dir_posix, {"files": 0, "bytes": 0})
+        for fname in filenames:
+            rel = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
+            if is_ignored_path(rel, patterns):
+                continue
+            try:
+                sz = (Path(dirpath) / fname).stat().st_size
+            except OSError:
+                sz = 0
+            if not rel_dir_posix:
+                root_files_count += 1
+                root_files_bytes += sz
+            else:
+                parts = rel_dir_posix.split("/")
+                top = parts[0]
+                st_top = stats.setdefault(top, {"files": 0, "bytes": 0})
+                st_top["files"] += 1
+                st_top["bytes"] += sz
+                if len(parts) >= 2:
+                    sub2 = f"{parts[0]}/{parts[1]}"
+                    st_sub = stats.setdefault(sub2, {"files": 0, "bytes": 0})
+                    st_sub["files"] += 1
+                    st_sub["bytes"] += sz
+
+    entries: list[dict[str, Any]] = []
+    for rel_key in sorted(stats.keys(), key=lambda s: (s.split("/")[0].lower(), s.count("/"), s.lower())):
+        st = stats[rel_key]
+        entries.append({
+            "rel": rel_key,
+            "depth": rel_key.count("/"),
+            "file_count": st["files"],
+            "size_bytes": st["bytes"],
+            "is_root": False,
+        })
+    if root_files_count > 0:
+        entries.append({
+            "rel": ROOT_FILES_TOKEN,
+            "depth": 0,
+            "file_count": root_files_count,
+            "size_bytes": root_files_bytes,
+            "is_root": True,
+        })
+    return entries
+
+
 _GLOBAL_SYNC_LOCK = threading.Lock()
 
 
@@ -505,11 +621,12 @@ class DriveSyncEngine:
         mode: str = "two_way",
         ignore_patterns: list[str] | None = None,
         max_file_mb: int = 100,
+        selected_folders: list[str] | None = None,
         dry_run: bool = False,
         cancel_check: Callable[[], bool] | None = None,
         progress_cb: Callable[[int, int, str], None] | None = None,
     ) -> SyncSummary:
-        """Synchronize `vault_root` with `drive_folder_id` safely."""
+        """Synchronize `vault_root` with `drive_folder_id` safely (optionally scoped to `selected_folders`)."""
         summary = SyncSummary(dry_run=dry_run)
         root = Path(vault_root)
         if not root.is_dir():
@@ -526,6 +643,11 @@ class DriveSyncEngine:
         # while `indexer.py` keeps `.velvet/` hidden from the document explorer.
         patterns = [p for p in raw_patterns if str(p).strip() != ".velvet"]
         max_bytes = max(1, int(max_file_mb)) * 1024 * 1024
+        clean_selected = [
+            str(f).replace("\\", "/").strip("/")
+            for f in (selected_folders or [])
+            if str(f or "").strip()
+        ]
 
         if not _GLOBAL_SYNC_LOCK.acquire(blocking=False):
             summary.ok = False
@@ -535,7 +657,7 @@ class DriveSyncEngine:
         try:
             return self._sync_locked(
                 root, drive_folder_id, mode, patterns, max_bytes, max_file_mb,
-                dry_run, cancel_check, progress_cb, summary,
+                clean_selected, dry_run, cancel_check, progress_cb, summary,
             )
         finally:
             _GLOBAL_SYNC_LOCK.release()
@@ -548,6 +670,7 @@ class DriveSyncEngine:
         patterns: list[str],
         max_bytes: int,
         max_file_mb: int,
+        selected_folders: list[str],
         dry_run: bool,
         cancel_check: Callable[[], bool] | None,
         progress_cb: Callable[[int, int, str], None] | None,
@@ -564,6 +687,13 @@ class DriveSyncEngine:
                 self.db.append_sync_log("error", "scan_drive", "", summary.message)
                 return summary
 
+            if selected_folders:
+                remote_files = {
+                    rel: item
+                    for rel, item in remote_files.items()
+                    if is_rel_path_in_selected_folders(rel, selected_folders, include_velvet_meta=True)
+                }
+
             # Enumerate local eligible files
             local_files: dict[str, Path] = {}
             for dirpath, dirnames, filenames in os.walk(root):
@@ -579,6 +709,10 @@ class DriveSyncEngine:
                     rel = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
                     if is_ignored_path(rel, patterns):
                         summary.skipped += 1
+                        continue
+                    if selected_folders and not is_rel_path_in_selected_folders(
+                        rel, selected_folders, include_velvet_meta=True
+                    ):
                         continue
                     fpath = Path(dirpath) / fname
                     try:
@@ -775,9 +909,10 @@ class DriveSyncEngine:
 
             summary.ok = summary.errors == 0
             if not summary.message:
-                verb = "Preview" if dry_run else "Sync complete"
+                verb = "Pratinjau" if dry_run else "Sinkronisasi selesai"
+                scope = f" ({len(selected_folders)} folder terpilih)" if selected_folders else ""
                 summary.message = (
-                    f"{verb}: {summary.uploaded} uploaded, {summary.updated_remote} updated, "
-                    f"{summary.downloaded} downloaded, {summary.conflicts} conflicts, {summary.skipped} unchanged."
+                    f"{verb}{scope}: {summary.uploaded} diunggah, {summary.updated_remote} diperbarui, "
+                    f"{summary.downloaded} diunduh, {summary.conflicts} konflik, {summary.skipped} tidak berubah."
                 )
             return summary

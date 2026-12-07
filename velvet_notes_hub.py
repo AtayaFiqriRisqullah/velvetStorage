@@ -198,11 +198,22 @@ class _NoteCard(QFrame):
     def mousePressEvent(self, event) -> None:
         self._press_spring.target = 1.0
         self._ticker.start()
+        self._click_pressed = event.button() == Qt.MouseButton.LeftButton
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
         self._press_spring.target = 0.0
         self._ticker.start()
+        was_pressed = getattr(self, "_click_pressed", False)
+        self._click_pressed = False
+        if (
+            was_pressed
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.rect().contains(event.position().toPoint())
+        ):
+            self.open_clicked.emit(self.summary.note_id)
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
 
     def hideEvent(self, event) -> None:
@@ -248,8 +259,8 @@ class _NoteCard(QFrame):
         p.end()
 
     def mouseDoubleClickEvent(self, event) -> None:
-        self.open_clicked.emit(self.summary.note_id)
-        super().mouseDoubleClickEvent(event)
+        # Single-click already opens the note; absorb double-click to avoid duplicate opens
+        event.accept()
 
 
 class VelvetNotesHubPage(QWidget):

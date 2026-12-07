@@ -263,8 +263,19 @@ class DriveFolderPickerDialog(VelvetFluidDialog):
 # ===========================================================================
 # 2. Google Drive Auto-Sync Control Center
 # ===========================================================================
+def _fmt_backup_size(nbytes: int) -> str:
+    n = max(0, int(nbytes or 0))
+    if n >= 1024 * 1024 * 1024:
+        return f"{n / (1024 ** 3):.2f} GB"
+    if n >= 1024 * 1024:
+        return f"{n / (1024 ** 2):.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{n} B"
+
+
 class DriveSyncDialog(VelvetFluidDialog):
-    """Manage user Google Account sign-in, remote target folder, auto-sync schedule & manual runs."""
+    """Manage user Google Account sign-in, remote target folder, selective local folder backup, auto-sync schedule & manual runs."""
 
     sync_completed = pyqtSignal(object)
 
@@ -276,13 +287,14 @@ class DriveSyncDialog(VelvetFluidDialog):
         ui_scale: float = 1.0,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__("GOOGLE DRIVE AUTO-SYNC", QSize(760, 740), ui_scale, parent, accent_badge="NOT CONNECTED")
+        super().__init__("SINKRONISASI GOOGLE DRIVE", QSize(780, 780), ui_scale, parent, accent_badge="BELUM TERHUBUNG")
         self.settings = settings
         self.db = db
         self.data_dir = Path(data_dir)
         self._relays: list[_SignalRelay] = []
         self._busy = False
         self._cancel_flag = False
+        self._populating_folders = False
         self._build_ui()
         self._refresh_state()
 
@@ -305,22 +317,22 @@ class DriveSyncDialog(VelvetFluidDialog):
         c1 = _card("velvetGoldCard")
         c1_lay = QVBoxLayout(c1)
         c1_lay.setContentsMargins(sp(12, sc), sp(10, sc), sp(12, sc), sp(10, sc))
-        l1 = QLabel("1. GOOGLE ACCOUNT (USER CHOICE)")
+        l1 = QLabel("1. AKUN GOOGLE")
         l1.setObjectName("sectionLabel")
         c1_lay.addWidget(l1)
 
-        self.lbl_account = QLabel("No Google account signed in.")
+        self.lbl_account = QLabel("Belum ada akun Google yang terhubung.")
         self.lbl_creds = QLabel("")
         self.lbl_creds.setObjectName("muted")
         c1_lay.addWidget(self.lbl_account)
         c1_lay.addWidget(self.lbl_creds)
 
         acc_btns = QHBoxLayout()
-        self.btn_pick_creds = VelvetFluidButton("Select credentials.json...", variant="soft", icon="folder", scale=sc)
+        self.btn_pick_creds = VelvetFluidButton("Pilih credentials.json...", variant="soft", icon="folder", scale=sc)
         self.btn_pick_creds.clicked.connect(self._pick_credentials)
-        self.btn_signin = VelvetFluidButton("Sign In / Switch Account", variant="primary", icon="cloud", scale=sc)
+        self.btn_signin = VelvetFluidButton("Masuk / Ganti Akun", variant="primary", icon="cloud", scale=sc)
         self.btn_signin.clicked.connect(self._sign_in_account)
-        self.btn_signout = VelvetFluidButton("Disconnect", variant="danger", scale=sc)
+        self.btn_signout = VelvetFluidButton("Putuskan Akun", variant="danger", scale=sc)
         self.btn_signout.clicked.connect(self._disconnect_account)
         acc_btns.addWidget(self.btn_pick_creds)
         acc_btns.addWidget(self.btn_signin)
@@ -333,78 +345,174 @@ class DriveSyncDialog(VelvetFluidDialog):
         c2 = _card()
         c2_lay = QVBoxLayout(c2)
         c2_lay.setContentsMargins(sp(12, sc), sp(10, sc), sp(12, sc), sp(10, sc))
-        l2 = QLabel("2. TARGET GOOGLE DRIVE FOLDER")
+        l2 = QLabel("2. FOLDER TUJUAN DI GOOGLE DRIVE")
         l2.setObjectName("sectionLabel")
         c2_lay.addWidget(l2)
 
         f_row = QHBoxLayout()
-        self.lbl_folder = QLabel("Not selected yet")
-        self.btn_pick_folder = VelvetFluidButton("Choose Drive Folder...", variant="gold", icon="folder", scale=sc)
+        self.lbl_folder = QLabel("Belum dipilih")
+        self.btn_pick_folder = VelvetFluidButton("Pilih Folder Drive...", variant="gold", icon="folder", scale=sc)
         self.btn_pick_folder.clicked.connect(self._choose_drive_folder)
         f_row.addWidget(self.lbl_folder, 1)
         f_row.addWidget(self.btn_pick_folder)
         c2_lay.addLayout(f_row)
 
-        self.lbl_local_bind = QLabel(f"Local Vault: {self.settings['vault_path'] or '(Select a local folder first)'}")
+        self.lbl_local_bind = QLabel(f"Vault Lokal: {self.settings['vault_path'] or '(Pilih folder lokal terlebih dahulu)'}")
         self.lbl_local_bind.setObjectName("muted")
         c2_lay.addWidget(self.lbl_local_bind)
         lay.addWidget(c2)
 
-        # --- Step 3: Auto-Sync Rules ---
+        # --- Step 3: Selective Local Folder Backup ---
+        c_sel = _card()
+        cs_lay = QVBoxLayout(c_sel)
+        cs_lay.setContentsMargins(sp(12, sc), sp(10, sc), sp(12, sc), sp(10, sc))
+        cs_lay.setSpacing(sp(6, sc))
+        lsel = QLabel("3. PILIH FOLDER LOKAL UNTUK BACKUP KE DRIVE")
+        lsel.setObjectName("sectionLabel")
+        cs_lay.addWidget(lsel)
+
+        saved_folders = list(self.settings["drive_sync_folders"] or [])
+        self.chk_backup_all = VelvetCheckBox("Backup semua folder di Vault (Default — seluruh isi Vault)", scale=sc)
+        self.chk_backup_all.setChecked(len(saved_folders) == 0)
+        self.chk_backup_all.toggled.connect(self._on_backup_all_toggled)
+        cs_lay.addWidget(self.chk_backup_all)
+
+        sel_ctrl = QHBoxLayout()
+        sel_ctrl.setSpacing(sp(6, sc))
+        self.btn_sel_all_folders = VelvetFluidButton("Pilih Semua", variant="soft", scale=sc)
+        self.btn_sel_all_folders.clicked.connect(lambda: self._set_all_folder_checks(True))
+        self.btn_clear_folders = VelvetFluidButton("Kosongkan", variant="soft", scale=sc)
+        self.btn_clear_folders.clicked.connect(lambda: self._set_all_folder_checks(False))
+        self.btn_refresh_folders = VelvetFluidButton("Segarkan Daftar", variant="soft", icon="refresh", scale=sc)
+        self.btn_refresh_folders.clicked.connect(lambda: self._populate_backup_folders(preserve_ui_checks=True))
+        sel_ctrl.addWidget(self.btn_sel_all_folders)
+        sel_ctrl.addWidget(self.btn_clear_folders)
+        sel_ctrl.addWidget(self.btn_refresh_folders)
+        sel_ctrl.addStretch()
+        cs_lay.addLayout(sel_ctrl)
+
+        self.folder_backup_list = QListWidget()
+        self.folder_backup_list.setMinimumHeight(sp(134, sc, 110))
+        self.folder_backup_list.setMaximumHeight(sp(185, sc, 145))
+        self.folder_backup_list.setStyleSheet(
+            """
+            QListWidget {
+                background: #041029;
+                border: 1px solid #14428A;
+                border-radius: 10px;
+                padding: 4px;
+                color: #F0FAFF;
+            }
+            QListWidget::item {
+                padding: 5px 8px;
+                border-radius: 6px;
+            }
+            QListWidget::item:hover {
+                background: #0D2E6B;
+            }
+            QListWidget::item:selected {
+                background: #14428A;
+                color: #77FEFC;
+            }
+            QListWidget::indicator {
+                width: 15px;
+                height: 15px;
+                border: 1.5px solid #2EA9E8;
+                border-radius: 4px;
+                background: #071D4E;
+            }
+            QListWidget::indicator:hover {
+                border-color: #77FEFC;
+            }
+            QListWidget::indicator:checked {
+                background: #16CFFB;
+                border-color: #77FEFC;
+            }
+            QListWidget:disabled {
+                color: #5C83B0;
+                background: #030C20;
+            }
+            QListWidget::indicator:disabled {
+                border-color: #1A3A6E;
+                background: #05122B;
+            }
+            """
+        )
+        self.folder_backup_list.itemChanged.connect(lambda _item: self._update_backup_folder_summary())
+        cs_lay.addWidget(self.folder_backup_list)
+
+        self.lbl_folder_summary = QLabel("")
+        self.lbl_folder_summary.setWordWrap(True)
+        self.lbl_folder_summary.setObjectName("muted")
+        cs_lay.addWidget(self.lbl_folder_summary)
+
+        tip_sel = QLabel(
+            "Tips: Memilih folder induk otomatis mencakup subfolder di dalamnya. "
+            "Folder yang tidak dicentang tetap aman (tidak disentuh & tidak dihapus)."
+        )
+        tip_sel.setWordWrap(True)
+        tip_sel.setObjectName("muted")
+        cs_lay.addWidget(tip_sel)
+        lay.addWidget(c_sel)
+
+        # --- Step 4: Auto-Sync Rules ---
         c3 = _card()
         c3_lay = QFormLayout(c3)
         c3_lay.setContentsMargins(sp(12, sc), sp(10, sc), sp(12, sc), sp(10, sc))
         c3_lay.setSpacing(sp(7, sc))
+        l3 = QLabel("4. ATURAN SINKRONISASI OTOMATIS")
+        l3.setObjectName("sectionLabel")
+        c3_lay.addRow(l3)
 
-        self.chk_auto = VelvetCheckBox("Enable automatic background sync to Google Drive", scale=sc)
+        self.chk_auto = VelvetCheckBox("Aktifkan sinkronisasi latar belakang otomatis ke Google Drive", scale=sc)
         self.chk_auto.setChecked(bool(self.settings["drive_sync_enabled"]))
         c3_lay.addRow(self.chk_auto)
 
         self.cmb_mode = VelvetComboBox()
-        self.cmb_mode.addItem("Two-Way Sync (Conflict-Safe, keeps both copies on collision)", "two_way")
-        self.cmb_mode.addItem("Upload Only (Local -> Google Drive Backup Mirror)", "upload_only")
+        self.cmb_mode.addItem("Dua Arah (Aman dari Konflik — simpan salinan bila bentrok)", "two_way")
+        self.cmb_mode.addItem("Upload Saja (Backup Lokal -> Google Drive)", "upload_only")
         self.cmb_mode.setCurrentIndex(0 if self.settings["drive_sync_mode"] == "two_way" else 1)
-        c3_lay.addRow("Sync Mode:", self.cmb_mode)
+        c3_lay.addRow("Mode Sync:", self.cmb_mode)
 
         self.spin_interval = VelvetSpinBox()
         self.spin_interval.setRange(1, 120)
-        self.spin_interval.setSuffix(" min")
+        self.spin_interval.setSuffix(" menit")
         self.spin_interval.setValue(int(self.settings["drive_sync_interval_min"]))
-        c3_lay.addRow("Auto-Sync Every:", self.spin_interval)
+        c3_lay.addRow("Interval Auto-Sync:", self.spin_interval)
 
         self.spin_max_mb = VelvetSpinBox()
         self.spin_max_mb.setRange(1, 2048)
         self.spin_max_mb.setSuffix(" MB")
         self.spin_max_mb.setValue(int(self.settings["max_sync_file_mb"]))
-        c3_lay.addRow("Max File Size:", self.spin_max_mb)
+        c3_lay.addRow("Maks Ukuran File:", self.spin_max_mb)
 
         self.edit_ignore = QLineEdit(", ".join(self.settings["ignore_patterns"]))
-        self.edit_ignore.setToolTip("Comma-separated glob patterns skipped from indexing and Drive sync (e.g. *.exe, ~$*, .git)")
-        c3_lay.addRow("Ignore Patterns:", self.edit_ignore)
+        self.edit_ignore.setToolTip("Pola file yang diabaikan saat indexing & sync Drive (pisahkan koma, mis. *.exe, ~$*, .git)")
+        c3_lay.addRow("Pola Abaikan:", self.edit_ignore)
         lay.addWidget(c3)
 
-        # --- Step 4: Actions, Progress & Log ---
+        # --- Step 5: Actions, Progress & Log ---
         c4 = _card()
         c4_lay = QVBoxLayout(c4)
         c4_lay.setContentsMargins(sp(12, sc), sp(10, sc), sp(12, sc), sp(10, sc))
-        l4 = QLabel("3. SYNC CONTROL & ACTIVITY LOG")
+        l4 = QLabel("5. KONTROL SINKRONISASI & LOG AKTIVITAS")
         l4.setObjectName("sectionLabel")
         c4_lay.addWidget(l4)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.lbl_sync_msg = QLabel("Ready.")
+        self.lbl_sync_msg = QLabel("Siap.")
         self.lbl_sync_msg.setObjectName("muted")
         c4_lay.addWidget(self.progress)
         c4_lay.addWidget(self.lbl_sync_msg)
 
         act_row = QHBoxLayout()
-        self.btn_dry = VelvetFluidButton("Preview Changes (Dry Run)", variant="soft", scale=sc)
+        self.btn_dry = VelvetFluidButton("Pratinjau Perubahan (Dry Run)", variant="soft", scale=sc)
         self.btn_dry.clicked.connect(lambda: self._run_sync(dry_run=True))
-        self.btn_sync_now = VelvetFluidButton("Sync Now", variant="primary", icon="refresh", scale=sc)
+        self.btn_sync_now = VelvetFluidButton("Sync Sekarang", variant="primary", icon="refresh", scale=sc)
         self.btn_sync_now.clicked.connect(lambda: self._run_sync(dry_run=False))
-        self.btn_cancel_sync = VelvetFluidButton("Stop", variant="danger", scale=sc)
+        self.btn_cancel_sync = VelvetFluidButton("Hentikan", variant="danger", scale=sc)
         self.btn_cancel_sync.setEnabled(False)
         self.btn_cancel_sync.clicked.connect(self._cancel_sync)
         act_row.addWidget(self.btn_dry)
@@ -423,49 +531,174 @@ class DriveSyncDialog(VelvetFluidDialog):
         self.body.addWidget(scroll, 1)
 
         foot = QHBoxLayout()
-        btn_guide = VelvetFluidButton("OAuth Setup Guide", variant="soft", scale=sc)
+        btn_guide = VelvetFluidButton("Panduan OAuth", variant="soft", scale=sc)
         btn_guide.clicked.connect(self._show_setup_guide)
-        btn_save = VelvetFluidButton("Save & Close", variant="gold", icon="check", scale=sc)
+        btn_save = VelvetFluidButton("Simpan & Tutup", variant="gold", icon="check", scale=sc)
         btn_save.clicked.connect(self._save_and_close)
         foot.addWidget(btn_guide)
         foot.addStretch()
         foot.addWidget(btn_save)
         self.body.addLayout(foot)
 
+        self._populate_backup_folders(preserve_ui_checks=False)
+        self._on_backup_all_toggled(self.chk_backup_all.isChecked())
+
+    def _populate_backup_folders(self, *, preserve_ui_checks: bool = False) -> None:
+        if preserve_ui_checks:
+            checked_set = set(self._checked_folder_rels())
+        else:
+            checked_set = set(self.settings["drive_sync_folders"] or [])
+
+        self._populating_folders = True
+        try:
+            self.folder_backup_list.clear()
+            vault = str(self.settings["vault_path"] or "").strip()
+            patterns = [p.strip() for p in self.edit_ignore.text().split(",") if p.strip()]
+            entries: list[dict] = []
+            if vault and Path(vault).is_dir():
+                entries = drive_sync.list_local_backup_folders(Path(vault), ignore_patterns=patterns)
+
+            seen_rels: set[str] = set()
+            for entry in entries:
+                rel = str(entry["rel"])
+                seen_rels.add(rel)
+                fcount = int(entry["file_count"])
+                sz_txt = _fmt_backup_size(int(entry["size_bytes"]))
+                if entry.get("is_root"):
+                    label = f"📄 File di Root Vault  ({fcount} file · {sz_txt})"
+                elif int(entry["depth"]) > 0:
+                    label = f"    ↳ 📂 {rel}  ({fcount} file · {sz_txt})"
+                else:
+                    label = f"📁 {rel}  ({fcount} file · {sz_txt})"
+                item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, rel)
+                item.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                    | Qt.ItemFlag.ItemIsUserCheckable
+                )
+                is_checked = (rel in checked_set) if checked_set else False
+                item.setCheckState(Qt.CheckState.Checked if is_checked else Qt.CheckState.Unchecked)
+                self.folder_backup_list.addItem(item)
+
+            # Preserve any previously saved folder paths not yet present locally (e.g. Drive-only)
+            for rel in sorted(checked_set):
+                if rel in seen_rels:
+                    continue
+                label = (
+                    "📄 File di Root Vault  (hanya di Drive)"
+                    if rel == drive_sync.ROOT_FILES_TOKEN
+                    else f"☁ {rel}  (belum ada di lokal / hanya di Drive)"
+                )
+                item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, rel)
+                item.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                    | Qt.ItemFlag.ItemIsUserCheckable
+                )
+                item.setCheckState(Qt.CheckState.Checked)
+                self.folder_backup_list.addItem(item)
+
+            if self.folder_backup_list.count() == 0:
+                empty_item = QListWidgetItem(
+                    "(Belum ada subfolder ditemukan di Vault lokal)"
+                    if (vault and Path(vault).is_dir())
+                    else "(Pilih folder Vault lokal terlebih dahulu untuk memilih folder backup)"
+                )
+                empty_item.setFlags(Qt.ItemFlag.NoItemFlags)
+                self.folder_backup_list.addItem(empty_item)
+        finally:
+            self._populating_folders = False
+        self._update_backup_folder_summary()
+
+    def _checked_folder_rels(self) -> list[str]:
+        rels: list[str] = []
+        for i in range(self.folder_backup_list.count()):
+            item = self.folder_backup_list.item(i)
+            if item is None:
+                continue
+            rel = item.data(Qt.ItemDataRole.UserRole)
+            if rel and item.checkState() == Qt.CheckState.Checked:
+                rels.append(str(rel))
+        return rels
+
+    def _set_all_folder_checks(self, checked: bool) -> None:
+        self._populating_folders = True
+        try:
+            state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            for i in range(self.folder_backup_list.count()):
+                item = self.folder_backup_list.item(i)
+                if item is not None and item.data(Qt.ItemDataRole.UserRole):
+                    item.setCheckState(state)
+        finally:
+            self._populating_folders = False
+        self._update_backup_folder_summary()
+
+    def _on_backup_all_toggled(self, backup_all: bool) -> None:
+        selective = not bool(backup_all)
+        self.folder_backup_list.setEnabled(selective)
+        self.btn_sel_all_folders.setEnabled(selective)
+        self.btn_clear_folders.setEnabled(selective)
+        self._update_backup_folder_summary()
+
+    def _update_backup_folder_summary(self) -> None:
+        if self._populating_folders:
+            return
+        if self.chk_backup_all.isChecked():
+            self.lbl_folder_summary.setText("Mode: Semua folder di Vault disinkronkan (folder baru ikut otomatis).")
+            self.lbl_folder_summary.setStyleSheet("")
+            return
+        chosen = self._checked_folder_rels()
+        if not chosen:
+            self.lbl_folder_summary.setText(
+                "⚠ Belum ada folder dicentang — centang minimal 1 folder atau aktifkan 'Backup semua folder'."
+            )
+            self.lbl_folder_summary.setStyleSheet("color: #FFB454; font-weight: 700;")
+        else:
+            preview = ", ".join(
+                "Root Vault" if r == drive_sync.ROOT_FILES_TOKEN else r
+                for r in chosen[:4]
+            )
+            if len(chosen) > 4:
+                preview += f", +{len(chosen) - 4} lainnya"
+            self.lbl_folder_summary.setText(f"Mode Selektif ({len(chosen)} folder dipilih): {preview}")
+            self.lbl_folder_summary.setStyleSheet("color: #77FEFC; font-weight: 700;")
+
     def _refresh_state(self) -> None:
         creds_path = drive_sync.resolve_credentials_path(
             self.data_dir, self.settings["drive_credentials_path"]
         )
         if creds_path:
-            self.lbl_creds.setText(f"OAuth client ready: {creds_path.name}")
+            self.lbl_creds.setText(f"OAuth client siap: {creds_path.name}")
         else:
-            self.lbl_creds.setText("OAuth credentials.json missing — click 'Select credentials.json...' or view Setup Guide.")
+            self.lbl_creds.setText("File credentials.json belum ada — klik 'Pilih credentials.json...' atau buka Panduan OAuth.")
 
         email = self.settings["drive_account_email"]
         name = self.settings["drive_account_name"]
         has_token = self._token_path().is_file()
         if self.header_badge is not None:
             if email and has_token:
-                self.header_badge.setText("CONNECTED")
+                self.header_badge.setText("TERHUBUNG")
                 self.header_badge.setObjectName("badgeMint")
             else:
-                self.header_badge.setText("NOT CONNECTED")
+                self.header_badge.setText("BELUM TERHUBUNG")
                 self.header_badge.setObjectName("badgeGold")
             self.header_badge.style().unpolish(self.header_badge)
             self.header_badge.style().polish(self.header_badge)
 
         if email and has_token:
-            self.lbl_account.setText(f"Signed in as: {name or 'Google User'} <{email}>")
+            self.lbl_account.setText(f"Terhubung sebagai: {name or 'Pengguna Google'} <{email}>")
             self.btn_signout.setEnabled(True)
             self.btn_pick_folder.setEnabled(True)
         else:
-            self.lbl_account.setText("Not signed in. Click 'Sign In / Switch Account' to choose your Google account.")
+            self.lbl_account.setText("Belum masuk. Klik 'Masuk / Ganti Akun' untuk memilih akun Google.")
             self.btn_signout.setEnabled(False)
             self.btn_pick_folder.setEnabled(False)
 
         fname = self.settings["drive_folder_name"]
         fid = self.settings["drive_folder_id"]
-        self.lbl_folder.setText(f"{fname}  (ID: {fid[:14]}...)" if fid else "No Drive folder selected yet.")
+        self.lbl_folder.setText(f"{fname}  (ID: {fid[:14]}...)" if fid else "Belum ada folder Drive yang dipilih.")
         self._reload_logs()
 
     def _reload_logs(self) -> None:
@@ -474,11 +707,11 @@ class DriveSyncDialog(VelvetFluidDialog):
             f"[{r['ts']}] [{r['level'].upper()}] {r['action']} {r['rel_path']} — {r['message']}"
             for r in logs
         ]
-        self.log_box.setPlainText("\n".join(lines) if lines else "No sync events yet.")
+        self.log_box.setPlainText("\n".join(lines) if lines else "Belum ada riwayat sinkronisasi.")
 
     def _pick_credentials(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select Google OAuth Desktop credentials.json", "", "JSON Files (*.json)"
+            self, "Pilih Google OAuth Desktop credentials.json", "", "File JSON (*.json)"
         )
         if not path:
             return
@@ -486,29 +719,29 @@ class DriveSyncDialog(VelvetFluidDialog):
         try:
             raw = json.loads(src.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or ("installed" not in raw and "web" not in raw):
-                self.notify("Selected JSON is not a Google OAuth Desktop file.", tone="warn")
+                self.notify("File JSON yang dipilih bukan Google OAuth Desktop.", tone="warn")
                 return
             dest = self.data_dir / "credentials.json"
             shutil.copy2(src, dest)
             self.settings.set(drive_credentials_path=str(dest))
             self._refresh_state()
-            self.notify("OAuth credentials.json imported!", tone="ok")
+            self.notify("OAuth credentials.json berhasil diimpor!", tone="ok")
         except Exception as exc:
-            self.notify(f"Import failed: {exc}", tone="err")
+            self.notify(f"Gagal impor credentials.json: {exc}", tone="err")
 
     def _sign_in_account(self) -> None:
         if not drive_sync.drive_libs_available():
-            QMessageBox.warning(self, "Missing Google Libraries", f"Run:\n{drive_sync.PIP_HINT}")
+            QMessageBox.warning(self, "Library Google Belum Terpasang", f"Jalankan:\n{drive_sync.PIP_HINT}")
             return
         creds_path = drive_sync.resolve_credentials_path(
             self.data_dir, self.settings["drive_credentials_path"]
         )
         if not creds_path:
-            self.notify("Select credentials.json first (or open OAuth Setup Guide).", tone="warn")
+            self.notify("Pilih credentials.json terlebih dahulu (atau buka Panduan OAuth).", tone="warn")
             return
 
         self.btn_signin.setEnabled(False)
-        self.lbl_sync_msg.setText("Opening browser so you can choose your Google Account...")
+        self.lbl_sync_msg.setText("Membuka browser untuk memilih Akun Google...")
 
         def _auth_job():
             creds = drive_sync.authenticate_interactive(creds_path, self._token_path())
@@ -518,16 +751,16 @@ class DriveSyncDialog(VelvetFluidDialog):
         def _done(info, err) -> None:
             self.btn_signin.setEnabled(True)
             if err or not info:
-                self.lbl_sync_msg.setText(f"Sign-in failed: {err}")
-                self.notify(f"Sign-in failed: {err}", tone="err")
+                self.lbl_sync_msg.setText(f"Gagal masuk: {err}")
+                self.notify(f"Gagal masuk: {err}", tone="err")
                 return
             prev_email = self.settings["drive_account_email"]
             if prev_email and prev_email.lower() != info.email.lower():
                 self.db.clear_drive_states()
                 self.settings.set(drive_folder_id="", drive_folder_name="")
             self.settings.set(drive_account_email=info.email, drive_account_name=info.display_name)
-            self.lbl_sync_msg.setText(f"Signed in as {info.email}. Now pick a target Drive folder!")
-            self.notify(f"Connected as {info.email}", tone="ok")
+            self.lbl_sync_msg.setText(f"Masuk sebagai {info.email}. Sekarang pilih folder Drive tujuan!")
+            self.notify(f"Terhubung sebagai {info.email}", tone="ok")
             self._refresh_state()
 
         _run_bg(self, _auth_job, _done, self._relays)
@@ -544,24 +777,24 @@ class DriveSyncDialog(VelvetFluidDialog):
         )
         self.chk_auto.setChecked(False)
         self._refresh_state()
-        self.lbl_sync_msg.setText("Google account disconnected.")
-        self.notify("Google account disconnected.", tone="warn")
+        self.lbl_sync_msg.setText("Akun Google diputuskan.")
+        self.notify("Akun Google diputuskan.", tone="warn")
 
     def _choose_drive_folder(self) -> None:
         self.btn_pick_folder.setEnabled(False)
-        self.lbl_sync_msg.setText("Connecting to Google Drive...")
+        self.lbl_sync_msg.setText("Menghubungkan ke Google Drive...")
 
         def _connect():
             creds = drive_sync.load_saved_credentials(self._token_path())
             if not creds:
-                raise drive_sync.DriveAuthError("Please sign in to your Google account first.")
+                raise drive_sync.DriveAuthError("Silakan masuk ke akun Google terlebih dahulu.")
             return drive_sync.build_drive_service(creds)
 
         def _done(service, err: str) -> None:
             self.btn_pick_folder.setEnabled(True)
             if err or not service:
-                self.lbl_sync_msg.setText(err or "Sign-in required.")
-                self.notify(err or "Sign in required.", tone="warn")
+                self.lbl_sync_msg.setText(err or "Perlu login akun Google.")
+                self.notify(err or "Perlu login akun Google.", tone="warn")
                 return
             picker = DriveFolderPickerDialog(service, self.ui_scale, self)
             if picker.exec() == QDialog.DialogCode.Accepted and picker.selected_folder_id:
@@ -572,11 +805,21 @@ class DriveSyncDialog(VelvetFluidDialog):
                     drive_folder_name=picker.selected_folder_path,
                 )
                 self._refresh_state()
-                self.notify(f"Bound Drive folder: {picker.selected_folder_path}", tone="gold")
+                self.notify(f"Folder Drive terhubung: {picker.selected_folder_path}", tone="gold")
 
         _run_bg(self, _connect, _done, self._relays)
 
-    def _save_form_to_settings(self) -> None:
+    def _save_form_to_settings(self) -> bool:
+        selected_folders: list[str] = []
+        if not self.chk_backup_all.isChecked():
+            selected_folders = self._checked_folder_rels()
+            if not selected_folders:
+                self.notify(
+                    "Pilih minimal 1 folder untuk backup, atau centang 'Backup semua folder di Vault'.",
+                    tone="warn",
+                )
+                return False
+
         patterns = [p.strip() for p in self.edit_ignore.text().split(",") if p.strip()]
         self.settings.set(
             drive_sync_enabled=self.chk_auto.isChecked(),
@@ -584,22 +827,25 @@ class DriveSyncDialog(VelvetFluidDialog):
             drive_sync_interval_min=int(self.spin_interval.value()),
             max_sync_file_mb=int(self.spin_max_mb.value()),
             ignore_patterns=patterns,
+            drive_sync_folders=selected_folders,
         )
+        return True
 
     def _run_sync(self, dry_run: bool = False) -> None:
         if self._busy:
             return
-        self._save_form_to_settings()
+        if not self._save_form_to_settings():
+            return
         vault = self.settings["vault_path"]
         fid = self.settings["drive_folder_id"]
         if not vault or not Path(vault).is_dir():
-            self.notify("Open a local vault folder (e.g. D:\\Kuliah) first.", tone="warn")
+            self.notify("Buka folder Vault lokal (mis. D:\\Kuliah) terlebih dahulu.", tone="warn")
             return
         if not fid:
-            self.notify("Choose a target Google Drive folder first.", tone="warn")
+            self.notify("Pilih folder tujuan Google Drive terlebih dahulu.", tone="warn")
             return
         if not self._token_path().is_file():
-            self.notify("Sign in to your Google account first.", tone="warn")
+            self.notify("Masuk ke akun Google terlebih dahulu.", tone="warn")
             return
 
         self._busy = True
@@ -608,7 +854,7 @@ class DriveSyncDialog(VelvetFluidDialog):
         self.btn_sync_now.setEnabled(False)
         self.btn_cancel_sync.setEnabled(True)
         self.progress.setValue(0)
-        self.lbl_sync_msg.setText("Connecting to Google Drive and scanning files...")
+        self.lbl_sync_msg.setText("Menghubungkan ke Google Drive & memindai file...")
 
         relay = _SignalRelay(self)
         self._relays.append(relay)
@@ -625,12 +871,13 @@ class DriveSyncDialog(VelvetFluidDialog):
         mode = self.settings["drive_sync_mode"]
         patterns = list(self.settings["ignore_patterns"])
         max_mb = int(self.settings["max_sync_file_mb"])
+        selected_folders = list(self.settings["drive_sync_folders"] or [])
 
         def _worker() -> None:
             try:
                 creds = drive_sync.load_saved_credentials(token_p)
                 if not creds:
-                    _safe_emit(relay.done, None, "Google sign-in expired. Click 'Sign In / Switch Account' again.")
+                    _safe_emit(relay.done, None, "Sesi Google habis. Klik 'Masuk / Ganti Akun' lagi.")
                     return
                 svc = drive_sync.build_drive_service(creds)
                 engine = drive_sync.DriveSyncEngine(svc, self.db)
@@ -641,6 +888,7 @@ class DriveSyncDialog(VelvetFluidDialog):
                     ignore_patterns=patterns,
                     max_file_mb=max_mb,
                     dry_run=dry_run,
+                    selected_folders=selected_folders,
                     cancel_check=lambda: self._cancel_flag,
                     progress_cb=lambda cur, tot, rel: _safe_emit(relay.progress, cur, tot, rel),
                 )
@@ -661,16 +909,16 @@ class DriveSyncDialog(VelvetFluidDialog):
         self.btn_cancel_sync.setEnabled(False)
         self.progress.setValue(100 if (res and res.ok) else 0)
         if err or not res:
-            self.lbl_sync_msg.setText(f"Sync error: {err}")
-            self.notify(f"Sync error: {err}", tone="err")
+            self.lbl_sync_msg.setText(f"Gagal sinkronisasi: {err}")
+            self.notify(f"Gagal sinkronisasi: {err}", tone="err")
             return
         self.lbl_sync_msg.setText(res.message)
         self._reload_logs()
         if res.dry_run and res.planned:
             preview = "\n".join(f"• [{a.action}] {a.rel_path} ({a.reason})" for a in res.planned[:25])
             if len(res.planned) > 25:
-                preview += f"\n... and {len(res.planned) - 25} more."
-            QMessageBox.information(self, "Dry-Run Sync Preview", f"{res.message}\n\n{preview}")
+                preview += f"\n... dan {len(res.planned) - 25} lainnya."
+            QMessageBox.information(self, "Pratinjau Sinkronisasi (Dry Run)", f"{res.message}\n\n{preview}")
         else:
             if res.ok:
                 audio_manager.play_sfx("sync_done")
@@ -679,7 +927,7 @@ class DriveSyncDialog(VelvetFluidDialog):
 
     def _cancel_sync(self) -> None:
         self._cancel_flag = True
-        self.lbl_sync_msg.setText("Stopping sync safely...")
+        self.lbl_sync_msg.setText("Menghentikan sinkronisasi dengan aman...")
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._cancel_flag = True
@@ -688,16 +936,17 @@ class DriveSyncDialog(VelvetFluidDialog):
     def _show_setup_guide(self) -> None:
         QMessageBox.information(
             self,
-            "Google Drive OAuth Setup (Once Only)",
-            "1. Open https://console.cloud.google.com and create a project (e.g. 'Velvet Storage').\n"
-            "2. APIs & Services > Library > search 'Google Drive API' > Enable.\n"
-            "3. Google Auth Platform > Branding & Audience (External) > add your Gmail under Test Users.\n"
+            "Panduan Setup Google Drive OAuth (Sekali Saja)",
+            "1. Buka https://console.cloud.google.com dan buat project (mis. 'Velvet Storage').\n"
+            "2. APIs & Services > Library > cari 'Google Drive API' > Enable.\n"
+            "3. Google Auth Platform > Branding & Audience (External) > tambahkan Gmail kamu di Test Users.\n"
             "4. Clients > Create Client > Application Type: Desktop app > Download JSON.\n"
-            "5. Click 'Select credentials.json...' here, then 'Sign In / Switch Account' to pick your Google account!",
+            "5. Klik 'Pilih credentials.json...' di sini, lalu klik 'Masuk / Ganti Akun' untuk memilih akun Google!",
         )
 
     def _save_and_close(self) -> None:
-        self._save_form_to_settings()
+        if not self._save_form_to_settings():
+            return
         self.accept()
 
 

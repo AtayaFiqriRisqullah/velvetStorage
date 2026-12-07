@@ -13,6 +13,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
@@ -86,8 +89,10 @@ import androidx.compose.ui.unit.sp
 import com.velvetstorage.notes.BrowserLoginState
 import com.velvetstorage.notes.VelvetNotesApplication
 import com.velvetstorage.notes.data.drive.DriveFolderItem
+import com.velvetstorage.notes.data.drive.DriveSyncManager
 import com.velvetstorage.notes.data.drive.DriveSyncWorker
 import com.velvetstorage.notes.data.drive.TokenFetchResult
+import com.velvetstorage.notes.data.model.AcademicFolderHelper
 import com.velvetstorage.notes.data.model.PaperColor
 import com.velvetstorage.notes.data.model.PaperTemplate
 import com.velvetstorage.notes.engine.StylusShortcutAction
@@ -108,7 +113,7 @@ data class StylusKeyTestInfo(
     val timestampMs: Long,
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     latestKeyTest: StylusKeyTestInfo? = null,
@@ -122,6 +127,7 @@ fun SettingsScreen(
     val isBrowserLoggingIn = browserLoginState is BrowserLoginState.WaitingForBrowser ||
         browserLoginState is BrowserLoginState.ExchangingToken
     val syncLogs by app.noteRepository.observeSyncLogs().collectAsState(initial = emptyList())
+    val allNotes by app.noteRepository.observeAllNotes().collectAsState(initial = emptyList())
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -129,6 +135,31 @@ fun SettingsScreen(
     var showOAuthClientDialog by remember { mutableStateOf(false) }
     var showManualTokenDialog by remember { mutableStateOf(false) }
     var showManualCallbackDialog by remember { mutableStateOf(false) }
+    var remoteBackupFolders by remember { mutableStateOf<List<String>>(emptyList()) }
+    var loadingRemoteFolders by remember { mutableStateOf(false) }
+
+    val availableBackupFolders = remember(allNotes, remoteBackupFolders, settings.selectedSyncFolders) {
+        val found = linkedSetOf<String>()
+        for (n in allNotes) {
+            val norm = AcademicFolderHelper.normalizeRelPath(n.linkedPdfRelPath)
+            val parent = AcademicFolderHelper.parentDirOf(norm)
+            if (parent.isBlank() || parent == AcademicFolderHelper.VELVET_HIDDEN_DIR || parent.startsWith(".velvet/")) {
+                continue
+            }
+            val parts = parent.split("/").filter { it.isNotBlank() }
+            if (parts.isNotEmpty()) {
+                found.add(parts[0])
+                if (parts.size >= 2) {
+                    found.add("${parts[0]}/${parts[1]}")
+                }
+            }
+        }
+        remoteBackupFolders.forEach { if (it.isNotBlank() && it != ".velvet") found.add(it) }
+        settings.selectedSyncFolders.forEach {
+            if (it.isNotBlank() && it != DriveSyncManager.ROOT_FILES_TOKEN) found.add(it)
+        }
+        found.sortedWith(compareBy({ it.substringBefore('/').lowercase() }, { it.count { ch -> ch == '/' } }, { it.lowercase() }))
+    }
 
     LaunchedEffect(browserLoginState) {
         when (val state = browserLoginState) {
@@ -675,6 +706,107 @@ fun SettingsScreen(
                         }
                     },
                 )
+
+                HorizontalDivider(color = VelvetColors.BorderSubtle)
+
+                // Selective Folder Backup Picker (Semua Folder vs folder tertentu)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Folder yang Di-backup ke Drive",
+                        color = VelvetColors.P3RAqua,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                    )
+                    if (settings.isDriveConfigured) {
+                        TextButton(
+                            enabled = !loadingRemoteFolders,
+                            onClick = {
+                                scope.launch {
+                                    loadingRemoteFolders = true
+                                    val fetched = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            app.createDriveClient()
+                                                .listFolders(settings.driveFolderId)
+                                                .map { it.name.trim() }
+                                                .filter { it.isNotBlank() && it != ".velvet" }
+                                        }.getOrNull()
+                                    }
+                                    loadingRemoteFolders = false
+                                    if (fetched != null) {
+                                        remoteBackupFolders = fetched
+                                        snackbarHostState.showSnackbar("Ditemukan ${fetched.size} folder di Google Drive.")
+                                    } else {
+                                        snackbarHostState.showSnackbar("Gagal memuat daftar folder dari Drive.")
+                                    }
+                                }
+                            },
+                        ) {
+                            if (loadingRemoteFolders) {
+                                CircularProgressIndicator(
+                                    color = VelvetColors.P3RCyan,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            } else {
+                                Icon(Icons.Default.Refresh, null, tint = VelvetColors.P3RCyan, modifier = Modifier.size(15.dp))
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Text("Muat dari Drive", color = VelvetColors.P3RCyan, fontSize = 11.5.sp)
+                        }
+                    }
+                }
+
+                Text(
+                    text = if (settings.selectedSyncFolders.isEmpty()) {
+                        "Mode: Semua folder disinkronkan otomatis (Default)."
+                    } else {
+                        "Mode Selektif (${settings.selectedSyncFolders.size} folder terpilih): hanya folder dicentang yang di-backup, folder lain tetap aman."
+                    },
+                    color = if (settings.selectedSyncFolders.isEmpty()) VelvetColors.TextSecondary else VelvetColors.P3RIce,
+                    fontSize = 11.5.sp,
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    FilterChip(
+                        selected = settings.selectedSyncFolders.isEmpty(),
+                        onClick = {
+                            app.settingsStore.update { it.copy(selectedSyncFolders = emptySet()) }
+                        },
+                        label = { Text("Semua Folder", fontSize = 11.5.sp, fontWeight = FontWeight.Bold) },
+                    )
+                    availableBackupFolders.forEach { folder ->
+                        val isChosen = folder in settings.selectedSyncFolders
+                        FilterChip(
+                            selected = isChosen,
+                            onClick = {
+                                app.settingsStore.update { cur ->
+                                    val next = if (folder in cur.selectedSyncFolders) {
+                                        cur.selectedSyncFolders - folder
+                                    } else {
+                                        cur.selectedSyncFolders + folder
+                                    }
+                                    cur.copy(selectedSyncFolders = next)
+                                }
+                            },
+                            label = { Text(folder, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        )
+                    }
+                }
+                if (availableBackupFolders.isEmpty()) {
+                    Text(
+                        text = "Belum ada subfolder terdeteksi. Buat catatan atau ketuk 'Muat dari Drive' untuk memilih folder spesifik.",
+                        color = VelvetColors.TextMuted,
+                        fontSize = 11.sp,
+                    )
+                }
 
                 Button(
                     onClick = {

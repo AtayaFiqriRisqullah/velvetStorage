@@ -520,6 +520,91 @@ class VelvetCoreTests(unittest.TestCase):
         self.assertEqual(len(conflict_copies), 1)
         self.assertIn("Remote edited", conflict_copies[0].read_text(encoding="utf-8"))
 
+    def test_selective_folder_backup_filtering_and_drive_sync_dialog(self) -> None:
+        # 1. Pure path matcher & local folder discovery
+        self.assertTrue(drive_sync.is_rel_path_in_selected_folders("Semester_3/JarKom/a.pdf", []))
+        self.assertTrue(drive_sync.is_rel_path_in_selected_folders("Semester_3/JarKom/a.pdf", ["Semester_3"]))
+        self.assertTrue(drive_sync.is_rel_path_in_selected_folders("Semester_3/JarKom/a.pdf", ["Semester_3/JarKom"]))
+        self.assertFalse(drive_sync.is_rel_path_in_selected_folders("Semester_1/Pancasila/a.pdf", ["Semester_3"]))
+        self.assertTrue(drive_sync.is_rel_path_in_selected_folders(".velvet/strokes/abc.vnote.json", ["Semester_3"]))
+        self.assertTrue(drive_sync.is_rel_path_in_selected_folders("README.md", [drive_sync.ROOT_FILES_TOKEN]))
+        self.assertFalse(drive_sync.is_rel_path_in_selected_folders("README.md", ["Semester_3"]))
+
+        # Create two distinct top-level course folders + a hidden .velvet file + a root file
+        (self.vault / "Backup_Dipilih").mkdir(exist_ok=True)
+        (self.vault / "Backup_Dipilih" / "Catatan_Penting.md").write_text("# Penting\n", encoding="utf-8")
+        (self.vault / "Arsip_Lokal_Saja").mkdir(exist_ok=True)
+        (self.vault / "Arsip_Lokal_Saja" / "Rahasia_Lokal.md").write_text("# Jangan sync\n", encoding="utf-8")
+        (self.vault / ".velvet" / "strokes").mkdir(parents=True, exist_ok=True)
+        (self.vault / ".velvet" / "index.json").write_text('{"version":1,"notes":[]}', encoding="utf-8")
+
+        entries = drive_sync.list_local_backup_folders(self.vault)
+        rels = [e["rel"] for e in entries]
+        self.assertIn("Backup_Dipilih", rels)
+        self.assertIn("Arsip_Lokal_Saja", rels)
+        self.assertFalse(any(r.startswith(".velvet") for r in rels))
+
+        # 2. Selective two-way DriveSyncEngine.sync uploads & downloads ONLY chosen folders (never deletes unselected)
+        svc = _FakeDriveService()
+        target_id = drive_sync.create_drive_folder(svc, "Velvet Selective Backup", "root").id
+        f_dipilih = drive_sync.create_drive_folder(svc, "Backup_Dipilih", target_id).id
+        f_lain = drive_sync.create_drive_folder(svc, "Folder_Drive_Lain", target_id).id
+        svc.add_file("Dari_Android.md", f_dipilih, b"# Dari Android\n")
+        svc.add_file("Tidak_Diunduh.md", f_lain, b"# Jangan diunduh\n")
+
+        engine = drive_sync.DriveSyncEngine(svc, self.db)
+        res = engine.sync(
+            self.vault,
+            target_id,
+            mode="two_way",
+            dry_run=False,
+            selected_folders=["Backup_Dipilih"],
+        )
+        self.assertTrue(res.ok, res.message)
+        self.assertIn("1 folder terpilih", res.message)
+
+        uploaded_names = {it["name"] for it in svc.items.values() if it["mimeType"] != drive_sync.FOLDER_MIME}
+        self.assertIn("Catatan_Penting.md", uploaded_names)
+        self.assertIn("index.json", uploaded_names)  # `.velvet/` preserved for synced notes
+        self.assertNotIn("Rahasia_Lokal.md", uploaded_names)
+        self.assertTrue((self.vault / "Backup_Dipilih" / "Dari_Android.md").is_file())
+        self.assertFalse((self.vault / "Folder_Drive_Lain" / "Tidak_Diunduh.md").exists())
+        # Unselected local folder was never touched or deleted
+        self.assertTrue((self.vault / "Arsip_Lokal_Saja" / "Rahasia_Lokal.md").is_file())
+
+        # 3. Offscreen DriveSyncDialog selective folder checklist persistence & empty-selection guard
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QApplication
+        from settings_store import SettingsStore
+        from ui_dialogs import DriveSyncDialog
+
+        app = QApplication.instance() or QApplication([])
+        st = SettingsStore(self.base / "settings_drive_sel.json")
+        st.set(vault_path=str(self.vault))
+        dlg = DriveSyncDialog(st, self.db, self.base / "data_drive_sel", ui_scale=1.0)
+        dlg.show()
+        app.processEvents()
+
+        # Default: Backup All checked, checklist disabled
+        self.assertTrue(dlg.chk_backup_all.isChecked())
+        self.assertFalse(dlg.folder_backup_list.isEnabled())
+
+        # Switch to selective mode with 0 folders checked -> must reject save cleanly
+        dlg.chk_backup_all.setChecked(False)
+        self.assertTrue(dlg.folder_backup_list.isEnabled())
+        self.assertFalse(dlg._save_form_to_settings())
+
+        # Check "Backup_Dipilih" -> saves cleanly into SettingsStore
+        for i in range(dlg.folder_backup_list.count()):
+            it = dlg.folder_backup_list.item(i)
+            if it and it.data(Qt.ItemDataRole.UserRole) == "Backup_Dipilih":
+                it.setCheckState(Qt.CheckState.Checked)
+        self.assertTrue(dlg._save_form_to_settings())
+        self.assertEqual(st["drive_sync_folders"], ["Backup_Dipilih"])
+        dlg.close()
+        app.processEvents()
+
     def test_morgana_bridge_schema_compatibility_and_loopback_api(self) -> None:
         # Prepare a mock Morgana Companion data folder
         morgana_dir = self.base / "Morgana-Companion"

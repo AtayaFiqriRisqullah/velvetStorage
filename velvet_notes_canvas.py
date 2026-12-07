@@ -74,6 +74,7 @@ class HandwritingCanvasWidget(QWidget):
     wheel_brush_size_delta = pyqtSignal(int)           # +1 / -1 step
     toggle_pen_eraser_requested = pyqtSignal()         # stylus Pen/Erase toggle
     auto_shape_snapped = pyqtSignal(object)            # RecognizedShapeType
+    canvas_interaction_started = pyqtSignal()          # emitted on pointer down / pan start to auto-dismiss popovers
 
     HOLD_TO_SNAP_MS = 400
 
@@ -781,6 +782,7 @@ class HandwritingCanvasWidget(QWidget):
 
     # ----------------------------------------------------------- pan helpers
     def _start_pan(self, screen_pos: QPointF) -> None:
+        self.canvas_interaction_started.emit()
         self._cancel_camera_motion()
         self._is_panning = True
         self._last_pan_screen = screen_pos
@@ -1036,6 +1038,7 @@ class HandwritingCanvasWidget(QWidget):
         *,
         is_pan_override: bool,
     ) -> None:
+        self.canvas_interaction_started.emit()
         if is_pan_override or self._tool_state.interaction_mode == CanvasInteractionMode.HAND_PAN:
             self._start_pan(screen_pos)
             return

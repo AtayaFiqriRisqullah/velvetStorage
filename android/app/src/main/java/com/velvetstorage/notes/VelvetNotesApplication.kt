@@ -298,7 +298,7 @@ class VelvetNotesApplication : Application() {
                     store = RoomNoteSyncStore(database.noteDao()),
                     driveClient = createDriveClient(),
                 )
-                val summary = manager.sync(s.driveFolderId)
+                val summary = manager.sync(s.driveFolderId, s.selectedSyncFolders)
                 settingsStore.update {
                     it.copy(
                         lastSyncTimestampMs = System.currentTimeMillis(),

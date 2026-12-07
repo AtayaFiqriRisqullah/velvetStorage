@@ -2772,6 +2772,7 @@ class VelvetMainWindow(QMainWindow):
                     mode=self.settings["drive_sync_mode"],
                     ignore_patterns=self.settings["ignore_patterns"],
                     max_file_mb=int(self.settings["max_sync_file_mb"]),
+                    selected_folders=list(self.settings["drive_sync_folders"]),
                 )
                 self._signals.drive_done.emit(res)
             except Exception as exc:

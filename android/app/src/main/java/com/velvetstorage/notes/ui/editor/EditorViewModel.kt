@@ -61,6 +61,8 @@ data class EditorUiState(
     val temporaryHoldBadge: String? = null,
     val isSaving: Boolean = false,
     val toastMessage: String? = null,
+    val toastActionLabel: String? = null,
+    val toastNonce: Long = 0L,
 ) {
     val currentPage: NotePage?
         get() = document?.pages?.getOrNull(currentPageIndex)
@@ -71,6 +73,15 @@ class EditorViewModel(
     private val noteId: String,
 ) : ViewModel() {
 
+    private sealed interface PageUndoAction {
+        data class AddedPage(val index: Int) : PageUndoAction
+        data class DeletedPage(
+            val index: Int,
+            val page: NotePage,
+            val undoManager: UndoRedoManager?,
+        ) : PageUndoAction
+    }
+
     private val _uiState = MutableStateFlow(EditorUiState())
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
 
@@ -79,6 +90,7 @@ class EditorViewModel(
     private var autoSaveJob: Job? = null
     private var pdfZoomJob: Job? = null
     private var hasUnsavedChanges = false
+    private var pendingPageUndo: PageUndoAction? = null
 
     // Per-pen memory inside session (synced to SettingsStore)
     private val toolColors = mutableMapOf<PenTool, Int>()
@@ -571,8 +583,17 @@ class EditorViewModel(
         }
     }
 
-    private fun showToast(msg: String) {
-        _uiState.update { it.copy(toastMessage = msg) }
+    private fun showToast(msg: String, actionLabel: String? = null) {
+        if (actionLabel == null) {
+            pendingPageUndo = null
+        }
+        _uiState.update {
+            it.copy(
+                toastMessage = msg,
+                toastActionLabel = actionLabel,
+                toastNonce = it.toastNonce + 1L,
+            )
+        }
     }
 
     fun toggleStylusOnlyDraw() {
@@ -582,6 +603,8 @@ class EditorViewModel(
             state.copy(
                 toolState = state.toolState.copy(stylusOnlyDraw = next),
                 toastMessage = if (next) "Palm Rejection AKTIF (hanya stylus menggambar)" else "Mode Jari + Stylus AKTIF",
+                toastActionLabel = null,
+                toastNonce = state.toastNonce + 1L,
             )
         }
     }
@@ -593,6 +616,8 @@ class EditorViewModel(
             state.copy(
                 toolState = state.toolState.copy(autoShapeHoldToSnap = next),
                 toastMessage = if (next) "Auto-Shape aktif (tahan ujung stylus untuk merapikan bentuk)" else "Auto-Shape dimatikan",
+                toastActionLabel = null,
+                toastNonce = state.toastNonce + 1L,
             )
         }
     }
@@ -635,11 +660,12 @@ class EditorViewModel(
             RecognizedShapeType.RECTANGLE -> "Persegi"
             RecognizedShapeType.TRIANGLE -> "Segitiga"
         }
-        _uiState.update { it.copy(toastMessage = "Auto-Shape: $label") }
+        showToast("Auto-Shape: $label")
     }
 
     fun clearToast() {
-        _uiState.update { it.copy(toastMessage = null) }
+        pendingPageUndo = null
+        _uiState.update { it.copy(toastMessage = null, toastActionLabel = null) }
     }
 
     fun commitStroke(stroke: VectorStroke) {
@@ -818,12 +844,42 @@ class EditorViewModel(
         loadPdfBackgroundIfNeeded(doc, clamped, targetWidthPx = 1800)
     }
 
-    fun addNewPageAfterCurrent() {
+    private fun remapUndoOnInsert(insertAt: Int) {
+        val remapped = pageUndoManagers.entries.associate { (k, v) ->
+            (if (k >= insertAt) k + 1 else k) to v
+        }
+        pageUndoManagers.clear()
+        pageUndoManagers.putAll(remapped)
+    }
+
+    private fun remapUndoOnDelete(deleteIdx: Int) {
+        val remapped = pageUndoManagers.entries
+            .filter { it.key != deleteIdx }
+            .associate { (k, v) ->
+                (if (k > deleteIdx) k - 1 else k) to v
+            }
+        pageUndoManagers.clear()
+        pageUndoManagers.putAll(remapped)
+    }
+
+    private fun remapUndoOnMove(totalPages: Int, fromIndex: Int, toIndex: Int) {
+        val order = (0 until totalPages).toMutableList()
+        val moved = order.removeAt(fromIndex)
+        order.add(toIndex, moved)
+        val remapped = mutableMapOf<Int, UndoRedoManager>()
+        order.forEachIndexed { newIdx, oldIdx ->
+            pageUndoManagers[oldIdx]?.let { remapped[newIdx] = it }
+        }
+        pageUndoManagers.clear()
+        pageUndoManagers.putAll(remapped)
+    }
+
+    fun insertBlankPage(atIndex: Int) {
         val state = _uiState.value
         val doc = state.document ?: return
         if (doc.mode == PageMode.INFINITE) return
 
-        val insertAt = (state.currentPageIndex + 1).coerceIn(0, doc.pages.size)
+        val insertAt = atIndex.coerceIn(0, doc.pages.size)
         val refPage = doc.pages.getOrNull(state.currentPageIndex)
         val newPage = NotePage(
             index = insertAt,
@@ -831,10 +887,12 @@ class EditorViewModel(
             heightPt = refPage?.heightPt ?: doc.pageSizePreset.heightPt,
             pdfPageIndex = null,
         )
+        remapUndoOnInsert(insertAt)
         val nextPages = doc.pages.toMutableList().apply { add(insertAt, newPage) }
             .mapIndexed { i, p -> p.copy(index = i) }
         val updatedDoc = doc.copy(pages = nextPages, updatedAtMs = System.currentTimeMillis())
         hasUnsavedChanges = true
+        pendingPageUndo = PageUndoAction.AddedPage(insertAt)
         _uiState.update {
             it.copy(
                 document = updatedDoc,
@@ -844,9 +902,218 @@ class EditorViewModel(
                 canUndo = false,
                 canRedo = false,
                 toastMessage = "Halaman ${insertAt + 1} ditambahkan",
+                toastActionLabel = "Urungkan",
+                toastNonce = it.toastNonce + 1L,
             )
         }
         scheduleAutoSave(updatedDoc)
+    }
+
+    fun addNewPageAfterCurrent() {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        insertBlankPage((state.currentPageIndex + 1).coerceIn(0, doc.pages.size))
+    }
+
+    fun deletePage(pageIndex: Int) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        if (doc.mode == PageMode.INFINITE) return
+        if (doc.pages.size <= 1) {
+            showToast("Halaman terakhir tidak bisa dihapus — gunakan Kosongkan Coretan.")
+            return
+        }
+        if (pageIndex !in doc.pages.indices) return
+
+        val deletedPage = doc.pages[pageIndex]
+        val deletedUndoMgr = pageUndoManagers[pageIndex]
+        remapUndoOnDelete(pageIndex)
+        val nextPages = doc.pages.toMutableList().apply { removeAt(pageIndex) }
+            .mapIndexed { i, p -> p.copy(index = i) }
+        val nextIdx = when {
+            pageIndex < state.currentPageIndex -> (state.currentPageIndex - 1).coerceAtLeast(0)
+            else -> state.currentPageIndex.coerceIn(0, nextPages.lastIndex)
+        }
+        val updatedDoc = doc.copy(pages = nextPages, updatedAtMs = System.currentTimeMillis())
+        hasUnsavedChanges = true
+        pendingPageUndo = PageUndoAction.DeletedPage(pageIndex, deletedPage, deletedUndoMgr)
+        val mgr = undoManagerFor(nextIdx)
+        _uiState.update {
+            it.copy(
+                document = updatedDoc,
+                currentPageIndex = nextIdx,
+                lassoSelection = LassoSelection(),
+                canUndo = mgr.canUndo,
+                canRedo = mgr.canRedo,
+                toastMessage = "Halaman ${pageIndex + 1} dihapus",
+                toastActionLabel = "Urungkan",
+                toastNonce = it.toastNonce + 1L,
+            )
+        }
+        loadPdfBackgroundIfNeeded(updatedDoc, nextIdx, targetWidthPx = 1800)
+        scheduleAutoSave(updatedDoc)
+    }
+
+    fun duplicatePage(pageIndex: Int) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        if (doc.mode == PageMode.INFINITE || pageIndex !in doc.pages.indices) return
+
+        val src = doc.pages[pageIndex]
+        val dup = src.copy(
+            strokes = src.strokes.map { it.copy(id = UUID.randomUUID().toString()) },
+            textBoxes = src.textBoxes.map { it.copy(id = UUID.randomUUID().toString()) },
+            images = src.images.map { it.copy(id = UUID.randomUUID().toString()) },
+        )
+        val insertAt = pageIndex + 1
+        remapUndoOnInsert(insertAt)
+        val nextPages = doc.pages.toMutableList().apply { add(insertAt, dup) }
+            .mapIndexed { i, p -> p.copy(index = i) }
+        val updatedDoc = doc.copy(pages = nextPages, updatedAtMs = System.currentTimeMillis())
+        hasUnsavedChanges = true
+        pendingPageUndo = PageUndoAction.AddedPage(insertAt)
+        _uiState.update {
+            it.copy(
+                document = updatedDoc,
+                currentPageIndex = insertAt,
+                lassoSelection = LassoSelection(),
+                canUndo = false,
+                canRedo = false,
+                toastMessage = "Halaman ${pageIndex + 1} diduplikat",
+                toastActionLabel = "Urungkan",
+                toastNonce = it.toastNonce + 1L,
+            )
+        }
+        loadPdfBackgroundIfNeeded(updatedDoc, insertAt, targetWidthPx = 1800)
+        scheduleAutoSave(updatedDoc)
+    }
+
+    fun movePage(fromIndex: Int, toIndex: Int) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        if (doc.mode == PageMode.INFINITE) return
+        if (fromIndex !in doc.pages.indices || toIndex !in doc.pages.indices || fromIndex == toIndex) return
+
+        remapUndoOnMove(doc.pages.size, fromIndex, toIndex)
+        val nextPages = doc.pages.toMutableList().apply {
+            val item = removeAt(fromIndex)
+            add(toIndex, item)
+        }.mapIndexed { i, p -> p.copy(index = i) }
+        val nextCurrent = when {
+            state.currentPageIndex == fromIndex -> toIndex
+            fromIndex < state.currentPageIndex && state.currentPageIndex <= toIndex -> state.currentPageIndex - 1
+            toIndex <= state.currentPageIndex && state.currentPageIndex < fromIndex -> state.currentPageIndex + 1
+            else -> state.currentPageIndex
+        }
+        val updatedDoc = doc.copy(pages = nextPages, updatedAtMs = System.currentTimeMillis())
+        hasUnsavedChanges = true
+        pendingPageUndo = null
+        val mgr = undoManagerFor(nextCurrent)
+        _uiState.update {
+            it.copy(
+                document = updatedDoc,
+                currentPageIndex = nextCurrent,
+                lassoSelection = LassoSelection(),
+                canUndo = mgr.canUndo,
+                canRedo = mgr.canRedo,
+                toastMessage = "Halaman dipindah ke posisi ${toIndex + 1}",
+                toastActionLabel = null,
+                toastNonce = it.toastNonce + 1L,
+            )
+        }
+        loadPdfBackgroundIfNeeded(updatedDoc, nextCurrent, targetWidthPx = 1800)
+        scheduleAutoSave(updatedDoc)
+    }
+
+    fun clearPage(pageIndex: Int) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val target = doc.pages.getOrNull(pageIndex) ?: return
+        if (target.strokes.isEmpty() && target.textBoxes.isEmpty() && target.images.isEmpty()) {
+            showToast("Halaman sudah kosong")
+            return
+        }
+        undoManagerFor(pageIndex).recordBeforeChange(target)
+        val cleared = target.copy(strokes = emptyList(), textBoxes = emptyList(), images = emptyList())
+        val nextPages = doc.pages.toMutableList().apply { set(pageIndex, cleared) }
+        val updatedDoc = doc.copy(pages = nextPages, updatedAtMs = System.currentTimeMillis())
+        hasUnsavedChanges = true
+        val curMgr = undoManagerFor(state.currentPageIndex)
+        _uiState.update {
+            it.copy(
+                document = updatedDoc,
+                lassoSelection = if (pageIndex == state.currentPageIndex) LassoSelection() else it.lassoSelection,
+                canUndo = curMgr.canUndo,
+                canRedo = curMgr.canRedo,
+                toastMessage = "Coretan Halaman ${pageIndex + 1} dikosongkan (Undo untuk batal)",
+                toastActionLabel = null,
+                toastNonce = it.toastNonce + 1L,
+            )
+        }
+        scheduleAutoSave(updatedDoc)
+    }
+
+    fun triggerToastAction() {
+        val action = pendingPageUndo ?: return
+        pendingPageUndo = null
+        val state = _uiState.value
+        val doc = state.document ?: return
+
+        when (action) {
+            is PageUndoAction.AddedPage -> {
+                if (doc.pages.size <= 1 || action.index !in doc.pages.indices) {
+                    clearToast()
+                    return
+                }
+                remapUndoOnDelete(action.index)
+                val nextPages = doc.pages.toMutableList().apply { removeAt(action.index) }
+                    .mapIndexed { i, p -> p.copy(index = i) }
+                val nextIdx = (action.index - 1).coerceIn(0, nextPages.lastIndex)
+                val updatedDoc = doc.copy(pages = nextPages, updatedAtMs = System.currentTimeMillis())
+                hasUnsavedChanges = true
+                val mgr = undoManagerFor(nextIdx)
+                _uiState.update {
+                    it.copy(
+                        document = updatedDoc,
+                        currentPageIndex = nextIdx,
+                        lassoSelection = LassoSelection(),
+                        canUndo = mgr.canUndo,
+                        canRedo = mgr.canRedo,
+                        toastMessage = "Penambahan halaman dibatalkan",
+                        toastActionLabel = null,
+                        toastNonce = it.toastNonce + 1L,
+                    )
+                }
+                loadPdfBackgroundIfNeeded(updatedDoc, nextIdx, targetWidthPx = 1800)
+                scheduleAutoSave(updatedDoc)
+            }
+            is PageUndoAction.DeletedPage -> {
+                val insertAt = action.index.coerceIn(0, doc.pages.size)
+                remapUndoOnInsert(insertAt)
+                if (action.undoManager != null) {
+                    pageUndoManagers[insertAt] = action.undoManager
+                }
+                val nextPages = doc.pages.toMutableList().apply { add(insertAt, action.page) }
+                    .mapIndexed { i, p -> p.copy(index = i) }
+                val updatedDoc = doc.copy(pages = nextPages, updatedAtMs = System.currentTimeMillis())
+                hasUnsavedChanges = true
+                val mgr = undoManagerFor(insertAt)
+                _uiState.update {
+                    it.copy(
+                        document = updatedDoc,
+                        currentPageIndex = insertAt,
+                        lassoSelection = LassoSelection(),
+                        canUndo = mgr.canUndo,
+                        canRedo = mgr.canRedo,
+                        toastMessage = "Halaman ${insertAt + 1} dikembalikan",
+                        toastActionLabel = null,
+                        toastNonce = it.toastNonce + 1L,
+                    )
+                }
+                loadPdfBackgroundIfNeeded(updatedDoc, insertAt, targetWidthPx = 1800)
+                scheduleAutoSave(updatedDoc)
+            }
+        }
     }
 
     fun updateTemplate(style: PaperTemplate? = null, paperColor: PaperColor? = null) {

@@ -350,4 +350,97 @@ class DriveSyncManagerTest {
         val localReloaded = VNoteCodec.readNote(vault.vnoteFile(doc.noteId))!!
         assertEquals("local-s", localReloaded.pages[0].strokes[0].id)
     }
+
+    @Test
+    fun sync_selectiveFolderBackup_syncsOnlyChosenFoldersAndPreservesOthers() = runTest {
+        val vault = VaultStoragePaths(tempFolder.newFolder("vault_selective")).also { it.ensureDirs() }
+        val store = InMemorySyncStore()
+        val drive = FakeDriveClient()
+
+        // Remote has files in both Semester_4 and Semester_1
+        drive.putRemoteFile(
+            relPath = "Semester_4/JarKom/Slide_Routing.pdf",
+            mimeType = "application/pdf",
+            bytes = "%PDF-1.4\nSlide Routing\n%%EOF\n".toByteArray(),
+        )
+        drive.putRemoteFile(
+            relPath = "Semester_1/Pancasila/Arsip_Lama.pdf",
+            mimeType = "application/pdf",
+            bytes = "%PDF-1.4\nArsip Lama\n%%EOF\n".toByteArray(),
+        )
+
+        // Local has dirty notes in both Semester_4 and Semester_1
+        val sem4Doc = NoteDocument.createNew(
+            title = "Catatan BGP",
+            folderRelPath = "Semester_4/JarKom",
+            mode = PageMode.PAGED,
+            pageSizePreset = PageSizePreset.A4_PORTRAIT,
+            template = PageTemplateConfig(),
+        )
+        VNoteCodec.writeNoteAtomic(vault.vnoteFile(sem4Doc.noteId), sem4Doc)
+        vault.pdfFileForRelPath(sem4Doc.linkedPdfRelPath).apply {
+            parentFile?.mkdirs()
+            writeText("%PDF-1.4\nBGP\n%%EOF\n")
+            PdfMetadataHelper.appendVelvetNoteId(this, sem4Doc.noteId)
+        }
+        store.upsert(
+            NoteEntity(
+                noteId = sem4Doc.noteId,
+                title = sem4Doc.title,
+                linkedPdfRelPath = sem4Doc.linkedPdfRelPath,
+                isDirty = true,
+                syncStatus = SyncStatus.PENDING,
+            )
+        )
+
+        val sem1Doc = NoteDocument.createNew(
+            title = "Catatan Lama",
+            folderRelPath = "Semester_1/Pancasila",
+            mode = PageMode.PAGED,
+            pageSizePreset = PageSizePreset.A4_PORTRAIT,
+            template = PageTemplateConfig(),
+        )
+        VNoteCodec.writeNoteAtomic(vault.vnoteFile(sem1Doc.noteId), sem1Doc)
+        vault.pdfFileForRelPath(sem1Doc.linkedPdfRelPath).apply {
+            parentFile?.mkdirs()
+            writeText("%PDF-1.4\nLama\n%%EOF\n")
+            PdfMetadataHelper.appendVelvetNoteId(this, sem1Doc.noteId)
+        }
+        store.upsert(
+            NoteEntity(
+                noteId = sem1Doc.noteId,
+                title = sem1Doc.title,
+                linkedPdfRelPath = sem1Doc.linkedPdfRelPath,
+                isDirty = true,
+                syncStatus = SyncStatus.PENDING,
+            )
+        )
+
+        // Sync ONLY Semester_4
+        val manager = DriveSyncManager(vault, store, drive) { "20261206-1700" }
+        val res = manager.sync("drive-root", selectedFolders = setOf("Semester_4"))
+
+        assertTrue(res.ok)
+        assertEquals(1, res.uploaded)
+        assertTrue(res.message.contains("1 folder terpilih"))
+
+        // Semester_4 note was uploaded & Semester_4 remote PDF was downloaded
+        val remotePaths = drive.filesById.values.map { it.relPath }.toSet()
+        assertTrue(sem4Doc.linkedPdfRelPath in remotePaths)
+        assertFalse(sem1Doc.linkedPdfRelPath in remotePaths)
+        assertNotNull(store.getByLinkedPdfRelPath("Semester_4/JarKom/Slide_Routing.pdf"))
+        assertTrue(store.getByLinkedPdfRelPath("Semester_1/Pancasila/Arsip_Lama.pdf") == null)
+
+        // Unselected Semester_1 local note stays intact & still dirty (untouched, not deleted!)
+        val sem1After = store.getById(sem1Doc.noteId)!!
+        assertTrue(sem1After.isDirty)
+        assertTrue(vault.pdfFileForRelPath(sem1Doc.linkedPdfRelPath).isFile)
+
+        // Verify matchesSelectedFolders edge cases
+        assertTrue(DriveSyncManager.matchesSelectedFolders("Semester_4/JarKom/a.pdf", setOf("Semester_4")))
+        assertFalse(DriveSyncManager.matchesSelectedFolders("Semester_1/a.pdf", setOf("Semester_4")))
+        assertTrue(DriveSyncManager.matchesSelectedFolders(".velvet/index.json", setOf("Semester_4")))
+        assertTrue(DriveSyncManager.matchesSelectedFolders("loose.pdf", setOf(DriveSyncManager.ROOT_FILES_TOKEN)))
+        assertFalse(DriveSyncManager.matchesSelectedFolders("loose.pdf", setOf("Semester_4")))
+    }
 }

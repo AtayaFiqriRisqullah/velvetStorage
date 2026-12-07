@@ -54,12 +54,15 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Delete
@@ -88,6 +91,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -129,6 +134,7 @@ import com.velvetstorage.notes.data.model.PenTool
 import com.velvetstorage.notes.engine.CanvasInteractionMode
 import com.velvetstorage.notes.engine.CanvasToolState
 import com.velvetstorage.notes.engine.HandwritingCanvasView
+import com.velvetstorage.notes.engine.LassoSelection
 import com.velvetstorage.notes.ui.theme.VelvetColors
 import kotlinx.coroutines.delay
 import java.io.File
@@ -147,6 +153,7 @@ fun EditorScreen(
     var showLassoRecolorDialog by remember { mutableStateOf(false) }
     var pendingTextCoords by remember { mutableStateOf<Pair<Float, Float>?>(null) }
     var pendingCameraPhotoFile by remember { mutableStateOf<File?>(null) }
+    var pendingDeletePageIndex by remember { mutableStateOf<Int?>(null) }
 
     val galleryLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent(),
@@ -174,9 +181,10 @@ fun EditorScreen(
         }
     }
 
-    LaunchedEffect(state.toastMessage) {
+    LaunchedEffect(state.toastMessage, state.toastNonce) {
         if (!state.toastMessage.isNullOrBlank()) {
-            delay(2000L)
+            val timeout = if (!state.toastActionLabel.isNullOrBlank()) 4800L else 2100L
+            delay(timeout)
             viewModel.clearToast()
         }
     }
@@ -187,7 +195,14 @@ fun EditorScreen(
         }
     }
 
-    BackHandler(onBack = handleExit)
+    BackHandler {
+        when {
+            state.showPenPopover -> viewModel.setPenPopoverVisible(false)
+            !state.lassoSelection.isEmpty -> viewModel.updateLassoSelection(LassoSelection())
+            state.showPageStrip -> viewModel.togglePageStrip()
+            else -> handleExit()
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -221,6 +236,11 @@ fun EditorScreen(
                     onZoomChanged = { z -> viewModel.updateZoomPercent(z) }
                     onZoomSettledForPdf = { z -> viewModel.onPdfZoomSettled(z) }
                     onAutoShapeSnapped = { shape -> viewModel.notifyAutoShapeSnapped(shape) }
+                    onCanvasInteractionStarted = {
+                        if (viewModel.uiState.value.showPenPopover) {
+                            viewModel.setPenPopoverVisible(false)
+                        }
+                    }
                     canvasViewRef = this
                 }
             },
@@ -403,7 +423,7 @@ fun EditorScreen(
             }
         }
 
-        // 5. Smoothly Sliding Right-Side Page Navigator Strip (120Hz Spring)
+        // 5. Smoothly Sliding Right-Side Page Navigator & Management Strip (120Hz Spring)
         AnimatedVisibility(
             visible = doc.mode != PageMode.INFINITE && state.showPageStrip,
             enter = slideInHorizontally(
@@ -416,11 +436,11 @@ fun EditorScreen(
             ) + fadeOut(tween(110)),
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .width(128.dp)
-                .fillMaxHeight(0.68f),
+                .width(168.dp)
+                .fillMaxHeight(0.70f),
         ) {
             Surface(
-                color = VelvetColors.BgAbyss.copy(alpha = 0.93f),
+                color = VelvetColors.BgAbyss.copy(alpha = 0.95f),
                 border = BorderStroke(1.dp, VelvetColors.BorderSubtle),
                 shape = RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp),
                 shadowElevation = 8.dp,
@@ -432,9 +452,9 @@ fun EditorScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text("Halaman", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text("Halaman (${doc.pages.size})", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         IconButton(onClick = viewModel::togglePageStrip, modifier = Modifier.size(24.dp)) {
-                            Icon(Icons.Default.ChevronRight, null, tint = VelvetColors.TextSecondary, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.ChevronRight, "Tutup Panel", tint = VelvetColors.TextSecondary, modifier = Modifier.size(18.dp))
                         }
                     }
                     HorizontalDivider(color = VelvetColors.BorderSubtle, modifier = Modifier.padding(vertical = 6.dp))
@@ -444,6 +464,11 @@ fun EditorScreen(
                     ) {
                         items(doc.pages, key = { it.index }) { p ->
                             val selected = p.index == state.currentPageIndex
+                            val count = p.strokes.size + p.textBoxes.size + p.images.size
+                            val isBlankAdded = count == 0 && p.pdfPageIndex == null
+                            val canDelete = doc.pages.size > 1
+                            var menuExpanded by remember(p.index, doc.pages.size) { mutableStateOf(false) }
+
                             val bg by animateColorAsState(
                                 if (selected) VelvetColors.BgSelected else VelvetColors.BgPanel,
                                 label = "pageBg",
@@ -458,23 +483,127 @@ fun EditorScreen(
                                 ),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                Row(
+                                    modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(
-                                        text = if (p.pdfPageIndex != null) "Slide ${p.pdfPageIndex + 1}" else "Hal ${p.index + 1}",
-                                        color = if (selected) VelvetColors.P3RIce else Color.White,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 12.sp,
-                                    )
-                                    val count = p.strokes.size + p.textBoxes.size + p.images.size
-                                    if (count > 0) {
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "$count coretan",
-                                            color = VelvetColors.P3RCyan,
+                                            text = if (p.pdfPageIndex != null) "Slide ${p.pdfPageIndex + 1}" else "Hal ${p.index + 1}",
+                                            color = if (selected) VelvetColors.P3RIce else Color.White,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = when {
+                                                count > 0 -> "$count elemen"
+                                                p.pdfPageIndex != null -> "(Asli)"
+                                                else -> "(Kosong)"
+                                            },
+                                            color = if (count > 0) VelvetColors.P3RCyan else VelvetColors.TextMuted,
                                             fontSize = 10.sp,
                                         )
+                                    }
+
+                                    // 1-tap instant delete for accidentally added blank pages!
+                                    if (isBlankAdded && canDelete) {
+                                        IconButton(
+                                            onClick = { viewModel.deletePage(p.index) },
+                                            modifier = Modifier.size(24.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Close,
+                                                "Hapus halaman kosong",
+                                                tint = VelvetColors.P3RCrimson,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                        }
+                                    }
+
+                                    Box {
+                                        IconButton(
+                                            onClick = { menuExpanded = true },
+                                            modifier = Modifier.size(26.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Default.MoreVert,
+                                                "Opsi Halaman",
+                                                tint = VelvetColors.TextSecondary,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                        DropdownMenu(
+                                            expanded = menuExpanded,
+                                            onDismissRequest = { menuExpanded = false },
+                                            containerColor = VelvetColors.BgPanel,
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("Sisipkan Sebelum", color = Color.White, fontSize = 12.5.sp) },
+                                                leadingIcon = { Icon(Icons.Default.Add, null, tint = VelvetColors.P3RCyan, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    viewModel.insertBlankPage(p.index)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Sisipkan Sesudah", color = Color.White, fontSize = 12.5.sp) },
+                                                leadingIcon = { Icon(Icons.Default.Add, null, tint = VelvetColors.P3RCyan, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    viewModel.insertBlankPage(p.index + 1)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Duplikat Halaman", color = Color.White, fontSize = 12.5.sp) },
+                                                leadingIcon = { Icon(Icons.Default.ContentCopy, null, tint = VelvetColors.Mint, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    viewModel.duplicatePage(p.index)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Pindah ke Atas", color = if (p.index > 0) Color.White else VelvetColors.TextMuted, fontSize = 12.5.sp) },
+                                                leadingIcon = { Icon(Icons.Default.ArrowUpward, null, tint = if (p.index > 0) VelvetColors.P3RAqua else VelvetColors.TextMuted, modifier = Modifier.size(16.dp)) },
+                                                enabled = p.index > 0,
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    viewModel.movePage(p.index, p.index - 1)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Pindah ke Bawah", color = if (p.index < doc.pages.lastIndex) Color.White else VelvetColors.TextMuted, fontSize = 12.5.sp) },
+                                                leadingIcon = { Icon(Icons.Default.ArrowDownward, null, tint = if (p.index < doc.pages.lastIndex) VelvetColors.P3RAqua else VelvetColors.TextMuted, modifier = Modifier.size(16.dp)) },
+                                                enabled = p.index < doc.pages.lastIndex,
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    viewModel.movePage(p.index, p.index + 1)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Kosongkan Coretan", color = if (count > 0) Color.White else VelvetColors.TextMuted, fontSize = 12.5.sp) },
+                                                leadingIcon = { Icon(Icons.Default.CleaningServices, null, tint = if (count > 0) VelvetColors.Amber else VelvetColors.TextMuted, modifier = Modifier.size(16.dp)) },
+                                                enabled = count > 0,
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    viewModel.clearPage(p.index)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Hapus Halaman", color = if (canDelete) VelvetColors.P3RCrimson else VelvetColors.TextMuted, fontSize = 12.5.sp, fontWeight = FontWeight.Bold) },
+                                                leadingIcon = { Icon(Icons.Default.Delete, null, tint = if (canDelete) VelvetColors.P3RCrimson else VelvetColors.TextMuted, modifier = Modifier.size(16.dp)) },
+                                                enabled = canDelete,
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    if (isBlankAdded) {
+                                                        viewModel.deletePage(p.index)
+                                                    } else {
+                                                        pendingDeletePageIndex = p.index
+                                                    }
+                                                },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -492,7 +621,7 @@ fun EditorScreen(
                     ) {
                         Icon(Icons.Default.Add, null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Tambah", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        Text("Halaman Baru", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -601,19 +730,23 @@ fun EditorScreen(
                         )
                     }
                     AnimatedContent(
-                        targetState = state.currentPageIndex,
+                        targetState = state.currentPageIndex to doc.pages.size,
                         transitionSpec = {
-                            val dir = if (targetState > initialState) 1 else -1
+                            val dir = if (targetState.first > initialState.first) 1 else -1
                             (slideInVertically(initialOffsetY = { dir * 14 }) + fadeIn(tween(140))) togetherWith
                                 (slideOutVertically(targetOffsetY = { -dir * 14 }) + fadeOut(tween(110)))
                         },
                         label = "pageCounterFlip",
-                    ) { idx ->
+                    ) { (idx, total) ->
                         Text(
-                            text = "${idx + 1} / ${doc.pages.size}",
+                            text = "${idx + 1} / $total",
                             color = Color.White,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { viewModel.togglePageStrip() }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
                         )
                     }
                     IconButton(
@@ -628,6 +761,7 @@ fun EditorScreen(
                             modifier = Modifier.size(18.dp),
                         )
                     }
+                    VerticalPillDivider()
                     IconButton(
                         onClick = viewModel::addNewPageAfterCurrent,
                         modifier = Modifier.size(30.dp),
@@ -640,7 +774,7 @@ fun EditorScreen(
                     ) {
                         Icon(
                             Icons.Default.ViewSidebar,
-                            "Navigator Halaman",
+                            "Manajemen Halaman",
                             tint = if (state.showPageStrip) VelvetColors.P3RCyan else VelvetColors.TextSecondary,
                             modifier = Modifier.size(17.dp),
                         )
@@ -649,7 +783,7 @@ fun EditorScreen(
             }
         }
 
-        // 8. Smooth Shortcut & Status Feedback Pill (120Hz Spring)
+        // 8. Smooth Shortcut & Status Feedback Pill (with optional 1-click Undo button)
         AnimatedVisibility(
             visible = !state.toastMessage.isNullOrBlank(),
             enter = slideInVertically(
@@ -663,19 +797,86 @@ fun EditorScreen(
                 .padding(16.dp),
         ) {
             Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = VelvetColors.BgPanel.copy(alpha = 0.95f),
+                shape = RoundedCornerShape(18.dp),
+                color = VelvetColors.BgPanel.copy(alpha = 0.96f),
                 border = BorderStroke(1.dp, VelvetColors.P3RCyan),
                 shadowElevation = 6.dp,
             ) {
-                Text(
-                    text = state.toastMessage.orEmpty(),
-                    color = VelvetColors.P3RIce,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(start = 14.dp, end = if (!state.toastActionLabel.isNullOrBlank()) 8.dp else 14.dp, top = 6.dp, bottom = 6.dp),
+                ) {
+                    Text(
+                        text = state.toastMessage.orEmpty(),
+                        color = VelvetColors.P3RIce,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    val actionLabel = state.toastActionLabel
+                    if (!actionLabel.isNullOrBlank()) {
+                        Surface(
+                            onClick = viewModel::triggerToastAction,
+                            shape = RoundedCornerShape(12.dp),
+                            color = VelvetColors.P3RCyan,
+                        ) {
+                            Text(
+                                text = actionLabel,
+                                color = VelvetColors.P3RNavy,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    pendingDeletePageIndex?.let { targetIdx ->
+        val targetPage = state.document?.pages?.getOrNull(targetIdx)
+        if (targetPage != null) {
+            val count = targetPage.strokes.size + targetPage.textBoxes.size + targetPage.images.size
+            val title = if (targetPage.pdfPageIndex != null) "Slide ${targetPage.pdfPageIndex + 1}" else "Halaman ${targetIdx + 1}"
+            val detail = if (count > 0) {
+                "$title memiliki $count elemen coretan/teks/gambar."
+            } else {
+                "$title merupakan halaman PDF asli."
+            }
+            AlertDialog(
+                onDismissRequest = { pendingDeletePageIndex = null },
+                containerColor = VelvetColors.BgPanel,
+                title = { Text("Hapus $title?", color = Color.White, fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        text = "$detail\n\nKamu tetap bisa mengetuk 'Urungkan' segera setelah dihapus.",
+                        color = VelvetColors.TextSecondary,
+                        fontSize = 13.sp,
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            pendingDeletePageIndex = null
+                            viewModel.deletePage(targetIdx)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VelvetColors.P3RCrimson,
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Text("Hapus", fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingDeletePageIndex = null }) {
+                        Text("Batal", color = VelvetColors.TextSecondary)
+                    }
+                },
+            )
+        } else {
+            pendingDeletePageIndex = null
         }
     }
 

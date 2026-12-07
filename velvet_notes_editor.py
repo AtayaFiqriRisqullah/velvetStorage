@@ -11,6 +11,7 @@ import io
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from PyQt6.QtCore import QBuffer, QEvent, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
@@ -34,6 +35,8 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -959,6 +962,8 @@ class VelvetNotesEditorWidget(QWidget):
         self._pen_popover_open = False
         self._page_strip_open = False
         self._has_unsaved = False
+        self._page_undo_state: tuple[str, int, NotePage | None, UndoRedoManager | None] | None = None
+        self._toast_action_cb: Callable[[], None] | None = None
 
         self.setStyleSheet(_PILL_FRAME_QSS)
         self._build_ui()
@@ -978,6 +983,7 @@ class VelvetNotesEditorWidget(QWidget):
         self.canvas.wheel_brush_size_delta.connect(self._step_brush_size)
         self.canvas.toggle_pen_eraser_requested.connect(self._toggle_pen_eraser_swap)
         self.canvas.auto_shape_snapped.connect(self._on_auto_shape_snapped)
+        self.canvas.canvas_interaction_started.connect(self._on_canvas_interaction_started)
 
         # --- Floating Expanded Top Toolbar Pill ---
         self._toolbar_pill = QFrame(self)
@@ -1053,6 +1059,13 @@ class VelvetNotesEditorWidget(QWidget):
         self.btn_shortcuts = _pill_btn("⌨", "Pengaturan Shortcut Pen Tablet (VEIKK / Wacom / Huion) & Keyboard", min_w=32)
         self.btn_shortcuts.clicked.connect(self.open_shortcuts_dialog)
         tb.addWidget(self.btn_shortcuts)
+
+        self.lbl_save_status = QLabel("✓")
+        self.lbl_save_status.setToolTip("Semua perubahan tersimpan")
+        self.lbl_save_status.setStyleSheet(
+            "color: #36D6C7; font-size: 11px; font-weight: 800; padding: 0 5px; background: transparent;"
+        )
+        tb.addWidget(self.lbl_save_status)
 
         self.btn_more = _pill_btn("⋮", "Template Kertas, Warna, Ekspor & Simpan")
         self.btn_more.clicked.connect(self._open_doc_options)
@@ -1143,7 +1156,7 @@ class VelvetNotesEditorWidget(QWidget):
         pop_lay.addLayout(done_row)
         self._pen_popover.setVisible(False)
 
-        # --- Floating Right-Side Page Navigator Strip ---
+        # --- Floating Right-Side Page Navigator & Management Strip ---
         self._page_strip = QFrame(self)
         self._page_strip.setObjectName("velvetPageStrip")
         ps_lay = QVBoxLayout(self._page_strip)
@@ -1152,7 +1165,7 @@ class VelvetNotesEditorWidget(QWidget):
         ps_hdr = QHBoxLayout()
         ps_lbl = QLabel("Halaman")
         ps_lbl.setStyleSheet("color: #FFFFFF; font-weight: 800; font-size: 12px;")
-        ps_close = _pill_btn("›", "Tutup Strip Halaman", min_w=26, height=24)
+        ps_close = _pill_btn("›", "Tutup Panel Halaman [Esc]", min_w=26, height=24)
         ps_close.clicked.connect(self._toggle_page_strip)
         ps_hdr.addWidget(ps_lbl, 1)
         ps_hdr.addWidget(ps_close)
@@ -1161,6 +1174,8 @@ class VelvetNotesEditorWidget(QWidget):
         self._page_list = QListWidget()
         self._page_list.setWordWrap(True)
         self._page_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self._page_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._page_list.customContextMenuRequested.connect(self._show_page_context_menu)
         self._page_list.setStyleSheet("""
             QListWidget { background: transparent; border: none; font-size: 11px; }
             QListWidget::item {
@@ -1181,7 +1196,30 @@ class VelvetNotesEditorWidget(QWidget):
         self._page_list.currentRowChanged.connect(self._on_page_strip_clicked)
         ps_lay.addWidget(self._page_list, 1)
 
-        btn_add_pg_strip = QPushButton("+ Tambah")
+        # Quick Page Management action bar (Move Up/Down, Duplicate, Clear, Delete)
+        pg_ops = QHBoxLayout()
+        pg_ops.setSpacing(3)
+        self.btn_pg_up = _pill_btn("↑", "Pindah halaman ke atas", min_w=28, height=26)
+        self.btn_pg_up.clicked.connect(lambda: self.move_page(self._current_page_idx, self._current_page_idx - 1))
+        self.btn_pg_down = _pill_btn("↓", "Pindah halaman ke bawah", min_w=28, height=26)
+        self.btn_pg_down.clicked.connect(lambda: self.move_page(self._current_page_idx, self._current_page_idx + 1))
+        self.btn_pg_dup = _pill_btn("⧉", "Duplikat halaman aktif", min_w=28, height=26)
+        self.btn_pg_dup.clicked.connect(lambda: self.duplicate_page(self._current_page_idx))
+        self.btn_pg_clear = _pill_btn("🧹", "Kosongkan coretan halaman ini (bisa di-Undo)", min_w=28, height=26)
+        self.btn_pg_clear.clicked.connect(lambda: self.clear_page(self._current_page_idx))
+        self.btn_pg_del = _pill_btn("🗑", "Hapus halaman aktif", min_w=28, height=26, accent_crimson=True)
+        self.btn_pg_del.clicked.connect(lambda: self.delete_page(self._current_page_idx))
+        for b_op in (self.btn_pg_up, self.btn_pg_down, self.btn_pg_dup, self.btn_pg_clear, self.btn_pg_del):
+            pg_ops.addWidget(b_op)
+        ps_lay.addLayout(pg_ops)
+
+        ps_hint = QLabel("Klik kanan untuk opsi lainnya")
+        ps_hint.setWordWrap(True)
+        ps_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ps_hint.setStyleSheet("color: #6598C9; font-size: 9.5px;")
+        ps_lay.addWidget(ps_hint)
+
+        btn_add_pg_strip = QPushButton("+ Halaman Baru")
         btn_add_pg_strip.setObjectName("primaryBtn")
         btn_add_pg_strip.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_add_pg_strip.clicked.connect(self.add_new_page_after_current)
@@ -1228,25 +1266,46 @@ class VelvetNotesEditorWidget(QWidget):
 
         self.btn_prev_pg = _pill_btn("‹", "Halaman Sebelumnya (PgUp)", min_w=28, height=28)
         self.btn_prev_pg.clicked.connect(lambda: self.go_to_page(self._current_page_idx - 1))
-        self.lbl_page_num = QLabel("1 / 1")
-        self.lbl_page_num.setStyleSheet("color: #FFFFFF; font-weight: 800; font-size: 12px; padding: 0 4px;")
+        self.lbl_page_num = _pill_btn("1 / 1", "Klik untuk buka Manajemen Halaman", min_w=46, height=28)
+        self.lbl_page_num.clicked.connect(self._toggle_page_strip)
         self.btn_next_pg = _pill_btn("›", "Halaman Berikutnya (PgDown)", min_w=28, height=28)
         self.btn_next_pg.clicked.connect(lambda: self.go_to_page(self._current_page_idx + 1))
-        self.btn_add_pg = _pill_btn("+", "Tambah Halaman Baru", min_w=28, height=28)
+        self._pg_div = self._vdiv()
+        self.btn_add_pg = _pill_btn("+", "Tambah Halaman Baru (bisa di-Urungkan lewat notifikasi)", min_w=28, height=28)
         self.btn_add_pg.clicked.connect(self.add_new_page_after_current)
-        self.btn_strip_toggle = _pill_btn("☰", "Navigator Halaman", checkable=True, min_w=28, height=28)
+        self.btn_strip_toggle = _pill_btn("☰", "Manajemen Halaman (hapus, urutkan, duplikat)", checkable=True, min_w=28, height=28)
         self.btn_strip_toggle.clicked.connect(self._toggle_page_strip)
-        for w in (self.btn_prev_pg, self.lbl_page_num, self.btn_next_pg, self.btn_add_pg, self.btn_strip_toggle):
+        for w in (self.btn_prev_pg, self.lbl_page_num, self.btn_next_pg, self._pg_div, self.btn_add_pg, self.btn_strip_toggle):
             bp.addWidget(w)
 
-        # --- Floating Bottom-Left Status Toast Pill ---
+        # --- Floating Bottom-Left Status Toast Pill (with optional 1-click Undo action) ---
         self._toast_pill = QFrame(self)
         self._toast_pill.setObjectName("velvetToastPill")
         tl = QHBoxLayout(self._toast_pill)
-        tl.setContentsMargins(12, 6, 12, 6)
+        tl.setContentsMargins(12, 6, 10, 6)
+        tl.setSpacing(8)
         self._lbl_toast = QLabel("")
         self._lbl_toast.setStyleSheet("color: #77FEFC; font-weight: 700; font-size: 12px;")
         tl.addWidget(self._lbl_toast)
+        self.btn_toast_action = _pill_btn("Urungkan", "Batalkan tindakan terakhir", min_w=68, height=24)
+        self.btn_toast_action.setStyleSheet("""
+            QPushButton {
+                background: #14428A;
+                color: #FFFFFF;
+                border: 1px solid #16CFFB;
+                border-radius: 11px;
+                padding: 2px 10px;
+                font-size: 11px;
+                font-weight: 800;
+            }
+            QPushButton:hover {
+                background: #16CFFB;
+                color: #020B1F;
+            }
+        """)
+        self.btn_toast_action.clicked.connect(self._on_toast_action_clicked)
+        self.btn_toast_action.setVisible(False)
+        tl.addWidget(self.btn_toast_action)
         self._toast_pill.setVisible(False)
 
         # --- 120Hz Spring Overlay Effects & Motion Engine (0% CPU at rest) ---
@@ -1345,10 +1404,20 @@ class VelvetNotesEditorWidget(QWidget):
             return False
 
         key = event.key()
-        if key == Qt.Key.Key_Escape and self._pen_popover_open:
-            self._set_pen_popover_open(False)
-            event.accept()
-            return True
+        if key == Qt.Key.Key_Escape:
+            if self._pen_popover_open:
+                self._set_pen_popover_open(False)
+                event.accept()
+                return True
+            if not self._lasso.is_empty:
+                self._lasso = LassoSelection()
+                self._sync_ui_and_canvas()
+                event.accept()
+                return True
+            if self._page_strip_open:
+                self._toggle_page_strip()
+                event.accept()
+                return True
 
         if key == Qt.Key.Key_Space:
             if not event.isAutoRepeat():
@@ -1626,8 +1695,8 @@ class VelvetNotesEditorWidget(QWidget):
 
         if self._page_strip.isVisible():
             t_strip = clamp(self._strip_spring.value, 0.0, 1.0)
-            sw = 136
-            sh = min(h - 140, max(240, int(h * 0.65)))
+            sw = 186
+            sh = min(h - 140, max(280, int(h * 0.68)))
             strip_dx = int(round((1.0 - t_strip) * (sw + 14)))
             self._page_strip.setGeometry(w - sw + strip_dx, (h - sh) // 2, sw, sh)
             self._page_strip.raise_()
@@ -1666,6 +1735,8 @@ class VelvetNotesEditorWidget(QWidget):
         self._pdf_cache.clear()
         self._lasso = LassoSelection()
         self._has_unsaved = False
+        self._page_undo_state = None
+        self._toast_action_cb = None
         self._pen_popover_open = False
         self._page_strip_open = False
         self._toolbar_collapsed = False
@@ -1683,6 +1754,7 @@ class VelvetNotesEditorWidget(QWidget):
         self._load_tool_prefs_for_doc(doc)
         self.reload_shortcuts()
         self.canvas.reset_viewport_fit()
+        self._update_save_status_indicator()
         self._sync_ui_and_canvas(fit_view=False)
         self._refresh_page_strip()
         self._layout_overlays()
@@ -1802,6 +1874,12 @@ class VelvetNotesEditorWidget(QWidget):
         )
         self.btn_hl.setChecked(is_draw and pen_t == PenTool.HIGHLIGHTER)
         self.btn_eraser.setChecked(is_draw and pen_t.is_eraser)
+        if is_draw and pen_t == PenTool.ERASER_AREA:
+            self.btn_eraser.setText("⌫ Area")
+        elif is_draw and pen_t == PenTool.ERASER_STROKE:
+            self.btn_eraser.setText("⌫ Coretan")
+        else:
+            self.btn_eraser.setText("⌫ Hapus")
         self.btn_lasso.setChecked(self._tool_state.interaction_mode == CanvasInteractionMode.LASSO)
         self.btn_text.setChecked(self._tool_state.interaction_mode == CanvasInteractionMode.TEXT_PLACE)
         self.btn_hand.setChecked(self._tool_state.interaction_mode == CanvasInteractionMode.HAND_PAN)
@@ -1819,13 +1897,14 @@ class VelvetNotesEditorWidget(QWidget):
 
         # Bottom page controls (hidden in INFINITE mode)
         show_pages = self._doc.mode != PageMode.INFINITE
-        for w in (self.btn_prev_pg, self.lbl_page_num, self.btn_next_pg, self.btn_add_pg, self.btn_strip_toggle):
+        for w in (self.btn_prev_pg, self.lbl_page_num, self.btn_next_pg, self._pg_div, self.btn_add_pg, self.btn_strip_toggle):
             w.setVisible(show_pages)
         if show_pages:
             self.lbl_page_num.setText(f"{self._current_page_idx + 1} / {len(self._doc.pages)}")
             self.btn_prev_pg.setEnabled(self._current_page_idx > 0)
             self.btn_next_pg.setEnabled(self._current_page_idx < len(self._doc.pages) - 1)
             self.btn_strip_toggle.setChecked(self._page_strip_open)
+            self._sync_page_strip_buttons()
         else:
             self._page_strip_open = False
             self._set_overlay_target(self._strip_spring, self._page_strip, self._fx_strip, False, instant=True)
@@ -1912,8 +1991,23 @@ class VelvetNotesEditorWidget(QWidget):
                 favorites=self._custom_favorites,
             )
 
+    def _update_save_status_indicator(self) -> None:
+        if self._has_unsaved:
+            self.lbl_save_status.setText("●")
+            self.lbl_save_status.setToolTip("Menyimpan perubahan secara otomatis...")
+            self.lbl_save_status.setStyleSheet(
+                "color: #FFB454; font-size: 11px; font-weight: 800; padding: 0 5px; background: transparent;"
+            )
+        else:
+            self.lbl_save_status.setText("✓")
+            self.lbl_save_status.setToolTip("Semua perubahan tersimpan")
+            self.lbl_save_status.setStyleSheet(
+                "color: #36D6C7; font-size: 11px; font-weight: 800; padding: 0 5px; background: transparent;"
+            )
+
     def _schedule_autosave(self) -> None:
         self._has_unsaved = True
+        self._update_save_status_indicator()
         self._autosave_timer.start(1800)
 
     def save_now(self) -> bool:
@@ -1922,6 +2016,7 @@ class VelvetNotesEditorWidget(QWidget):
             return False
         ok = self._repo.save_note(self._doc, pdf_exporter=export_note_to_pdf)
         self._has_unsaved = False
+        self._update_save_status_indicator()
         if ok and self._doc.linked_pdf_rel_path:
             self.document_saved.emit(self._doc.linked_pdf_rel_path)
         return ok
@@ -2280,10 +2375,35 @@ class VelvetNotesEditorWidget(QWidget):
         self._sync_ui_and_canvas(fit_view=True)
         self._refresh_page_strip()
 
-    def add_new_page_after_current(self) -> None:
-        if self._doc is None or self._doc.mode == PageMode.INFINITE:
+    def _remap_undo_on_insert(self, insert_at: int) -> None:
+        self._undo_managers = {
+            (k + 1 if k >= insert_at else k): v
+            for k, v in self._undo_managers.items()
+        }
+
+    def _remap_undo_on_delete(self, del_idx: int) -> None:
+        self._undo_managers = {
+            (k - 1 if k > del_idx else k): v
+            for k, v in self._undo_managers.items()
+            if k != del_idx
+        }
+
+    def _remap_undo_on_move(self, from_idx: int, to_idx: int) -> None:
+        if self._doc is None:
             return
-        insert_at = max(0, min(len(self._doc.pages), self._current_page_idx + 1))
+        order = list(range(len(self._doc.pages)))
+        moved = order.pop(from_idx)
+        order.insert(to_idx, moved)
+        self._undo_managers = {
+            new_i: self._undo_managers[old_i]
+            for new_i, old_i in enumerate(order)
+            if old_i in self._undo_managers
+        }
+
+    def insert_blank_page(self, at_idx: int) -> bool:
+        if self._doc is None or self._doc.mode == PageMode.INFINITE:
+            return False
+        insert_at = max(0, min(len(self._doc.pages), int(at_idx)))
         ref = self._current_page()
         new_pg = NotePage(
             index=insert_at,
@@ -2291,15 +2411,210 @@ class VelvetNotesEditorWidget(QWidget):
             height_pt=ref.height_pt if ref else self._doc.page_size_preset.height_pt,
             pdf_page_index=None,
         )
+        self._remap_undo_on_insert(insert_at)
         self._doc.pages.insert(insert_at, new_pg)
         for i, p in enumerate(self._doc.pages):
             p.index = i
+        self._doc.updated_at_ms = now_ms()
         self._current_page_idx = insert_at
+        self._lasso = LassoSelection()
+        self._page_undo_state = ("added", insert_at, None, None)
+        self._sync_ui_and_canvas(fit_view=True)
+        self._refresh_page_strip()
+        self._schedule_autosave()
+        self._show_toast(
+            f"Halaman {insert_at + 1} ditambahkan",
+            action_label="Urungkan",
+            action_cb=self.undo_last_page_action,
+        )
+        return True
+
+    def add_new_page_after_current(self) -> None:
+        self.insert_blank_page(self._current_page_idx + 1)
+
+    def delete_page(self, idx: int, *, confirm_if_non_empty: bool = True) -> bool:
+        if self._doc is None or self._doc.mode == PageMode.INFINITE:
+            return False
+        if len(self._doc.pages) <= 1:
+            self._show_toast("Halaman terakhir tidak bisa dihapus — gunakan Kosongkan Coretan.")
+            return False
+        if not (0 <= idx < len(self._doc.pages)):
+            return False
+
+        target = self._doc.pages[idx]
+        has_content = target.item_count > 0 or target.pdf_page_index is not None
+        if confirm_if_non_empty and has_content:
+            title = f"Slide {target.pdf_page_index + 1}" if target.pdf_page_index is not None else f"Halaman {idx + 1}"
+            detail = (
+                f"{title} memiliki {target.item_count} elemen coretan/teks/gambar."
+                if target.item_count > 0
+                else f"{title} merupakan halaman PDF asli."
+            )
+            ans = QMessageBox.question(
+                self,
+                "Hapus Halaman?",
+                f"Yakin ingin menghapus {title}?\n{detail}\n\nKamu tetap bisa klik 'Urungkan' segera setelah dihapus.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return False
+
+        deleted_clone = target.clone()
+        deleted_mgr = self._undo_managers.get(idx)
+        self._doc.pages.pop(idx)
+        self._remap_undo_on_delete(idx)
+        for i, p in enumerate(self._doc.pages):
+            p.index = i
+        self._doc.updated_at_ms = now_ms()
+        if idx < self._current_page_idx:
+            self._current_page_idx = max(0, self._current_page_idx - 1)
+        else:
+            self._current_page_idx = max(0, min(self._current_page_idx, len(self._doc.pages) - 1))
+        self._lasso = LassoSelection()
+        self._page_undo_state = ("deleted", idx, deleted_clone, deleted_mgr)
+        self._sync_ui_and_canvas(fit_view=True)
+        self._refresh_page_strip()
+        self._schedule_autosave()
+        self._show_toast(
+            f"Halaman {idx + 1} dihapus",
+            action_label="Urungkan",
+            action_cb=self.undo_last_page_action,
+        )
+        return True
+
+    def duplicate_page(self, idx: int) -> bool:
+        if self._doc is None or self._doc.mode == PageMode.INFINITE:
+            return False
+        if not (0 <= idx < len(self._doc.pages)):
+            return False
+        dup = self._doc.pages[idx].clone()
+        for st in dup.strokes:
+            st.id = str(uuid.uuid4())
+        for tb in dup.text_boxes:
+            tb.id = str(uuid.uuid4())
+        for im in dup.images:
+            im.id = str(uuid.uuid4())
+        insert_at = idx + 1
+        self._remap_undo_on_insert(insert_at)
+        self._doc.pages.insert(insert_at, dup)
+        for i, p in enumerate(self._doc.pages):
+            p.index = i
+        self._doc.updated_at_ms = now_ms()
+        self._current_page_idx = insert_at
+        self._lasso = LassoSelection()
+        self._page_undo_state = ("added", insert_at, None, None)
+        self._sync_ui_and_canvas(fit_view=True)
+        self._refresh_page_strip()
+        self._schedule_autosave()
+        self._show_toast(
+            f"Halaman {idx + 1} diduplikat",
+            action_label="Urungkan",
+            action_cb=self.undo_last_page_action,
+        )
+        return True
+
+    def move_page(self, from_idx: int, to_idx: int) -> bool:
+        if self._doc is None or self._doc.mode == PageMode.INFINITE:
+            return False
+        n = len(self._doc.pages)
+        if not (0 <= from_idx < n and 0 <= to_idx < n) or from_idx == to_idx:
+            return False
+        self._remap_undo_on_move(from_idx, to_idx)
+        pg = self._doc.pages.pop(from_idx)
+        self._doc.pages.insert(to_idx, pg)
+        for i, p in enumerate(self._doc.pages):
+            p.index = i
+        if self._current_page_idx == from_idx:
+            self._current_page_idx = to_idx
+        elif from_idx < self._current_page_idx <= to_idx:
+            self._current_page_idx -= 1
+        elif to_idx <= self._current_page_idx < from_idx:
+            self._current_page_idx += 1
+        self._doc.updated_at_ms = now_ms()
+        self._page_undo_state = None
         self._lasso = LassoSelection()
         self._sync_ui_and_canvas(fit_view=True)
         self._refresh_page_strip()
         self._schedule_autosave()
-        self._show_toast(f"Halaman {insert_at + 1} ditambahkan")
+        self._show_toast(f"Halaman dipindah ke posisi {to_idx + 1}")
+        return True
+
+    def clear_page(self, idx: int) -> bool:
+        if self._doc is None or not (0 <= idx < len(self._doc.pages)):
+            return False
+        target = self._doc.pages[idx]
+        if target.item_count == 0:
+            self._show_toast("Halaman sudah kosong")
+            return False
+        self._undo_mgr(idx).record_before_change(target)
+        cleared = target.clone()
+        cleared.strokes.clear()
+        cleared.text_boxes.clear()
+        cleared.images.clear()
+        self._doc.pages[idx] = cleared
+        self._doc.updated_at_ms = now_ms()
+        if idx == self._current_page_idx:
+            self._lasso = LassoSelection()
+        self._sync_ui_and_canvas()
+        self._refresh_page_strip()
+        self._schedule_autosave()
+        self._show_toast(f"Coretan Halaman {idx + 1} dikosongkan (Ctrl+Z untuk batal)")
+        return True
+
+    def undo_last_page_action(self) -> bool:
+        if self._doc is None or self._page_undo_state is None:
+            return False
+        kind, idx, saved_page, saved_mgr = self._page_undo_state
+        self._page_undo_state = None
+        if kind == "added":
+            if len(self._doc.pages) <= 1 or not (0 <= idx < len(self._doc.pages)):
+                return False
+            self._doc.pages.pop(idx)
+            self._remap_undo_on_delete(idx)
+            for i, p in enumerate(self._doc.pages):
+                p.index = i
+            self._doc.updated_at_ms = now_ms()
+            self._current_page_idx = max(0, min(idx - 1, len(self._doc.pages) - 1))
+            self._lasso = LassoSelection()
+            self._sync_ui_and_canvas(fit_view=True)
+            self._refresh_page_strip()
+            self._schedule_autosave()
+            self._show_toast("Penambahan halaman dibatalkan")
+            return True
+        if kind == "deleted" and saved_page is not None:
+            insert_at = max(0, min(len(self._doc.pages), idx))
+            self._remap_undo_on_insert(insert_at)
+            restored = saved_page.clone()
+            self._doc.pages.insert(insert_at, restored)
+            if saved_mgr is not None:
+                self._undo_managers[insert_at] = saved_mgr
+            for i, p in enumerate(self._doc.pages):
+                p.index = i
+            self._doc.updated_at_ms = now_ms()
+            self._current_page_idx = insert_at
+            self._lasso = LassoSelection()
+            self._sync_ui_and_canvas(fit_view=True)
+            self._refresh_page_strip()
+            self._schedule_autosave()
+            self._show_toast(f"Halaman {insert_at + 1} dikembalikan")
+            return True
+        return False
+
+    def _sync_page_strip_buttons(self) -> None:
+        if self._doc is None:
+            return
+        total = len(self._doc.pages)
+        idx = self._current_page_idx
+        page = self._current_page()
+        self.btn_pg_up.setEnabled(idx > 0)
+        self.btn_pg_down.setEnabled(idx < total - 1)
+        self.btn_pg_dup.setEnabled(total > 0)
+        self.btn_pg_clear.setEnabled(page is not None and page.item_count > 0)
+        self.btn_pg_del.setEnabled(total > 1)
+        self.btn_pg_del.setToolTip(
+            "Hapus halaman aktif" if total > 1 else "Halaman terakhir tidak bisa dihapus — gunakan 🧹 Kosongkan"
+        )
 
     def _refresh_page_strip(self) -> None:
         if self._doc is None:
@@ -2309,18 +2624,80 @@ class VelvetNotesEditorWidget(QWidget):
         for p in self._doc.pages:
             title = f"Slide {p.pdf_page_index + 1}" if p.pdf_page_index is not None else f"Hal {p.index + 1}"
             cnt = p.item_count
-            label = f"{title}\n{cnt} coretan" if cnt else title
-            it = QListWidgetItem(label)
+            if cnt > 0:
+                sub = f"{cnt} elemen"
+            elif p.pdf_page_index is not None:
+                sub = "(Asli)"
+            else:
+                sub = "(Kosong)"
+            it = QListWidgetItem(f"{title}\n{sub}")
             it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            it.setSizeHint(QSize(108, 48))
+            it.setSizeHint(QSize(148, 46))
             self._page_list.addItem(it)
         if 0 <= self._current_page_idx < self._page_list.count():
             self._page_list.setCurrentRow(self._current_page_idx)
         self._page_list.blockSignals(False)
+        self._sync_page_strip_buttons()
 
     def _on_page_strip_clicked(self, row: int) -> None:
         if row >= 0:
             self.go_to_page(row)
+
+    def _show_page_context_menu(self, pos) -> None:
+        if self._doc is None or self._doc.mode == PageMode.INFINITE:
+            return
+        item = self._page_list.itemAt(pos)
+        if item is None:
+            return
+        row = self._page_list.row(item)
+        total = len(self._doc.pages)
+        if not (0 <= row < total):
+            return
+        page = self._doc.pages[row]
+
+        menu = QMenu(self)
+        menu.setStyleSheet("""
+            QMenu {
+                background: #061842;
+                color: #F0FAFF;
+                border: 1px solid #16CFFB;
+                border-radius: 8px;
+                padding: 4px;
+            }
+            QMenu::item { padding: 6px 14px; border-radius: 5px; }
+            QMenu::item:selected { background: #14428A; color: #77FEFC; }
+            QMenu::item:disabled { color: #4A6D9A; }
+            QMenu::separator { height: 1px; background: #14428A; margin: 4px 8px; }
+        """)
+        act_ins_before = menu.addAction("＋ Sisipkan Halaman Sebelum")
+        act_ins_after = menu.addAction("＋ Sisipkan Halaman Sesudah")
+        act_dup = menu.addAction("⧉ Duplikat Halaman")
+        menu.addSeparator()
+        act_up = menu.addAction("↑ Pindah ke Atas")
+        act_up.setEnabled(row > 0)
+        act_down = menu.addAction("↓ Pindah ke Bawah")
+        act_down.setEnabled(row < total - 1)
+        menu.addSeparator()
+        act_clear = menu.addAction("🧹 Kosongkan Coretan")
+        act_clear.setEnabled(page.item_count > 0)
+        act_del = menu.addAction("🗑 Hapus Halaman")
+        act_del.setEnabled(total > 1)
+
+        chosen = menu.exec(self._page_list.viewport().mapToGlobal(pos))
+        if chosen == act_ins_before:
+            self.insert_blank_page(row)
+        elif chosen == act_ins_after:
+            self.insert_blank_page(row + 1)
+        elif chosen == act_dup:
+            self.duplicate_page(row)
+        elif chosen == act_up:
+            self.move_page(row, row - 1)
+        elif chosen == act_down:
+            self.move_page(row, row + 1)
+        elif chosen == act_clear:
+            self.clear_page(row)
+        elif chosen == act_del:
+            self.delete_page(row)
 
     # ------------------------------------------------------------ Doc Options
     def _open_doc_options(self) -> None:
@@ -2436,6 +2813,10 @@ class VelvetNotesEditorWidget(QWidget):
                 self.open_pdf_external.emit(str(p))
 
     # ------------------------------------------------------------ Canvas Events
+    def _on_canvas_interaction_started(self) -> None:
+        if self._pen_popover_open:
+            self._set_pen_popover_open(False)
+
     def _on_zoom_changed(self, scale: float) -> None:
         self.btn_zoom.setText(f"{int(round(scale * 100))}%")
         self._layout_overlays()
@@ -2479,11 +2860,35 @@ class VelvetNotesEditorWidget(QWidget):
     def _on_auto_shape_snapped(self, shape_type: RecognizedShapeType) -> None:
         self._show_toast(f"Auto-Shape: {shape_type.label_id}")
 
-    def _show_toast(self, msg: str) -> None:
+    def _show_toast(
+        self,
+        msg: str,
+        *,
+        action_label: str | None = None,
+        action_cb: Callable[[], None] | None = None,
+        duration_ms: int | None = None,
+    ) -> None:
         self._lbl_toast.setText(msg)
+        self._toast_action_cb = action_cb if (action_label and action_cb is not None) else None
+        if self._toast_action_cb is not None and action_label:
+            self.btn_toast_action.setText(action_label)
+            self.btn_toast_action.setVisible(True)
+            timeout = duration_ms if duration_ms is not None else 4800
+        else:
+            self.btn_toast_action.setVisible(False)
+            timeout = duration_ms if duration_ms is not None else 2100
         self._set_overlay_target(self._toast_spring, self._toast_pill, self._fx_toast, True)
         self._layout_overlays()
-        self._toast_timer.start(2100)
+        self._toast_timer.start(timeout)
+
+    def _on_toast_action_clicked(self) -> None:
+        cb = self._toast_action_cb
+        self._toast_action_cb = None
+        self._toast_timer.stop()
+        self._hide_toast()
+        if cb is not None:
+            cb()
 
     def _hide_toast(self) -> None:
+        self._toast_action_cb = None
         self._set_overlay_target(self._toast_spring, self._toast_pill, self._fx_toast, False)

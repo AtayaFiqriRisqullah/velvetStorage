@@ -96,6 +96,7 @@ SETTINGS_DEFAULTS: dict = {
     "drive_folder_id": "",                   # Target Google Drive folder ID chosen by user
     "drive_folder_name": "",                 # Target Google Drive folder display path/name
     "drive_credentials_path": "",            # Optional custom path to credentials.json
+    "drive_sync_folders": [],                # Empty = sync all folders; non-empty = selective local rel folder paths
 
     # Morgana Companion Integration
     "morgana_data_dir": "",                  # Folder containing Morgana's tasks.json / notes.json
@@ -242,6 +243,7 @@ class SettingsStore:
         d["velvet_notes_tool_colors"] = {}
         d["velvet_notes_tool_widths"] = {}
         d["velvet_notes_shortcuts"] = {}
+        d["drive_sync_folders"] = []
         return d
 
     def load(self) -> None:
@@ -314,6 +316,14 @@ class SettingsStore:
                             continue
                         cleaned_map[aid] = seq_list
                     self.data[key] = cleaned_map
+            elif key == "drive_sync_folders":
+                if isinstance(value, (list, tuple)):
+                    seen_f: list[str] = []
+                    for item in value:
+                        s = str(item or "").strip().replace("\\", "/").strip("/")
+                        if s and s not in seen_f:
+                            seen_f.append(s[:256])
+                    self.data[key] = seen_f[:200]
             elif key == "ignore_patterns":
                 if isinstance(value, (list, tuple)):
                     cleaned = [str(x).strip() for x in value if str(x).strip()]

@@ -616,6 +616,130 @@ class VelvetNotesCoreTests(unittest.TestCase):
         ed.close()
         app.processEvents()
 
+    def test_page_management_delete_undo_move_duplicate_clear_and_ux(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtCore import QPoint, QPointF, Qt
+        from PyQt6.QtGui import QKeyEvent, QMouseEvent
+        from PyQt6.QtWidgets import QApplication
+        from velvet_notes_editor import VelvetNotesEditorWidget
+        from velvet_notes_hub import _NoteCard
+        from velvet_notes_model import NoteSummary
+        from velvet_notes_render import export_note_to_pdf
+
+        app = QApplication.instance() or QApplication([])
+        settings = SettingsStore(self.base / "settings_pages.json")
+        repo = VelvetNotesRepo(self.vault)
+        doc = repo.create_new_note("Uji Manajemen Halaman", "Velvet Notes", pdf_exporter=export_note_to_pdf)
+
+        ed = VelvetNotesEditorWidget(settings)
+        ed.resize(1180, 740)
+        ed.open_document(repo, doc)
+        ed.show()
+        app.processEvents()
+
+        # 1. Live save status indicator starts saved ("✓"), turns pending ("●") on stroke, returns to "✓" on save
+        self.assertEqual(ed.lbl_save_status.text(), "✓")
+        s1 = _make_sample_stroke([(40.0, 50.0), (140.0, 50.0)], color=0xFF102A43)
+        ed._on_stroke_committed(s1)
+        self.assertEqual(ed.lbl_save_status.text(), "●")
+        self.assertEqual(len(ed._doc.pages[0].strokes), 1)
+        self.assertTrue(ed.save_now())
+        self.assertEqual(ed.lbl_save_status.text(), "✓")
+
+        # 2. Cannot delete the only remaining page
+        self.assertFalse(ed.delete_page(0, confirm_if_non_empty=False))
+        self.assertEqual(len(ed._doc.pages), 1)
+
+        # 3. Accidental add page -> 1-click Undo ("Urungkan") inside Toast removes it cleanly!
+        ed.add_new_page_after_current()
+        self.assertEqual(len(ed._doc.pages), 2)
+        self.assertEqual(ed._current_page_idx, 1)
+        self.assertTrue(ed.btn_toast_action.isVisible())
+        self.assertEqual(ed.btn_toast_action.text(), "Urungkan")
+        ed._on_toast_action_clicked()
+        self.assertEqual(len(ed._doc.pages), 1)
+        self.assertEqual(ed._current_page_idx, 0)
+
+        # 4. Add blank page -> instant delete without confirmation -> Undo restores it
+        ed.add_new_page_after_current()
+        self.assertEqual(len(ed._doc.pages), 2)
+        self.assertTrue(ed.delete_page(1, confirm_if_non_empty=True))  # Blank page skips dialog!
+        self.assertEqual(len(ed._doc.pages), 1)
+        self.assertTrue(ed.undo_last_page_action())
+        self.assertEqual(len(ed._doc.pages), 2)
+
+        # 5. Duplicate page creates independent stroke UUIDs
+        ed.go_to_page(0)
+        self.assertTrue(ed.duplicate_page(0))
+        self.assertEqual(len(ed._doc.pages), 3)
+        self.assertEqual(len(ed._doc.pages[1].strokes), 1)
+        self.assertNotEqual(ed._doc.pages[0].strokes[0].id, ed._doc.pages[1].strokes[0].id)
+
+        # 6. Reorder active page (move_page 0 -> 2) follows focus & preserves per-page UndoRedoManager mapping!
+        ed.go_to_page(0)
+        self.assertTrue(ed._undo_mgr(0).can_undo)
+        self.assertTrue(ed.move_page(0, 2))
+        self.assertEqual(ed._current_page_idx, 2)
+        self.assertEqual(ed._doc.pages[2].strokes[0].id, s1.id)
+        self.assertTrue(ed._undo_mgr(2).can_undo)
+
+        # 7. Clear page empties content and is undoable via Ctrl+Z (undo())!
+        self.assertTrue(ed.clear_page(2))
+        self.assertEqual(ed._doc.pages[2].item_count, 0)
+        ed.undo()
+        self.assertEqual(len(ed._doc.pages[2].strokes), 1)
+
+        # 8. Eraser button explicitly displays active sub-mode ("⌫ Coretan" / "⌫ Area")
+        ed._select_pen_tool(PenTool.ERASER_STROKE)
+        self.assertEqual(ed.btn_eraser.text(), "⌫ Coretan")
+        ed._select_pen_tool(PenTool.ERASER_AREA)
+        self.assertEqual(ed.btn_eraser.text(), "⌫ Area")
+        ed._select_pen_tool(PenTool.BALLPOINT)
+        self.assertEqual(ed.btn_eraser.text(), "⌫ Hapus")
+
+        # 9. Drawing / interacting on canvas auto-dismisses open Pen Popover smoothly
+        ed._set_pen_popover_open(True)
+        self.assertTrue(ed._pen_popover_open)
+        ed.canvas.canvas_interaction_started.emit()
+        self.assertFalse(ed._pen_popover_open)
+
+        # 10. Smart Esc cascade closes Page Strip cleanly
+        ed._toggle_page_strip()
+        self.assertTrue(ed._page_strip_open)
+        ev_esc = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        self.assertTrue(ed._handle_editor_key_press(ev_esc))
+        self.assertFalse(ed._page_strip_open)
+
+        # 11. Single-click on _NoteCard emits open_clicked immediately (stylus-friendly)
+        ed.save_now()
+        opened_ids: list[str] = []
+        summary = repo.list_notes()[0]
+        card = _NoteCard(summary, None)
+        card.open_clicked.connect(opened_ids.append)
+        press_ev = QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress,
+            QPointF(100.0, 60.0),
+            QPointF(100.0, 60.0),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        rel_ev = QMouseEvent(
+            QMouseEvent.Type.MouseButtonRelease,
+            QPointF(100.0, 60.0),
+            QPointF(100.0, 60.0),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        card.mousePressEvent(press_ev)
+        card.mouseReleaseEvent(rel_ev)
+        self.assertEqual(opened_ids, [summary.note_id])
+        card.close()
+
+        ed.close()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

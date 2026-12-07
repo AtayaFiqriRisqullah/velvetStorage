@@ -28,6 +28,8 @@ data class VelvetSettings(
     val autoSyncEnabled: Boolean = true,
     val wifiOnlySync: Boolean = false,
     val syncIntervalMinutes: Int = 15,
+    // Empty set = backup/sync ALL folders (default); non-empty = selective folder backup
+    val selectedSyncFolders: Set<String> = emptySet(),
     val lastSyncTimestampMs: Long = 0L,
     val lastSyncMessage: String = "Belum pernah sinkronisasi",
     val stylusOnlyDraw: Boolean = true,
@@ -91,6 +93,13 @@ class SettingsStore(context: Context) {
             .mapNotNull { it.trim().toLongOrNull(16)?.toInt() }
             .distinct()
             .take(8)
+        val syncFolders = prefs.getString(KEY_SELECTED_SYNC_FOLDERS, "")
+            .orEmpty()
+            .split("\n")
+            .map { it.trim().replace('\\', '/').trim('/') }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .toSet()
 
         val rememberedColors = mutableMapOf<PenTool, Int>()
         val rememberedWidths = mutableMapOf<PenTool, Float>()
@@ -119,6 +128,7 @@ class SettingsStore(context: Context) {
             autoSyncEnabled = prefs.getBoolean(KEY_AUTO_SYNC, true),
             wifiOnlySync = prefs.getBoolean(KEY_WIFI_ONLY, false),
             syncIntervalMinutes = prefs.getInt(KEY_SYNC_INTERVAL, 15).coerceIn(15, 240),
+            selectedSyncFolders = syncFolders,
             lastSyncTimestampMs = prefs.getLong(KEY_LAST_SYNC_MS, 0L),
             lastSyncMessage = prefs.getString(KEY_LAST_SYNC_MSG, "Belum pernah sinkronisasi").orEmpty(),
             stylusOnlyDraw = prefs.getBoolean(KEY_STYLUS_ONLY, true),
@@ -140,6 +150,12 @@ class SettingsStore(context: Context) {
     }
 
     private fun save(s: VelvetSettings) {
+        val cleanedFolders = s.selectedSyncFolders
+            .map { it.trim().replace('\\', '/').trim('/') }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .sorted()
+            .take(200)
         val editor = prefs.edit()
             .putString(KEY_ACCOUNT_EMAIL, s.googleAccountEmail)
             .putString(KEY_ACCOUNT_NAME, s.googleAccountName)
@@ -154,6 +170,7 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_AUTO_SYNC, s.autoSyncEnabled)
             .putBoolean(KEY_WIFI_ONLY, s.wifiOnlySync)
             .putInt(KEY_SYNC_INTERVAL, s.syncIntervalMinutes.coerceIn(15, 240))
+            .putString(KEY_SELECTED_SYNC_FOLDERS, cleanedFolders.joinToString("\n"))
             .putLong(KEY_LAST_SYNC_MS, s.lastSyncTimestampMs)
             .putString(KEY_LAST_SYNC_MSG, s.lastSyncMessage)
             .putBoolean(KEY_STYLUS_ONLY, s.stylusOnlyDraw)
@@ -205,6 +222,7 @@ class SettingsStore(context: Context) {
         private const val KEY_AUTO_SYNC = "auto_sync_enabled"
         private const val KEY_WIFI_ONLY = "wifi_only_sync"
         private const val KEY_SYNC_INTERVAL = "sync_interval_min"
+        private const val KEY_SELECTED_SYNC_FOLDERS = "selected_sync_folders"
         private const val KEY_LAST_SYNC_MS = "last_sync_ms"
         private const val KEY_LAST_SYNC_MSG = "last_sync_msg"
         private const val KEY_STYLUS_ONLY = "stylus_only_draw"

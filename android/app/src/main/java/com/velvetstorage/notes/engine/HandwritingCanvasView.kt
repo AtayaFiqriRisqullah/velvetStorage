@@ -94,6 +94,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     var onZoomChanged: ((Float) -> Unit)? = null
     var onZoomSettledForPdf: ((Float) -> Unit)? = null
     var onAutoShapeSnapped: ((RecognizedShapeType) -> Unit)? = null
+    var onCanvasInteractionStarted: (() -> Unit)? = null
 
     // World -> Screen transform
     private var zoomScale = 1.0f
@@ -581,6 +582,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val actionMasked = event.actionMasked
+        if (actionMasked == MotionEvent.ACTION_DOWN) {
+            onCanvasInteractionStarted?.invoke()
+        }
         val pointerCount = event.pointerCount
         val primaryToolType = event.getToolType(0)
         val isStylus = primaryToolType == MotionEvent.TOOL_TYPE_STYLUS ||

@@ -73,11 +73,19 @@ class DriveSyncManager(
     },
 ) {
 
-    suspend fun sync(rootFolderId: String): SyncSummary {
+    suspend fun sync(
+        rootFolderId: String,
+        selectedFolders: Set<String> = emptySet(),
+    ): SyncSummary {
         if (rootFolderId.isBlank()) {
             return SyncSummary(ok = false, errors = 1, message = "Folder Google Drive belum dipilih.")
         }
         vaultPaths.ensureDirs()
+
+        val normalizedSelected = selectedFolders
+            .map { AcademicFolderHelper.normalizeRelPath(it) }
+            .filter { it.isNotBlank() }
+            .toSet()
 
         var uploaded = 0
         var downloaded = 0
@@ -105,7 +113,8 @@ class DriveSyncManager(
                     .startsWith("${AcademicFolderHelper.VELVET_PDF_ORIGINALS_DIR}/")
             }
             val remotePdfs = remoteTree.filter {
-                AcademicFolderHelper.isAcademicPdfPath(it.relPath)
+                AcademicFolderHelper.isAcademicPdfPath(it.relPath) &&
+                    matchesSelectedFolders(it.relPath, normalizedSelected)
             }
 
             // Step 1: Pull any missing `.velvet/assets/` and `.velvet/pdf_originals/`
@@ -161,6 +170,10 @@ class DriveSyncManager(
                 val noteId = rVnote.name.removeSuffix(".vnote.json")
                 if (noteId.isBlank()) continue
                 val existing = store.getById(noteId)
+                if (existing != null && !matchesSelectedFolders(existing.linkedPdfRelPath, normalizedSelected)) {
+                    skipped++
+                    continue
+                }
                 val localVnoteFile = vaultPaths.vnoteFile(noteId)
 
                 val remoteChanged = existing == null ||
@@ -189,10 +202,24 @@ class DriveSyncManager(
                         conflicts++
                     }
                 } else {
-                    driveClient.downloadFile(rVnote.id, localVnoteFile)
-                    val doc = VNoteCodec.readNote(localVnoteFile)
+                    val targetFile = if (normalizedSelected.isNotEmpty() && existing == null) {
+                        File(vaultPaths.strokesDir, "$noteId.peek.tmp")
+                    } else {
+                        localVnoteFile
+                    }
+                    driveClient.downloadFile(rVnote.id, targetFile)
+                    val doc = VNoteCodec.readNote(targetFile)
                     if (doc != null) {
                         val linkedRel = AcademicFolderHelper.normalizeRelPath(doc.linkedPdfRelPath)
+                        if (normalizedSelected.isNotEmpty() && !matchesSelectedFolders(linkedRel, normalizedSelected)) {
+                            if (targetFile != localVnoteFile) targetFile.delete()
+                            skipped++
+                            continue
+                        }
+                        if (targetFile != localVnoteFile) {
+                            targetFile.copyTo(localVnoteFile, overwrite = true)
+                            targetFile.delete()
+                        }
                         val rPdf = remoteByRel[linkedRel]
                         if (rPdf != null) {
                             val localPdf = vaultPaths.pdfFileForRelPath(linkedRel)
@@ -229,6 +256,8 @@ class DriveSyncManager(
                         )
                         store.upsert(entity)
                         downloaded++
+                    } else if (targetFile != localVnoteFile) {
+                        targetFile.delete()
                     }
                 }
             }
@@ -289,10 +318,10 @@ class DriveSyncManager(
                 }
             }
 
-            // Step 5: Push all dirty local notes (assets + pdf_originals + .vnote.json + flattened .pdf)
+            // Step 5: Push all dirty local notes inside selected folders (assets + pdf_originals + .vnote.json + flattened .pdf)
             val allAfterPull = store.getAllNotes()
             for (note in allAfterPull) {
-                if (!note.isDirty) {
+                if (!note.isDirty || !matchesSelectedFolders(note.linkedPdfRelPath, normalizedSelected)) {
                     skipped++
                     continue
                 }
@@ -429,7 +458,7 @@ class DriveSyncManager(
                 )
             }
 
-            val summaryMsg = buildSummaryMessage(uploaded, downloaded, conflicts, relinked)
+            val summaryMsg = buildSummaryMessage(uploaded, downloaded, conflicts, relinked, normalizedSelected.size)
             store.insertSyncLog(
                 SyncLogEntity(
                     ok = true,
@@ -576,12 +605,40 @@ class DriveSyncManager(
         downloaded: Int,
         conflicts: Int,
         relinked: Int,
+        selectedFolderCount: Int = 0,
     ): String {
         val parts = mutableListOf<String>()
         if (uploaded > 0) parts.add("$uploaded diunggah")
         if (downloaded > 0) parts.add("$downloaded diunduh")
         if (relinked > 0) parts.add("$relinked dipindahkan (Auto-Sort)")
         if (conflicts > 0) parts.add("$conflicts salinan konflik aman")
-        return if (parts.isEmpty()) "Semua catatan sudah sinkron" else parts.joinToString(" • ")
+        val base = if (parts.isEmpty()) "Semua catatan sudah sinkron" else parts.joinToString(" • ")
+        return if (selectedFolderCount > 0) "$base ($selectedFolderCount folder terpilih)" else base
+    }
+
+    companion object {
+        const val ROOT_FILES_TOKEN = "__ROOT__"
+
+        fun matchesSelectedFolders(relPath: String, selectedFolders: Set<String>): Boolean {
+            if (selectedFolders.isEmpty()) return true
+            val norm = AcademicFolderHelper.normalizeRelPath(relPath)
+            if (norm.isBlank()) return false
+            if (norm == AcademicFolderHelper.VELVET_HIDDEN_DIR ||
+                norm.startsWith("${AcademicFolderHelper.VELVET_HIDDEN_DIR}/")
+            ) {
+                return true
+            }
+            if (!norm.contains('/')) {
+                return ROOT_FILES_TOKEN in selectedFolders
+            }
+            for (raw in selectedFolders) {
+                val f = AcademicFolderHelper.normalizeRelPath(raw)
+                if (f.isBlank() || f == ROOT_FILES_TOKEN) continue
+                if (norm.equals(f, ignoreCase = true) || norm.startsWith("$f/", ignoreCase = true)) {
+                    return true
+                }
+            }
+            return false
+        }
     }
 }
