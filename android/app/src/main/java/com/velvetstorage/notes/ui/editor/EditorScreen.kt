@@ -11,6 +11,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -64,6 +65,8 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Draw
@@ -76,6 +79,7 @@ import androidx.compose.material.icons.filled.Highlight
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.LibraryAdd
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -669,8 +673,14 @@ fun EditorScreen(
                     IconButton(onClick = { showLassoRecolorDialog = true }, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Default.FormatColorText, "Ganti Warna", tint = VelvetColors.P3RCyan, modifier = Modifier.size(18.dp))
                     }
+                    IconButton(onClick = viewModel::cutLassoSelection, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.ContentCut, "Potong ke Halaman Lain", tint = VelvetColors.Amber, modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = viewModel::copyLassoSelection, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.ContentCopy, "Salin ke Halaman Lain", tint = VelvetColors.P3RAqua, modifier = Modifier.size(18.dp))
+                    }
                     IconButton(onClick = viewModel::duplicateLassoSelection, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Default.ContentCopy, "Duplikat", tint = VelvetColors.Mint, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.LibraryAdd, "Duplikat di Halaman Ini", tint = VelvetColors.Mint, modifier = Modifier.size(18.dp))
                     }
                     IconButton(onClick = viewModel::deleteLassoSelection, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Default.Delete, "Hapus", tint = VelvetColors.P3RCrimson, modifier = Modifier.size(18.dp))
@@ -680,6 +690,81 @@ fun EditorScreen(
                         modifier = Modifier.size(34.dp),
                     ) {
                         Icon(Icons.Default.Check, "Selesai", tint = VelvetColors.P3RCyan, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+
+        // 6b. Floating Cross-Page Paste Pill (elevates smoothly above Lasso Strip if active, otherwise sits right above page switcher)
+        val pastePillBottomPadding by animateDpAsState(
+            targetValue = if (!state.lassoSelection.isEmpty) 132.dp else 68.dp,
+            animationSpec = spring(dampingRatio = 0.80f, stiffness = 520f),
+            label = "pastePillBottom",
+        )
+        AnimatedVisibility(
+            visible = state.clipboardItemCount > 0,
+            enter = slideInVertically(
+                initialOffsetY = { 24 },
+                animationSpec = spring(dampingRatio = 0.80f, stiffness = 520f),
+            ) + scaleIn(initialScale = 0.92f, animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f)) +
+                fadeIn(tween(130)),
+            exit = slideOutVertically(targetOffsetY = { 20 }) + fadeOut(tween(100)),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 14.dp, bottom = pastePillBottomPadding),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = VelvetColors.BgPanel.copy(alpha = 0.96f),
+                border = BorderStroke(1.2.dp, VelvetColors.P3RCyan),
+                shadowElevation = 8.dp,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(start = 6.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                ) {
+                    Surface(
+                        onClick = {
+                            val (cx, cy) = canvasViewRef?.getViewportCenterWorld() ?: (280f to 320f)
+                            viewModel.pasteFromClipboard(cx, cy)
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        color = VelvetColors.P3RCyan,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.ContentPaste,
+                                "Tempel Coretan",
+                                tint = VelvetColors.P3RNavy,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = if (state.clipboardWasCut) {
+                                    "Tempel Potongan (${state.clipboardItemCount})"
+                                } else {
+                                    "Tempel (${state.clipboardItemCount})"
+                                },
+                                color = VelvetColors.P3RNavy,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = viewModel::clearVectorClipboard,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Close,
+                            "Kosongkan Clipboard",
+                            tint = VelvetColors.TextSecondary,
+                            modifier = Modifier.size(15.dp),
+                        )
                     }
                 }
             }

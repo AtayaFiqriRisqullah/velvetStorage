@@ -21,6 +21,7 @@ from velvet_notes_model import (
     CanvasImageItem,
     CanvasTextBox,
     NotePage,
+    PageMode,
     PenTool,
     StrokePoint,
     VectorStroke,
@@ -1012,6 +1013,192 @@ class LassoController:
         updated.text_boxes = [t for t in updated.text_boxes if t.id not in selection.text_box_ids]
         updated.images = [i for i in updated.images if i.id not in selection.image_ids]
         return updated
+
+    @classmethod
+    def extract_clipboard(
+        cls,
+        page: NotePage,
+        selection: LassoSelection,
+        *,
+        source_note_id: str = "",
+        source_page_index: int = -1,
+        was_cut: bool = False,
+    ) -> LassoClipboard | None:
+        """Snapshot selected strokes, text boxes & images into a deep-copied vector clipboard."""
+        if selection.is_empty:
+            return None
+        strokes = [
+            VectorStroke(
+                id=s.id,
+                tool=s.tool,
+                color_argb=s.color_argb,
+                base_width=s.base_width,
+                opacity=s.opacity,
+                points=[StrokePoint(p.x, p.y, p.pressure, p.tilt, p.dt_ms) for p in s.points],
+                is_auto_shape=s.is_auto_shape,
+            )
+            for s in page.strokes
+            if s.id in selection.stroke_ids
+        ]
+        text_boxes = [
+            CanvasTextBox(
+                id=tb.id,
+                text=tb.text,
+                x=tb.x,
+                y=tb.y,
+                width=tb.width,
+                font_size_sp=tb.font_size_sp,
+                color_argb=tb.color_argb,
+                is_bold=tb.is_bold,
+            )
+            for tb in page.text_boxes
+            if tb.id in selection.text_box_ids
+        ]
+        images = [
+            CanvasImageItem(
+                id=im.id,
+                asset_sha256=im.asset_sha256,
+                local_rel_path=im.local_rel_path,
+                x=im.x,
+                y=im.y,
+                width=im.width,
+                height=im.height,
+                rotation_deg=im.rotation_deg,
+            )
+            for im in page.images
+            if im.id in selection.image_ids
+        ]
+        if not strokes and not text_boxes and not images:
+            return None
+        bounds = selection.bounds or cls.compute_bounds(page, selection)
+        return LassoClipboard(
+            strokes=strokes,
+            text_boxes=text_boxes,
+            images=images,
+            bounds=bounds,
+            source_note_id=source_note_id,
+            source_page_index=source_page_index,
+            was_cut=was_cut,
+        )
+
+    @classmethod
+    def paste_clipboard(
+        cls,
+        page: NotePage,
+        clipboard: LassoClipboard,
+        *,
+        page_mode: PageMode = PageMode.PAGED,
+        target_note_id: str = "",
+        target_page_index: int = -1,
+        viewport_center: tuple[float, float] = (280.0, 320.0),
+        same_page_offset: float = 24.0,
+    ) -> tuple[NotePage, LassoSelection]:
+        """Paste vector clipboard onto any page (same page, another page, or another note) with fresh UUIDs."""
+        if clipboard.is_empty:
+            return page, LassoSelection()
+
+        same_page = (
+            bool(target_note_id)
+            and clipboard.source_note_id == target_note_id
+            and clipboard.source_page_index == target_page_index
+        )
+        dx, dy = 0.0, 0.0
+        b = clipboard.bounds
+        if b is not None:
+            if page_mode == PageMode.INFINITE:
+                if same_page and not clipboard.was_cut:
+                    dx = same_page_offset
+                    dy = same_page_offset
+                else:
+                    dx = float(viewport_center[0]) - b.center_x
+                    dy = float(viewport_center[1]) - b.center_y
+            else:
+                if same_page and not clipboard.was_cut:
+                    dx = same_page_offset
+                    dy = same_page_offset
+                # Clamp cleanly inside destination page bounds so cross-size pastes never vanish off-page
+                margin = 12.0
+                pw = max(60.0, float(page.width_pt))
+                ph = max(60.0, float(page.height_pt))
+                if b.right + dx > pw - margin:
+                    dx -= (b.right + dx) - (pw - margin)
+                if b.left + dx < margin:
+                    dx += margin - (b.left + dx)
+                if b.bottom + dy > ph - margin:
+                    dy -= (b.bottom + dy) - (ph - margin)
+                if b.top + dy < margin:
+                    dy += margin - (b.top + dy)
+
+        updated = page.clone()
+        new_s_ids: set[str] = set()
+        new_t_ids: set[str] = set()
+        new_i_ids: set[str] = set()
+
+        for s in clipboard.strokes:
+            cp = VectorStroke(
+                id=str(uuid.uuid4()),
+                tool=s.tool,
+                color_argb=s.color_argb,
+                base_width=s.base_width,
+                opacity=s.opacity,
+                points=[StrokePoint(p.x + dx, p.y + dy, p.pressure, p.tilt, p.dt_ms) for p in s.points],
+                is_auto_shape=s.is_auto_shape,
+            )
+            updated.strokes.append(cp)
+            new_s_ids.add(cp.id)
+
+        for tb in clipboard.text_boxes:
+            cp = CanvasTextBox(
+                id=str(uuid.uuid4()),
+                text=tb.text,
+                x=tb.x + dx,
+                y=tb.y + dy,
+                width=tb.width,
+                font_size_sp=tb.font_size_sp,
+                color_argb=tb.color_argb,
+                is_bold=tb.is_bold,
+            )
+            updated.text_boxes.append(cp)
+            new_t_ids.add(cp.id)
+
+        for im in clipboard.images:
+            cp = CanvasImageItem(
+                id=str(uuid.uuid4()),
+                asset_sha256=im.asset_sha256,
+                local_rel_path=im.local_rel_path,
+                x=im.x + dx,
+                y=im.y + dy,
+                width=im.width,
+                height=im.height,
+                rotation_deg=im.rotation_deg,
+            )
+            updated.images.append(cp)
+            new_i_ids.add(cp.id)
+
+        new_sel = LassoSelection(new_s_ids, new_t_ids, new_i_ids)
+        new_sel.bounds = cls.compute_bounds(updated, new_sel)
+        return updated, new_sel
+
+
+@dataclass
+class LassoClipboard:
+    """In-memory vector clipboard supporting Cut/Copy/Paste across pages and across notes."""
+
+    strokes: list[VectorStroke] = field(default_factory=list)
+    text_boxes: list[CanvasTextBox] = field(default_factory=list)
+    images: list[CanvasImageItem] = field(default_factory=list)
+    bounds: SelectionBounds | None = None
+    source_note_id: str = ""
+    source_page_index: int = -1
+    was_cut: bool = False
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.strokes or self.text_boxes or self.images)
+
+    @property
+    def item_count(self) -> int:
+        return len(self.strokes) + len(self.text_boxes) + len(self.images)
 
 
 # ---------------------------------------------------------------------------

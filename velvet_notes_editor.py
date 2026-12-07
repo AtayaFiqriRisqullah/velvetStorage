@@ -49,6 +49,7 @@ from motion import FrameTicker, Spring, clamp
 from settings_store import SettingsStore
 from velvet_notes_canvas import HandwritingCanvasWidget
 from velvet_notes_engine import (
+    LassoClipboard,
     LassoController,
     LassoSelection,
     RecognizedShapeType,
@@ -964,6 +965,8 @@ class VelvetNotesEditorWidget(QWidget):
         self._has_unsaved = False
         self._page_undo_state: tuple[str, int, NotePage | None, UndoRedoManager | None] | None = None
         self._toast_action_cb: Callable[[], None] | None = None
+        self._vector_clipboard: LassoClipboard | None = None
+        self._os_clipboard_img_key: int | None = None
 
         self.setStyleSheet(_PILL_FRAME_QSS)
         self._build_ui()
@@ -1239,7 +1242,9 @@ class VelvetNotesEditorWidget(QWidget):
             ("−", "Perkecil (0.85x)", lambda: self._scale_lasso(0.85), False),
             ("+", "Perbesar (1.18x)", lambda: self._scale_lasso(1.18), False),
             ("🎨 Warna", "Ganti Warna Terpilih", self._recolor_lasso_dialog, False),
-            ("⧉ Duplikat", "Duplikat Terpilih", self._duplicate_lasso, False),
+            ("✂ Potong", "Potong ke Halaman Lain (Ctrl+X)", self._cut_lasso, False),
+            ("📋 Salin", "Salin ke Halaman Lain (Ctrl+C)", self._copy_lasso, False),
+            ("⧉ Duplikat", "Duplikat di Halaman Ini", self._duplicate_lasso, False),
             ("🗑 Hapus", "Hapus Terpilih (Del)", self._delete_lasso, True),
             ("✓ Selesai", "Selesai Lasso", lambda: self._select_interaction_mode(CanvasInteractionMode.DRAW), False),
         ):
@@ -1247,6 +1252,34 @@ class VelvetNotesEditorWidget(QWidget):
             b.clicked.connect(cb)
             lb.addWidget(b)
         self._lasso_bar.setVisible(False)
+
+        # --- Floating Bottom-Right Cross-Page Paste Pill (visible when vector clipboard has items) ---
+        self._paste_pill = QFrame(self)
+        self._paste_pill.setObjectName("velvetToastPill")
+        ppl = QHBoxLayout(self._paste_pill)
+        ppl.setContentsMargins(8, 4, 6, 4)
+        ppl.setSpacing(5)
+        self.btn_paste_clip = _pill_btn("📋 Tempel (0)", "Tempel coretan/teks/gambar ke halaman ini (Ctrl+V)", height=26)
+        self.btn_paste_clip.setStyleSheet("""
+            QPushButton {
+                background: #16CFFB;
+                color: #020B1F;
+                border: none;
+                border-radius: 12px;
+                padding: 3px 11px;
+                font-size: 11.5px;
+                font-weight: 800;
+            }
+            QPushButton:hover {
+                background: #77FEFC;
+            }
+        """)
+        self.btn_paste_clip.clicked.connect(self._paste_vector_clipboard)
+        self.btn_clear_clip = _pill_btn("✕", "Kosongkan clipboard coretan", min_w=24, height=24)
+        self.btn_clear_clip.clicked.connect(self._clear_vector_clipboard)
+        ppl.addWidget(self.btn_paste_clip)
+        ppl.addWidget(self.btn_clear_clip)
+        self._paste_pill.setVisible(False)
 
         # --- Floating Bottom-Right Zoom & Page Navigator Pill ---
         self._bottom_pill = QFrame(self)
@@ -1314,12 +1347,14 @@ class VelvetNotesEditorWidget(QWidget):
         self._fx_popover = self._attach_opacity(self._pen_popover, 0.0)
         self._fx_strip = self._attach_opacity(self._page_strip, 0.0)
         self._fx_lasso = self._attach_opacity(self._lasso_bar, 0.0)
+        self._fx_paste = self._attach_opacity(self._paste_pill, 0.0)
         self._fx_toast = self._attach_opacity(self._toast_pill, 0.0)
 
         self._toolbar_spring = Spring(1.0, stiffness=500.0)
         self._popover_spring = Spring(0.0, stiffness=460.0)
         self._strip_spring = Spring(0.0, stiffness=420.0)
         self._lasso_spring = Spring(0.0, stiffness=460.0)
+        self._paste_spring = Spring(0.0, stiffness=480.0)
         self._toast_spring = Spring(0.0, stiffness=480.0)
         self._ui_ticker = FrameTicker(self._on_ui_motion_frame, self, interval_ms=8)
 
@@ -1549,8 +1584,14 @@ class VelvetNotesEditorWidget(QWidget):
             self.save_now()
             self._show_toast("Tersimpan & PDF diperbarui")
             return True
+        if action_id == "copy_lasso":
+            self._copy_lasso()
+            return True
+        if action_id == "cut_lasso":
+            self._cut_lasso()
+            return True
         if action_id == "paste_image":
-            self._paste_clipboard_image()
+            self._paste_smart()
             return True
         if action_id == "delete_lasso":
             self._delete_lasso()
@@ -1612,12 +1653,14 @@ class VelvetNotesEditorWidget(QWidget):
         m_pop = self._popover_spring.step(dt)
         m_str = self._strip_spring.step(dt)
         m_las = self._lasso_spring.step(dt)
+        m_pst = self._paste_spring.step(dt)
         m_tst = self._toast_spring.step(dt)
 
         for sp, w, fx in (
             (self._popover_spring, self._pen_popover, self._fx_popover),
             (self._strip_spring, self._page_strip, self._fx_strip),
             (self._lasso_spring, self._lasso_bar, self._fx_lasso),
+            (self._paste_spring, self._paste_pill, self._fx_paste),
             (self._toast_spring, self._toast_pill, self._fx_toast),
         ):
             v = clamp(sp.value, 0.0, 1.0)
@@ -1646,7 +1689,7 @@ class VelvetNotesEditorWidget(QWidget):
             top_fx.setOpacity(top_v)
 
         self._layout_overlays()
-        return m_top or m_pop or m_str or m_las or m_tst
+        return m_top or m_pop or m_str or m_las or m_pst or m_tst
 
     def hideEvent(self, event) -> None:
         self._ui_ticker.stop()
@@ -1701,20 +1744,39 @@ class VelvetNotesEditorWidget(QWidget):
             self._page_strip.setGeometry(w - sw + strip_dx, (h - sh) // 2, sw, sh)
             self._page_strip.raise_()
 
+        lasso_rect_y: int | None = None
+        lasso_right: int = 0
         if self._lasso_bar.isVisible():
             t_lasso = clamp(self._lasso_spring.value, 0.0, 1.0)
             self._lasso_bar.adjustSize()
             lw = min(w - 32, self._lasso_bar.sizeHint().width())
             lh = self._lasso_bar.sizeHint().height()
             lasso_dy = int(round((1.0 - t_lasso) * 26.0))
-            self._lasso_bar.setGeometry((w - lw) // 2, h - lh - 64 + lasso_dy, lw, lh)
+            lx = (w - lw) // 2
+            ly = h - lh - 64 + lasso_dy
+            self._lasso_bar.setGeometry(lx, ly, lw, lh)
             self._lasso_bar.raise_()
+            lasso_rect_y = h - lh - 64
+            lasso_right = lx + lw
 
         self._bottom_pill.adjustSize()
         bw = self._bottom_pill.sizeHint().width()
         bh = self._bottom_pill.sizeHint().height()
         self._bottom_pill.setGeometry(w - bw - 16, h - bh - 14, bw, bh)
         self._bottom_pill.raise_()
+
+        if self._paste_pill.isVisible():
+            t_paste = clamp(self._paste_spring.value, 0.0, 1.0)
+            self._paste_pill.adjustSize()
+            pw2 = min(w - 40, self._paste_pill.sizeHint().width())
+            ph2 = self._paste_pill.sizeHint().height()
+            paste_dy = int(round((1.0 - t_paste) * 18.0))
+            px = w - pw2 - 16
+            base_py = h - bh - ph2 - 24
+            if lasso_rect_y is not None and lasso_right > px - 10:
+                base_py = min(base_py, lasso_rect_y - ph2 - 10)
+            self._paste_pill.setGeometry(px, base_py + paste_dy, pw2, ph2)
+            self._paste_pill.raise_()
 
         if self._toast_pill.isVisible():
             t_toast = clamp(self._toast_spring.value, 0.0, 1.0)
@@ -1914,6 +1976,13 @@ class VelvetNotesEditorWidget(QWidget):
         if has_sel:
             self._lbl_lasso.setText(f"{self._lasso.item_count} dipilih (geser langsung)")
         self._set_overlay_target(self._lasso_spring, self._lasso_bar, self._fx_lasso, has_sel)
+
+        # Floating cross-page Paste pill (visible whenever vector clipboard has copied/cut items)
+        has_clip = self._vector_clipboard is not None and not self._vector_clipboard.is_empty
+        if has_clip and self._vector_clipboard is not None:
+            verb = "Tempel Potongan" if self._vector_clipboard.was_cut else "Tempel"
+            self.btn_paste_clip.setText(f"📋 {verb} ({self._vector_clipboard.item_count})")
+        self._set_overlay_target(self._paste_spring, self._paste_pill, self._fx_paste, has_clip)
 
         self._layout_overlays()
 
@@ -2248,6 +2317,107 @@ class VelvetNotesEditorWidget(QWidget):
         self._undo_mgr().record_before_change(page)
         updated, new_sel = LassoController.duplicate(page, self._lasso, 24.0, 24.0)
         self._apply_page_update(updated, lasso=new_sel)
+
+    @staticmethod
+    def _current_os_clipboard_img_key() -> int | None:
+        cb = QApplication.clipboard()
+        if cb is None:
+            return None
+        qimg = cb.image()
+        if qimg.isNull():
+            return None
+        return int(qimg.cacheKey())
+
+    def _copy_lasso(self) -> bool:
+        page = self._current_page()
+        if self._doc is None or page is None or self._lasso.is_empty:
+            return False
+        clip = LassoController.extract_clipboard(
+            page,
+            self._lasso,
+            source_note_id=self._doc.note_id,
+            source_page_index=self._current_page_idx,
+            was_cut=False,
+        )
+        if clip is None or clip.is_empty:
+            return False
+        self._vector_clipboard = clip
+        self._os_clipboard_img_key = self._current_os_clipboard_img_key()
+        self._sync_ui_and_canvas()
+        self._show_toast(f"{clip.item_count} elemen disalin — pindah halaman lalu klik Tempel (Ctrl+V)")
+        return True
+
+    def _cut_lasso(self) -> bool:
+        page = self._current_page()
+        if self._doc is None or page is None or self._lasso.is_empty:
+            return False
+        clip = LassoController.extract_clipboard(
+            page,
+            self._lasso,
+            source_note_id=self._doc.note_id,
+            source_page_index=self._current_page_idx,
+            was_cut=True,
+        )
+        if clip is None or clip.is_empty:
+            return False
+        self._vector_clipboard = clip
+        self._os_clipboard_img_key = self._current_os_clipboard_img_key()
+        self._undo_mgr().record_before_change(page)
+        updated = LassoController.delete(page, self._lasso)
+        self._apply_page_update(updated, lasso=LassoSelection())
+        self._show_toast(f"{clip.item_count} elemen dipotong — pindah halaman lalu klik Tempel (Ctrl+V)")
+        return True
+
+    def _paste_vector_clipboard(self) -> bool:
+        page = self._current_page()
+        clip = self._vector_clipboard
+        if self._doc is None or page is None or clip is None or clip.is_empty:
+            return False
+        self._undo_mgr().record_before_change(page)
+        cx, cy = self.canvas.get_viewport_center_world()
+        updated, new_sel = LassoController.paste_clipboard(
+            page,
+            clip,
+            page_mode=self._doc.mode,
+            target_note_id=self._doc.note_id,
+            target_page_index=self._current_page_idx,
+            viewport_center=(cx, cy),
+            same_page_offset=24.0,
+        )
+        # After pasting cut items once on a page, mark subsequent pastes as copies so repeated pastes offset cleanly
+        if clip.was_cut:
+            self._vector_clipboard = LassoClipboard(
+                strokes=clip.strokes,
+                text_boxes=clip.text_boxes,
+                images=clip.images,
+                bounds=new_sel.bounds or clip.bounds,
+                source_note_id=self._doc.note_id,
+                source_page_index=self._current_page_idx,
+                was_cut=False,
+            )
+        self._tool_state.interaction_mode = CanvasInteractionMode.LASSO
+        self._apply_page_update(updated, lasso=new_sel)
+        self._show_toast(f"{new_sel.item_count} elemen ditempel! Geser langsung untuk mengatur posisi.")
+        return True
+
+    def _clear_vector_clipboard(self) -> None:
+        self._vector_clipboard = None
+        self._sync_ui_and_canvas()
+        self._show_toast("Clipboard coretan dikosongkan")
+
+    def _paste_smart(self) -> None:
+        os_key = self._current_os_clipboard_img_key()
+        has_fresh_os_img = os_key is not None and os_key != self._os_clipboard_img_key
+        if has_fresh_os_img:
+            self._paste_clipboard_image()
+            return
+        if self._vector_clipboard is not None and not self._vector_clipboard.is_empty:
+            self._paste_vector_clipboard()
+            return
+        if os_key is not None:
+            self._paste_clipboard_image()
+            return
+        self._show_toast("Clipboard kosong — pilih coretan dengan Lasso lalu Salin/Potong")
 
     def _delete_lasso(self) -> None:
         page = self._current_page()

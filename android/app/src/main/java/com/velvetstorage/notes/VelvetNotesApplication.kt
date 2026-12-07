@@ -12,6 +12,7 @@ import com.velvetstorage.notes.data.drive.RoomNoteSyncStore
 import com.velvetstorage.notes.data.drive.SyncSummary
 import com.velvetstorage.notes.data.repo.NoteRepository
 import com.velvetstorage.notes.data.repo.VaultStoragePaths
+import com.velvetstorage.notes.engine.LassoClipboard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +64,13 @@ class VelvetNotesApplication : Application() {
 
     private val _isAppInForeground = MutableStateFlow(true)
     val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
+
+    private val _vectorClipboard = MutableStateFlow<LassoClipboard?>(null)
+    val vectorClipboard: StateFlow<LassoClipboard?> = _vectorClipboard.asStateFlow()
+
+    fun setVectorClipboard(clip: LassoClipboard?) {
+        _vectorClipboard.value = clip?.takeUnless { it.isEmpty }
+    }
 
     fun setAppInForeground(inForeground: Boolean) {
         _isAppInForeground.value = inForeground

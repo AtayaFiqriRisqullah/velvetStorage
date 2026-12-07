@@ -1,7 +1,9 @@
 package com.velvetstorage.notes
 
+import com.velvetstorage.notes.data.model.CanvasImageItem
 import com.velvetstorage.notes.data.model.CanvasTextBox
 import com.velvetstorage.notes.data.model.NotePage
+import com.velvetstorage.notes.data.model.PageMode
 import com.velvetstorage.notes.data.model.PenTool
 import com.velvetstorage.notes.data.model.StrokePoint
 import com.velvetstorage.notes.data.model.VectorStroke
@@ -127,6 +129,131 @@ class HandwritingEngineTest {
         val afterDelete = LassoController.delete(dupPage, dupSel)
         assertEquals(2, afterDelete.strokes.size)
         assertEquals(1, afterDelete.textBoxes.size)
+    }
+
+    @Test
+    fun lasso_cutCopyPasteAcrossPages_preservesLayoutClampsAndAssignsFreshIds() {
+        val stroke = VectorStroke(
+            id = "orig-stroke",
+            colorArgb = 0xFF16CFFB.toInt(),
+            baseWidth = 3f,
+            points = listOf(StrokePoint(420f, 520f), StrokePoint(480f, 560f)),
+        )
+        val textBox = CanvasTextBox(
+            id = "orig-text",
+            text = "Rumus",
+            x = 425f,
+            y = 530f,
+            width = 90f,
+        )
+        val image = CanvasImageItem(
+            id = "orig-img",
+            assetSha256 = "abc123",
+            x = 430f,
+            y = 540f,
+            width = 60f,
+            height = 40f,
+        )
+        val sourcePage = NotePage(
+            index = 0,
+            widthPt = 595f,
+            heightPt = 842f,
+            strokes = listOf(stroke),
+            textBoxes = listOf(textBox),
+            images = listOf(image),
+        )
+        val poly = listOf(
+            StrokePoint(400f, 500f),
+            StrokePoint(540f, 500f),
+            StrokePoint(540f, 610f),
+            StrokePoint(400f, 610f),
+        )
+        val sel = LassoController.selectByPolygon(sourcePage, poly)
+        assertEquals(3, sel.itemCount)
+
+        // 1. Copy & paste onto another A4 page -> exact coordinates preserved, fresh UUIDs
+        val copied = LassoController.extractClipboard(
+            page = sourcePage,
+            selection = sel,
+            sourceNoteId = "note-1",
+            sourcePageIndex = 0,
+            wasCut = false,
+        )
+        assertNotNull(copied)
+        assertEquals(3, copied!!.itemCount)
+
+        val targetPage = NotePage(index = 1, widthPt = 595f, heightPt = 842f)
+        val (pastedOther, pastedSel) = LassoController.pasteClipboard(
+            page = targetPage,
+            clipboard = copied,
+            pageMode = PageMode.PAGED,
+            targetNoteId = "note-1",
+            targetPageIndex = 1,
+        )
+        assertEquals(1, pastedOther.strokes.size)
+        assertEquals(1, pastedOther.textBoxes.size)
+        assertEquals(1, pastedOther.images.size)
+        assertNotEquals("orig-stroke", pastedOther.strokes[0].id)
+        assertNotEquals("orig-text", pastedOther.textBoxes[0].id)
+        assertNotEquals("orig-img", pastedOther.images[0].id)
+        assertEquals(420f, pastedOther.strokes[0].points[0].x, 0.01f)
+        assertEquals(520f, pastedOther.strokes[0].points[0].y, 0.01f)
+        assertEquals(3, pastedSel.itemCount)
+
+        // 2. Paste onto a smaller page -> cleanly clamped within destination bounds
+        val narrowPage = NotePage(index = 2, widthPt = 300f, heightPt = 400f)
+        val (clampedPage, clampedSel) = LassoController.pasteClipboard(
+            page = narrowPage,
+            clipboard = copied,
+            pageMode = PageMode.PAGED,
+            targetNoteId = "note-1",
+            targetPageIndex = 2,
+        )
+        assertNotNull(clampedSel.bounds)
+        assertTrue(clampedSel.bounds!!.right <= 300f - 11.9f)
+        assertTrue(clampedSel.bounds!!.bottom <= 400f - 11.9f)
+        assertTrue(clampedSel.bounds!!.left >= 11.9f)
+        assertTrue(clampedSel.bounds!!.top >= 11.9f)
+        assertEquals(1, clampedPage.strokes.size)
+
+        // 3. Same-page copy paste -> offsets by +24pt so it's visible
+        val (samePagePasted, _) = LassoController.pasteClipboard(
+            page = sourcePage,
+            clipboard = copied,
+            pageMode = PageMode.PAGED,
+            targetNoteId = "note-1",
+            targetPageIndex = 0,
+        )
+        assertEquals(2, samePagePasted.strokes.size)
+        assertEquals(444f, samePagePasted.strokes[1].points[0].x, 0.01f)
+        assertEquals(544f, samePagePasted.strokes[1].points[0].y, 0.01f)
+
+        // 4. Cut removes from source & Infinite mode centers paste on viewport center
+        val cutClip = LassoController.extractClipboard(
+            page = sourcePage,
+            selection = sel,
+            sourceNoteId = "note-1",
+            sourcePageIndex = 0,
+            wasCut = true,
+        )!!
+        val afterCut = LassoController.delete(sourcePage, sel)
+        assertTrue(afterCut.strokes.isEmpty())
+        assertTrue(afterCut.textBoxes.isEmpty())
+        assertTrue(afterCut.images.isEmpty())
+
+        val infinitePage = NotePage(index = 0, widthPt = 1600f, heightPt = 2200f)
+        val (_, infSel) = LassoController.pasteClipboard(
+            page = infinitePage,
+            clipboard = cutClip,
+            pageMode = PageMode.INFINITE,
+            targetNoteId = "note-2",
+            targetPageIndex = 0,
+            viewportCenterX = 900f,
+            viewportCenterY = 1100f,
+        )
+        assertNotNull(infSel.bounds)
+        assertEquals(900f, infSel.bounds!!.centerX, 1.0f)
+        assertEquals(1100f, infSel.bounds!!.centerY, 1.0f)
     }
 
     @Test

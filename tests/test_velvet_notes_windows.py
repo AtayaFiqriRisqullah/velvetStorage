@@ -740,6 +740,120 @@ class VelvetNotesCoreTests(unittest.TestCase):
         ed.close()
         app.processEvents()
 
+    def test_cross_page_cut_copy_paste_lasso_and_shortcuts(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        from velvet_notes_editor import VelvetNotesEditorWidget
+        from velvet_notes_engine import LassoController, LassoSelection
+        from velvet_notes_model import CanvasInteractionMode, CanvasTextBox, NotePage, PageMode
+        from velvet_notes_render import export_note_to_pdf
+        from velvet_notes_shortcuts import match_shortcut_action, resolve_shortcuts
+
+        # 1. Shortcut mapping for Ctrl+C, Ctrl+X, Ctrl+V across all presets
+        for preset in ("veikk_csp", "photoshop", "minimal"):
+            smap = resolve_shortcuts(preset)
+            self.assertEqual(match_shortcut_action("Ctrl+C", smap), "copy_lasso")
+            self.assertEqual(match_shortcut_action("Ctrl+X", smap), "cut_lasso")
+            self.assertEqual(match_shortcut_action("Ctrl+V", smap), "paste_image")
+
+        # 2. Engine-level cross-page layout preservation, bounds clamping, same-page offset & Infinite center
+        s_orig = _make_sample_stroke([(420.0, 120.0), (500.0, 160.0)], color=0xFF0E52E8)
+        tb_orig = CanvasTextBox(id="tb-1", text="Rumus OSPF", x=420.0, y=180.0, width=100.0)
+        p_src = NotePage(index=0, width_pt=600.0, height_pt=840.0, strokes=[s_orig], text_boxes=[tb_orig])
+        sel = LassoSelection(stroke_ids={s_orig.id}, text_box_ids={tb_orig.id})
+        sel.bounds = LassoController.compute_bounds(p_src, sel)
+
+        clip = LassoController.extract_clipboard(
+            p_src, sel, source_note_id="doc-a", source_page_index=0, was_cut=False
+        )
+        self.assertIsNotNone(clip)
+        self.assertEqual(clip.item_count, 2)
+
+        # Paste onto a narrower destination page (300pt wide) -> clamps safely inside page bounds with fresh UUIDs!
+        p_narrow = NotePage(index=1, width_pt=300.0, height_pt=500.0)
+        p_after, pasted_sel = LassoController.paste_clipboard(
+            p_narrow, clip, page_mode=PageMode.PAGED, target_note_id="doc-a", target_page_index=1
+        )
+        self.assertEqual(len(p_after.strokes), 1)
+        self.assertEqual(len(p_after.text_boxes), 1)
+        self.assertNotEqual(p_after.strokes[0].id, s_orig.id)
+        self.assertNotEqual(p_after.text_boxes[0].id, tb_orig.id)
+        self.assertLessEqual(max(pt.x for pt in p_after.strokes[0].points), 295.0)
+        self.assertEqual(pasted_sel.item_count, 2)
+
+        # Paste onto same page (copy) -> offsets by +24pt cleanly
+        p_same, _ = LassoController.paste_clipboard(
+            p_src, clip, page_mode=PageMode.PAGED, target_note_id="doc-a", target_page_index=0
+        )
+        self.assertEqual(len(p_same.strokes), 2)
+        self.assertAlmostEqual(p_same.strokes[1].points[0].x, s_orig.points[0].x + 24.0, places=1)
+
+        # Paste onto INFINITE canvas -> centers around viewport center
+        p_inf = NotePage(index=0, width_pt=1000.0, height_pt=1000.0)
+        p_inf_after, inf_sel = LassoController.paste_clipboard(
+            p_inf, clip, page_mode=PageMode.INFINITE, target_note_id="doc-b", target_page_index=0, viewport_center=(1200.0, 900.0)
+        )
+        self.assertIsNotNone(inf_sel.bounds)
+        self.assertAlmostEqual(inf_sel.bounds.center_x, 1200.0, places=1)
+        self.assertAlmostEqual(inf_sel.bounds.center_y, 900.0, places=1)
+
+        # 3. Full Editor cross-page Copy, Cut, Smart Paste (Ctrl+V), Undo & cross-note clipboard persistence
+        app = QApplication.instance() or QApplication([])
+        settings = SettingsStore(self.base / "settings_clip.json")
+        repo = VelvetNotesRepo(self.vault)
+        doc1 = repo.create_new_note("Catatan Sumber", "Velvet Notes", pdf_exporter=export_note_to_pdf)
+        doc2 = repo.create_new_note("Catatan Tujuan", "Velvet Notes", pdf_exporter=export_note_to_pdf)
+
+        ed = VelvetNotesEditorWidget(settings)
+        ed.resize(1200, 740)
+        ed.open_document(repo, doc1)
+        ed.show()
+        app.processEvents()
+
+        st1 = _make_sample_stroke([(80.0, 100.0), (200.0, 100.0)], color=0xFFE11D48)
+        ed._on_stroke_committed(st1)
+        ed.add_new_page_after_current()
+        ed.go_to_page(0)
+
+        # Select st1 with Lasso and Copy (Ctrl+C) -> Page 1 keeps stroke, Paste pill appears
+        ed._lasso = LassoSelection(stroke_ids={st1.id})
+        ed._lasso.bounds = LassoController.compute_bounds(ed._doc.pages[0], ed._lasso)
+        ed._sync_ui_and_canvas()
+        self.assertTrue(ed._dispatch_shortcut_action("copy_lasso"))
+        self.assertTrue(ed._paste_pill.isVisible())
+        self.assertEqual(len(ed._doc.pages[0].strokes), 1)
+
+        # Switch to Page 2 and Smart Paste (Ctrl+V) -> lands on Page 2 auto-selected in LASSO mode!
+        ed.go_to_page(1)
+        self.assertTrue(ed._dispatch_shortcut_action("paste_image"))
+        self.assertEqual(len(ed._doc.pages[1].strokes), 1)
+        self.assertNotEqual(ed._doc.pages[1].strokes[0].id, st1.id)
+        self.assertEqual(ed._tool_state.interaction_mode, CanvasInteractionMode.LASSO)
+        self.assertEqual(ed._lasso.item_count, 1)
+
+        # Go back to Page 1, select st1, Cut (Ctrl+X) -> removed from Page 1, Undo restores if desired, Paste moves to Page 2!
+        ed.go_to_page(0)
+        ed._lasso = LassoSelection(stroke_ids={st1.id})
+        ed._lasso.bounds = LassoController.compute_bounds(ed._doc.pages[0], ed._lasso)
+        self.assertTrue(ed._dispatch_shortcut_action("cut_lasso"))
+        self.assertEqual(len(ed._doc.pages[0].strokes), 0)
+        ed.go_to_page(1)
+        self.assertTrue(ed._paste_vector_clipboard())
+        self.assertEqual(len(ed._doc.pages[1].strokes), 2)
+
+        # Open DIFFERENT note (doc2) -> vector clipboard persists and pastes cleanly!
+        ed.open_document(repo, doc2)
+        self.assertIsNotNone(ed._vector_clipboard)
+        self.assertTrue(ed._paste_vector_clipboard())
+        self.assertEqual(len(ed._doc.pages[0].strokes), 1)
+
+        # Clear clipboard hides Paste pill cleanly
+        ed._clear_vector_clipboard()
+        self.assertIsNone(ed._vector_clipboard)
+
+        ed.close()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

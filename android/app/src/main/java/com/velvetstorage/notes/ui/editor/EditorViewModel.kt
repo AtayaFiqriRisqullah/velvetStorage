@@ -60,6 +60,8 @@ data class EditorUiState(
     val showPageStrip: Boolean = false,
     val temporaryHoldBadge: String? = null,
     val isSaving: Boolean = false,
+    val clipboardItemCount: Int = 0,
+    val clipboardWasCut: Boolean = false,
     val toastMessage: String? = null,
     val toastActionLabel: String? = null,
     val toastNonce: Long = 0L,
@@ -102,6 +104,16 @@ class EditorViewModel(
 
     init {
         loadDocument()
+        viewModelScope.launch {
+            app.vectorClipboard.collect { clip ->
+                _uiState.update {
+                    it.copy(
+                        clipboardItemCount = clip?.itemCount ?: 0,
+                        clipboardWasCut = clip?.wasCut ?: false,
+                    )
+                }
+            }
+        }
     }
 
     private fun loadDocument() {
@@ -417,6 +429,18 @@ class EditorViewModel(
                     _uiState.update { it.copy(toastMessage = "Tersimpan & PDF diperbarui") }
                     true
                 }
+                android.view.KeyEvent.KEYCODE_C -> {
+                    copyLassoSelection()
+                    true
+                }
+                android.view.KeyEvent.KEYCODE_X -> {
+                    cutLassoSelection()
+                    true
+                }
+                android.view.KeyEvent.KEYCODE_V -> {
+                    pasteFromClipboard()
+                    true
+                }
                 else -> false
             }
         }
@@ -728,6 +752,90 @@ class EditorViewModel(
         undoManagerFor(idx).recordBeforeChange(page)
         val (updatedPage, newSel) = LassoController.duplicate(page, state.lassoSelection, 24f, 24f)
         applyPageUpdate(doc, idx, updatedPage, updatedSelection = newSel)
+    }
+
+    fun copyLassoSelection() {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val idx = state.currentPageIndex
+        val page = doc.pages.getOrNull(idx) ?: return
+        if (state.lassoSelection.isEmpty) return
+
+        val clip = LassoController.extractClipboard(
+            page = page,
+            selection = state.lassoSelection,
+            sourceNoteId = doc.noteId,
+            sourcePageIndex = idx,
+            wasCut = false,
+        ) ?: return
+        app.setVectorClipboard(clip)
+        showToast("${clip.itemCount} elemen disalin — pindah halaman lalu ketuk Tempel")
+    }
+
+    fun cutLassoSelection() {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val idx = state.currentPageIndex
+        val page = doc.pages.getOrNull(idx) ?: return
+        if (state.lassoSelection.isEmpty) return
+
+        val clip = LassoController.extractClipboard(
+            page = page,
+            selection = state.lassoSelection,
+            sourceNoteId = doc.noteId,
+            sourcePageIndex = idx,
+            wasCut = true,
+        ) ?: return
+        app.setVectorClipboard(clip)
+        undoManagerFor(idx).recordBeforeChange(page)
+        val updatedPage = LassoController.delete(page, state.lassoSelection)
+        applyPageUpdate(doc, idx, updatedPage, updatedSelection = LassoSelection())
+        showToast("${clip.itemCount} elemen dipotong — pindah halaman lalu ketuk Tempel")
+    }
+
+    fun pasteFromClipboard(viewportCenterX: Float = 280f, viewportCenterY: Float = 320f) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val idx = state.currentPageIndex
+        val page = doc.pages.getOrNull(idx) ?: return
+        val clip = app.vectorClipboard.value ?: return
+        if (clip.isEmpty) return
+
+        undoManagerFor(idx).recordBeforeChange(page)
+        val (updatedPage, newSel) = LassoController.pasteClipboard(
+            page = page,
+            clipboard = clip,
+            pageMode = doc.mode,
+            targetNoteId = doc.noteId,
+            targetPageIndex = idx,
+            viewportCenterX = viewportCenterX,
+            viewportCenterY = viewportCenterY,
+            samePageOffset = 24f,
+        )
+        if (clip.wasCut) {
+            app.setVectorClipboard(
+                clip.copy(
+                    bounds = newSel.bounds ?: clip.bounds,
+                    sourceNoteId = doc.noteId,
+                    sourcePageIndex = idx,
+                    wasCut = false,
+                )
+            )
+        }
+        applyPageUpdate(doc, idx, updatedPage, updatedSelection = newSel)
+        _uiState.update {
+            it.copy(
+                toolState = it.toolState.copy(interactionMode = CanvasInteractionMode.LASSO),
+                toastMessage = "${newSel.itemCount} elemen ditempel! Geser langsung untuk mengatur posisi.",
+                toastActionLabel = null,
+                toastNonce = it.toastNonce + 1L,
+            )
+        }
+    }
+
+    fun clearVectorClipboard() {
+        app.setVectorClipboard(null)
+        showToast("Clipboard coretan dikosongkan")
     }
 
     fun deleteLassoSelection() {
